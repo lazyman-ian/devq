@@ -201,7 +201,9 @@ class QueueTests(unittest.TestCase):
         gate=self.hold("dev-limit-admission.lock")
         for mode in [None,"--heavy"]:
             child,key=self.blocked_helper(mode=mode)
-            self.add_runs(key,partial_tree=mode is None)
+            # Keep projected CPU below 85% even on a single core. This case
+            # exercises queue eligibility at 80%, not the predicted-CPU cap.
+            self.add_runs(key, partial_tree=mode is None, cpu_cores=0.02)
             time.sleep(1.2)
             self.assertIsNone(child.poll())
             fcntl.flock(gate,fcntl.LOCK_UN)
