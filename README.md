@@ -20,6 +20,15 @@ devq status --watch
 No daemon, account or initial configuration. Available for Apple Silicon and
 Intel Macs. The scheduler and agent hook run in Rust.
 
+If Homebrew reports an untrusted tap, review the [formula](https://github.com/lazyman-ian/homebrew-goku/blob/master/Formula/devq.rb)
+first. On Homebrew versions with [explicit trust](https://docs.brew.sh/Homebrew-Package-Policies),
+you can grant access to just devq and retry the install.
+
+```sh
+brew trust --formula lazyman-ian/goku/devq
+brew install lazyman-ian/goku/devq
+```
+
 [中文指南](docs/zh-CN.md) · [Plugins](docs/plugins.md) · [Scheduling](docs/scheduling.md) · [Agent setup](docs/agents.md) · [Releases](docs/releasing.md)
 
 ## Try it in two terminals
@@ -72,6 +81,13 @@ The next invocation picks up the change.
 Run `devq why -- check-app verify` to see the matched plugin. The executable
 does not have to exist for this preview. Remove the file to disable the rule.
 [See matching, precedence and more examples](docs/plugins.md).
+
+Homebrew also installs [sample plugins](examples/plugins) locally. Inspect
+them before copying the ones you need into the user directory.
+
+```sh
+ls "$(brew --prefix lazyman-ian/goku/devq)/share/devq/examples/plugins"
+```
 
 ## How the budget works
 

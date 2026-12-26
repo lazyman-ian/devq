@@ -12,6 +12,10 @@ devq status
 devq -- /usr/bin/printf 'hello from devq\n'
 ```
 
+如果 Homebrew 提示来源未受信任，请先查看[安装公式](https://github.com/lazyman-ian/homebrew-goku/blob/master/Formula/devq.rb)。
+确认后执行 `brew trust --formula lazyman-ian/goku/devq`，再重新安装。
+这条命令只信任 devq，其他公式的设置保持不变。
+
 进入项目目录，先用 `why` 查看调度原因，再运行项目原有的检查。下面以 Rust 项目为例。
 
 ```sh
