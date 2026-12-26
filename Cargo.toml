@@ -1,0 +1,34 @@
+[package]
+name = "devq"
+version = "1.0.0"
+edition = "2021"
+description = "A shared, adaptive build and test queue for macOS"
+repository = "https://github.com/lazyman-ian/devq"
+readme = "README.md"
+license = "MIT"
+keywords = ["macos", "cli", "scheduler", "build", "testing"]
+categories = ["command-line-utilities", "development-tools"]
+publish = false
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = {version="1",features=["float_roundtrip"]}
+regex = "1"
+sha2 = "0.10"
+memchr = "2"
+libc = "0.2"
+rusqlite = "0.37"
+chrono = { version = "0.4", default-features=false,features=["clock"] }
+tempfile = "3"
+wait-timeout = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[features]
+# Compiled only for deterministic compatibility and lock tests. Never deploy this binary.
+fixtures = []

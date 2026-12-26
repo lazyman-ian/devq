@@ -1,0 +1,63 @@
+# Plugins
+
+A plugin is a versioned JSON document. devq reads regular `*.json` files in
+`~/.config/devq/plugins.d/` once per invocation, in filename order. Edit a
+file or set `"enabled": false` for the next invocation. Running and waiting
+jobs keep their original limits. A missing directory means no plugins.
+
+## Start with an example
+
+From the checkout or an extracted archive, run the commands below. Choose a
+different filename if you already use `mobile.json`.
+
+```sh
+mkdir -p ~/.config/devq/plugins.d
+cp -n examples/plugins/mobile.json ~/.config/devq/plugins.d/
+devq plugins --json
+devq why -- swift test
+devq --explain -- check-app verify
+```
+
+[mobile.json](../examples/plugins/mobile.json) limits Swift tests and registers
+a custom verification tool. [ports.json](../examples/plugins/ports.json)
+opts specific worktrees into independent port locks. Only use the latter when
+the project already allocates distinct ports for each worktree.
+
+## Version 1
+
+Set `version` to 1. Use a unique `name` of 1–64 letters, digits, dots,
+underscores or hyphens, starting with a letter or digit. `enabled` defaults
+to true. Each item in the nonempty `rules` array needs at least one condition
+and one effect. Conditions in a rule must all match.
+
+| Condition | Match |
+| --- | --- |
+| `command` | Exact executable basename, case sensitive |
+| `args_prefix` | Exact sequence of arguments immediately after the executable |
+| `marker` | Regular file relative to the Git worktree root. Symlinks and traversal are rejected |
+
+| Effect | Behavior |
+| --- | --- |
+| `max_workers` | Positive integer that can lower the worker ceiling |
+| `worker_env` | Array of worker-count environment names to set on the child |
+| `hook` | When true, include this command in PreToolUse checks. Requires `command` |
+| `isolated_ports` | When true, permit separate locks for worktree-specific port checks. Requires `marker` |
+
+All matching rules contribute. The smallest cap wins, including limits from
+the scheduler and nested parent. Environment names are combined and existing
+smaller positive counts are preserved. Use uppercase names ending in
+`WORKERS`, `WORKERS_OVERRIDE`, `WORKER_COUNT`, `MAX_THREADS`, `MAX_FORKS`,
+`CONCURRENCY` or `BUILD_JOBS`, with optional underscore-separated prefixes.
+Names starting with `DEV_LIMIT_` or `DEVQ_` are reserved. A custom tool must
+read the variable for it to have any effect.
+
+The runner matches its argument vector. Hook inspection can also see individual
+shell segments. For predictable matching, wrap the tool directly. Marker lookup
+supports straightforward `-C` paths and literal directory changes. Ambiguous
+targets keep the machine lock. Device operations still require shared access.
+
+Each plugin is limited to 64 KiB. Unknown fields, duplicate names, invalid rules
+and symlinked plugin files fail validation. Use `devq plugins` for a diagnostic.
+Move a broken file outside the directory or give it a non-JSON extension.
+Plugins are data only. A repository cannot install one by supplying a marker.
+They cannot run scripts, grant agent permissions or replace the original command.

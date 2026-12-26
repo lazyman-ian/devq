@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose a change to a development workflow.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the workload, which tasks can run together, and where the current behavior gets in the way. Use public or fictional examples.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: How would you know the change works?
+      description: Give an example command and the behavior you would expect. For a scheduling change, include what should happen when resources are scarce.
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Alternatives and trade-offs
+      description: What have you tried? Are there existing workflows or command flags that must keep working?

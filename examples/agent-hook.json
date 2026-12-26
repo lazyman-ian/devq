@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^[Bb]ash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "devq --hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

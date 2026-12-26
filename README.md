@@ -1,0 +1,106 @@
+# devq
+
+[![CI](https://github.com/lazyman-ian/devq/actions/workflows/ci.yml/badge.svg)](https://github.com/lazyman-ian/devq/actions/workflows/ci.yml)
+[![Code quality](https://github.com/lazyman-ian/devq/actions/workflows/quality.yml/badge.svg)](https://github.com/lazyman-ian/devq/actions/workflows/quality.yml)
+[![Release](https://img.shields.io/github/v/release/lazyman-ian/devq)](https://github.com/lazyman-ian/devq/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+**One build and test queue for all your macOS projects.** Run a Swift build,
+a Rust test suite and a coding agent in different terminals. Each devq process
+checks the same per-user budget before it starts work. Short checks have their
+own slots, so they can finish while longer jobs are waiting.
+
+```sh
+brew install lazyman-ian/goku/devq
+devq -- cargo test
+devq why -- swift build
+devq status --watch
+```
+
+No daemon, account or initial configuration. Available for Apple Silicon and
+Intel Macs. The scheduler and agent hook run in Rust.
+
+[中文指南](docs/zh-CN.md) · [Plugins](docs/plugins.md) · [Scheduling](docs/scheduling.md) · [Agent setup](docs/agents.md) · [Releases](docs/releasing.md)
+
+## Try it in two terminals
+
+In a Rust checkout, run `devq -- cargo test`. While it is running, switch
+to another project and use the commands below. Only the last one starts a job.
+
+```sh
+devq status
+devq why -- pnpm test
+devq -- pnpm test
+```
+
+devq keeps the working directory, terminal streams and child exit code.
+Diagnostics go to stderr. Ctrl-C interrupts a waiting job or signals its child.
+Use it for finite work. Leave servers, interactive shells, watch mode and
+publishing outside the queue. Commands started without devq use no slots.
+
+| Command | What it does |
+| --- | --- |
+| `devq` or `devq status --json` | Inspect active slots, worker ceilings and pressure |
+| `devq --explain -- cargo test` | Get a machine-readable decision without running the command |
+| `devq --heavy -- ./reset-simulator.sh` | Request exclusive access to the machine-wide shared resource |
+| `devq --light -- ./quick-check` | Request one worker for a short independent helper |
+| `devq plugins` | List enabled and disabled local plugins |
+| `devq --show-policy` | Show active settings, sensors and local paths |
+| `devq --hook` | Evaluate a PreToolUse JSON event from stdin |
+
+## Teach devq about your project
+
+Save this as `~/.config/devq/plugins.d/app.json`. Create the directory first.
+The next invocation picks up the change.
+
+```json
+{
+  "version": 1,
+  "name": "app",
+  "rules": [
+    {
+      "command": "check-app",
+      "args_prefix": ["verify"],
+      "max_workers": 2,
+      "worker_env": ["APP_TEST_WORKERS"],
+      "hook": true
+    }
+  ]
+}
+```
+
+Run `devq why -- check-app verify` to see the matched plugin. The executable
+does not have to exist for this preview. Remove the file to disable the rule.
+[See matching, precedence and more examples](docs/plugins.md).
+
+## How the budget works
+
+- Two light slots and two normal heavy slots are available by default. The heavy
+  target can drop to one under pressure or increase to three after sustained idle capacity.
+- Supported tools receive flags or environment defaults. These include Swift,
+  Xcode, Go, Cargo, Jest, Vitest, Playwright and Node test runners. Programs can
+  ignore environment hints. devq does not impose kernel-level limits.
+- Opt into [history and memory reservations](docs/scheduling.md) to use prior
+  measurements when scheduling repeated jobs. Local timing records stay on the Mac.
+- Add the [optional hook](docs/agents.md) to ask coding agents to retry recognized
+  build and test commands through devq. No agent settings are changed on install.
+
+## Install without Homebrew
+
+Choose the archive matching your Mac from [Releases](https://github.com/lazyman-ian/devq/releases).
+[Verify the archive](docs/releasing.md#verify-a-download) before extracting it.
+Keep `devq` and `dev_limit_jest.cjs` together for nested Jest support. Visit
+[the Tap](https://github.com/lazyman-ian/homebrew-goku) for Homebrew updates.
+
+To build from source, install the Xcode Command Line Tools and stable Rust, then
+run these commands from the repository root.
+
+```sh
+cargo build --locked --release
+cp assets/dev_limit_jest.cjs target/release/
+./target/release/devq --version
+```
+
+## Project
+
+[Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

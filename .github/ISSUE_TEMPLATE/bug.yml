@@ -1,0 +1,38 @@
+name: Bug report
+description: Report an installation, queue, command, or hook problem.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue will be public. Remove credentials, private paths, and project names.
+        [Report a potential vulnerability privately](https://github.com/lazyman-ian/devq/security/advisories/new).
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the devq version or commit, install method, macOS version, and chip. For installation failures, give the version you tried to install.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce this?
+      description: Include minimal commands. For concurrent jobs, specify their start order and whether they share a working directory. For hooks, name the client and tool.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include any exit code or error message. For intermittent failures, tell us how often they occur.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Optional queue diagnostics
+      description: |
+        For scheduling problems, share relevant lines from `devq status` during the wait
+        and `devq why -- <command>` in the affected working directory. Redact private details.
+      render: text

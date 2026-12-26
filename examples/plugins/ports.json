@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "name": "worktree-ports",
+  "rules": [
+    {
+      "marker": ".devq/isolated-ports",
+      "isolated_ports": true
+    }
+  ]
+}

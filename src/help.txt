@@ -1,0 +1,21 @@
+devq   Share a build and test budget across projects on macOS
+
+Usage
+  devq [--light|--heavy] [--] command [args...]   Run a job
+  devq why [--light|--heavy] [--] command [...]   Explain a decision without running
+  devq status [--watch] [--json]                  Show slots and pressure, optionally every 2s
+  devq --explain -- command [...]                 Print the decision as JSON
+  devq --show-policy                              Print effective settings and paths
+  devq --queue-review | --queue-status            Update or read a local queue summary
+  devq plugins [--json]                           Inspect user rules in ~/.config/devq/plugins.d/
+  devq --hook                                     Read one PreToolUse event on stdin
+  devq --version | --help                         Print version or usage
+
+Examples
+  devq -- cargo test
+  devq why -- pnpm test
+  devq status --watch
+
+Use -- before a command named why, plugins or status. Keep Git and publishing separate.
+--light is for short independent helpers. --heavy also requests the machine lock.
+Optional settings live at ~/.config/devq/config.json.

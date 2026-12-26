@@ -1,0 +1,153 @@
+"""Black-box tests for the production build. Run python3 -B tests/cli.py PATH_TO_DEVQ.
+
+Configuration and state live in a temporary home. Only nested invocations
+launch child commands here. The fixture suites exercise top-level admission,
+signals and history under isolated locks.
+"""
+
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+DEVQ = Path(sys.argv.pop(1)).absolute() if __name__ == "__main__" else None
+
+
+@unittest.skipUnless(sys.platform == "darwin", "native macOS CLI")
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="devq-cli-")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.env = dict(HOME=str(self.home), PATH=os.environ["PATH"], TMPDIR=str(self.home))
+        self.config = self.home / ".config/devq/config.json"
+        self.legacy_config = self.home / ".agents/config/local-workloads.json"
+        self.legacy = self.home / "dev-limit"
+        self.legacy.symlink_to(DEVQ)
+
+    def call(self, *args, program=DEVQ, data=b"", code=0, **env):
+        result = subprocess.run(
+            [program, *args], cwd=self.home, input=data, capture_output=True,
+            env=dict(self.env, **env), timeout=10,
+        )
+        self.assertEqual(result.returncode, code, result.stderr)
+        return result.stdout
+
+    @staticmethod
+    def configure(path, **values):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(values))
+
+    def test_clean_install(self):
+        version = self.call("--version")
+        self.assertEqual(self.call("-V"), version)
+        self.assertRegex(version, rb"^devq \d+\.\d+\.\d+")
+        self.assertIn(b"devq", self.call("--help"))
+        self.assertIn(b"heavy", self.call())
+        self.assertIn("light", json.loads(self.call("status", "--json")))
+        self.assertIn("heavy", json.loads(self.call("--status", "--json", program=self.legacy)))
+        self.call(program=self.legacy, code=64)
+        self.call("status", "--json", "--json", code=64)
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.legacy_config.exists())
+
+    def test_production_ignores_test_overrides(self):
+        trap = self.home / "fake.lock"
+        policy = json.loads(self.call(
+            "--show-policy", DEVQ_FIXTURE_LOCK=str(trap),
+            DEVQ_FIXTURE_HOST=str(self.home / "missing.json"),
+        ))
+        self.assertNotEqual(policy["lock_file"], str(trap))
+        self.assertFalse(trap.exists())
+        self.assertGreater(policy["workers"], 0)
+        self.assertEqual(
+            json.loads(self.call("--show-policy", program=self.legacy))["lock_file"],
+            policy["lock_file"],
+        )
+
+    def test_config_precedence_and_errors(self):
+        self.configure(self.legacy_config, workers=2)
+        self.assertEqual(json.loads(self.call("--show-policy"))["workers"], 2)
+        self.configure(self.config, workers=4, heavy_jobs=2, light_jobs=1)
+        status = json.loads(self.call("status", "--json"))
+        self.assertEqual(status["workers"], 4)
+        self.assertEqual(status["heavy"]["normal"], 2)
+        self.assertEqual(status["light"]["normal"], 1)
+        for bad in ("{", '{"workers":0}', '{"workers":false}'):
+            with self.subTest(bad=bad):
+                self.config.write_text(bad)
+                self.call("--show-policy", code=64)
+                self.call("--", "touch", "should-not-run", code=64, DEV_LIMIT_ACTIVE="1")
+                self.assertFalse((self.home / "should-not-run").exists())
+
+    def test_explain_never_executes(self):
+        self.configure(self.config, workers=2)
+        self.assertIn(b"heavy", self.call("why", "--", "touch", "not-created"))
+        report = json.loads(self.call("--explain", "--", "touch", "not-created"))
+        self.assertEqual((report["lane"], report["worker_ceiling"]), ("heavy", 2))
+        self.assertFalse((self.home / "not-created").exists())
+
+    def test_hooks_only_deny_unwrapped_finite_jobs(self):
+        for name, field in (("Bash", "command"), ("bash", "command"), ("exec_command", "cmd")):
+            for command, deny in (
+                ("pnpm verify", True),
+                ("devq -- pnpm verify", False),
+                ("dev-limit -- pnpm verify", False),
+                ("devq -- pnpm test && cargo test", True),
+                ("git status", False),
+                ("cargo watch -x test", False),
+            ):
+                with self.subTest(tool=name, command=command):
+                    payload = {"tool_name": name, "tool_input": {field: command}}
+                    reply = json.loads(self.call("--hook", data=json.dumps(payload).encode()))
+                    if deny:
+                        result = reply["hookSpecificOutput"]
+                        self.assertEqual(result["hookEventName"], "PreToolUse")
+                        self.assertEqual(result["permissionDecision"], "deny")
+                        self.assertIn("devq", result["permissionDecisionReason"])
+                        self.assertNotIn("updatedInput", result)
+                    else:
+                        self.assertEqual(reply, {})
+        for data in (b"{", b"null", b'{"tool_name":"Read","tool_input":{"command":"make"}}'):
+            self.assertEqual(json.loads(self.call("--hook", data=data)), {})
+        self.assertFalse((self.home / ".local/state").exists())
+
+    def test_nested_execution_preserves_streams_status_and_worker_budget(self):
+        self.configure(self.config, workers=4)
+        nested = dict(DEV_LIMIT_ACTIVE="1", DEV_LIMIT_WORKERS="2", DEV_LIMIT_LANE="heavy")
+        script = 'printf "%s %s\\n" "$DEV_LIMIT_LANE" "$DEV_LIMIT_WORKERS"; /bin/cat; exit 37'
+        raw = b"line one\n\x00\xff\n"
+        output = self.call("--", "/bin/sh", "-c", script, data=raw, code=37, **nested)
+        self.assertEqual(output, b"heavy 2\n" + raw)
+        arg = b"spaces \xff\xe8\xa1\x8c"
+        self.assertEqual(self.call("--", "/usr/bin/printf", "%s", arg, **nested), arg)
+        self.assertFalse((self.home / ".local/state").exists())
+
+    def test_status_watch_outputs_json_lines_and_handles_sigint(self):
+        with subprocess.Popen(
+            [DEVQ, "status", "--json", "--watch"], cwd=self.home, env=self.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as child:
+            try:
+                frames = []
+                for _ in range(2):
+                    self.assertTrue(select.select([child.stdout], [], [], 8)[0])
+                    frames.append(json.loads(child.stdout.readline()))
+                self.assertIsNone(frames[0]["cpu_pct"])
+                self.assertLess(frames[0]["timestamp"], frames[1]["timestamp"])
+                child.send_signal(signal.SIGINT)
+                _, err = child.communicate(timeout=5)
+                self.assertEqual(child.returncode, 0, err)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "name": "mobile",
+  "rules": [
+    {
+      "command": "swift",
+      "args_prefix": ["test"],
+      "max_workers": 2
+    },
+    {
+      "command": "check-app",
+      "args_prefix": ["verify"],
+      "hook": true,
+      "worker_env": ["APP_TEST_WORKERS"],
+      "max_workers": 2
+    }
+  ]
+}

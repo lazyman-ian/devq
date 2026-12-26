@@ -1,0 +1,331 @@
+//! Shell inspection only. Never run, expand or rewrite the caller's command.
+use super::{assignment, basename, executable, first, has, node_entry, HEAVY_SCRIPT};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::iter::Peekable;
+use std::str::Chars;
+use std::sync::LazyLock;
+
+type Context<'a> = Option<(&'a crate::plugins::Registry, &'a std::path::Path)>;
+
+fn package_check(name: &str, args: &[String], depth: usize, ctx: Context<'_>) -> bool {
+    static WATCH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[:_-]watch(?:All)?(?:[:_-]|$)").unwrap());
+    if name == "npx" {
+        let inner: Vec<_> = args
+            .iter()
+            .filter(|a| !matches!(a.as_str(), "--yes" | "-y"))
+            .cloned()
+            .collect();
+        return segment(&inner, depth + 1, ctx);
+    }
+    // Look only at the script name, not packages to install or test paths.
+    let mut args = args;
+    while let Some((arg, rest)) = args.split_first() {
+        args = rest;
+        match arg.as_str() {
+            "--filter" | "-F" | "--dir" | "--cwd" | "-C" | "--prefix" | "--workspace" => {
+                args = args.get(1..).unwrap_or_default()
+            }
+            "-w" if name == "npm" => args = args.get(1..).unwrap_or_default(),
+            "workspace" if name == "yarn" => args = args.get(1..).unwrap_or_default(),
+            "recursive" if name == "pnpm" => {}
+            "exec" => {
+                if first(args) == "--" {
+                    args = &args[1..];
+                }
+                return segment(args, depth + 1, ctx);
+            }
+            "run" | "run-script" => {}
+            _ if arg.starts_with('-') => {}
+            _ => return HEAVY_SCRIPT.is_match(arg) && !WATCH.is_match(arg),
+        }
+    }
+    false
+}
+
+fn finite_script(script: &str) -> bool {
+    static FINITE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(^|[-_])(verify|e2e|build|test|gate)([-_.]|$)").unwrap());
+    matches!(script, "prepush.sh" | "pre-push.sh") || FINITE.is_match(script)
+}
+
+pub(super) fn heavy_segment(words: &[String], depth: usize) -> bool {
+    segment(words, depth, None)
+}
+
+fn segment(words: &[String], depth: usize, ctx: Context<'_>) -> bool {
+    let words = super::skip_assignments(words);
+    if depth > 4 || words.is_empty() {
+        return false;
+    }
+    let name = executable(&words[0]);
+    let mut args = &words[1..];
+    if matches!(name, "devq" | "dev-limit" | "dev_limit.py") {
+        return false;
+    }
+    if ctx.is_some_and(|(plugins, cwd)| super::effects(plugins, words, cwd).hook) {
+        return true;
+    }
+    match name {
+        "env" | "command" | "time" => {
+            while let Some(arg) = args.first() {
+                if !arg.starts_with('-') && !assignment(arg) {
+                    break;
+                }
+                let n = if matches!(arg.as_str(), "-u" | "--unset") {
+                    2
+                } else {
+                    1
+                };
+                args = args.get(n..).unwrap_or_default();
+            }
+            return segment(args, depth + 1, ctx);
+        }
+        "xcodebuild" if has(args, &["-help", "-version", "-showsdks", "-list"]) => return false,
+        "xcrun" if first(args) == "xcodebuild" => return segment(args, depth + 1, ctx),
+        _ => {}
+    }
+    if has(
+        args,
+        &[
+            "--help",
+            "-h",
+            "--version",
+            "--list",
+            "--watch",
+            "--watch=true",
+            "--watchAll",
+            "--watchAll=true",
+        ],
+    ) {
+        return false;
+    }
+    match name {
+        "bash" | "sh" | "zsh" => {
+            let mut flags = args.iter();
+            while let Some(arg) = flags.next() {
+                let Some(opts) = arg.strip_prefix('-') else {
+                    return finite_script(basename(arg));
+                };
+                if matches!(opts, "o" | "O") {
+                    flags.next();
+                } else if opts.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    if opts.contains('n') {
+                        return false;
+                    }
+                    if opts.contains('c') {
+                        return flags
+                            .next()
+                            .is_some_and(|cmd| needs_queue_at(cmd, depth + 1, ctx));
+                    }
+                }
+            }
+            false
+        }
+        _ if name.ends_with(".sh") || name.ends_with(".bash") || name.ends_with(".zsh") => {
+            finite_script(name)
+        }
+        "pnpm" | "npm" | "yarn" | "bun" | "npx" => package_check(name, args, depth, ctx),
+        "go" | "cargo" => {
+            if name == "cargo" && first(args).starts_with('+') {
+                args = &args[1..];
+            }
+            while first(args).starts_with("-C=")
+                || matches!(first(args), "-q" | "-v" | "--quiet" | "--verbose")
+            {
+                args = &args[1..];
+            }
+            if first(args) == "-C" {
+                args = args.get(2..).unwrap_or_default();
+            }
+            matches!(
+                first(args),
+                "build" | "test" | "check" | "bench" | "clippy" | "vet"
+            )
+        }
+        _ if name.starts_with("python") => {
+            has(args, &["-m"]) && has(args, &["pytest", "unittest", "build"])
+        }
+        "node" => match node_entry(first(args)) {
+            "jest" | "jest-cli" => true,
+            "vitest" => depth < 4 && has(&args[1..], &["run", "--run"]),
+            _ => has(args, &["--test"]),
+        },
+        "playwright" | "maestro" => has(args, &["test"]),
+        "vitest" => has(args, &["run", "--run"]),
+        "turbo" => !has(
+            args,
+            &[
+                "watch", "daemon", "prune", "info", "login", "logout", "link", "unlink",
+            ],
+        ),
+        "swift" | "next" => has(args, &["build", "test"]),
+        "jest" | "xcodebuild" | "make" | "ninja" | "ctest" | "gradle" | "gradlew" | "pytest" => {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn punctuation(c: char) -> bool {
+    matches!(c, ';' | '&' | '|' | '(' | ')' | '\n')
+}
+
+// The hook splits on unquoted shell operators, while bounded targets use
+// literal words (including &&). Match shlex POSIX quotes and backslashes.
+struct Lexer<'a> {
+    chars: Peekable<Chars<'a>>,
+    operators: bool,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(text: &'a str, operators: bool) -> Self {
+        Self {
+            chars: text.chars().peekable(),
+            operators,
+        }
+    }
+
+    fn word(&mut self) -> Result<Option<String>, ()> {
+        let mut token = String::new();
+        let mut started = false;
+        while let Some(&c) = self.chars.peek() {
+            if self.operators && punctuation(c) {
+                if !started {
+                    while let Some(p) = self.chars.next_if(|&p| punctuation(p)) {
+                        token.push(p);
+                    }
+                    started = true;
+                }
+                break;
+            }
+            self.chars.next();
+            match c {
+                ' ' | '\t' | '\r' | '\n' => {
+                    if started {
+                        break;
+                    }
+                    continue;
+                }
+                '#' if self.operators => {
+                    self.chars.by_ref().find(|&ch| ch == '\n');
+                    if started {
+                        break;
+                    }
+                    continue;
+                }
+                '\'' | '"' => loop {
+                    let ch = self.chars.next().ok_or(())?;
+                    if ch == c {
+                        break;
+                    }
+                    if c == '"' && ch == '\\' {
+                        let escaped = self.chars.next().ok_or(())?;
+                        if !matches!(escaped, '"' | '\\') {
+                            token.push('\\');
+                        }
+                        token.push(escaped);
+                    } else {
+                        token.push(ch);
+                    }
+                },
+                '\\' => token.push(self.chars.next().ok_or(())?),
+                _ => token.push(c),
+            }
+            started = true;
+        }
+        Ok(started.then_some(token))
+    }
+}
+
+pub(super) fn literal_words(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut lexer = Lexer::new(text, false);
+    while let Some(word) = lexer.word().ok()? {
+        words.push(word);
+    }
+    Some(words)
+}
+
+// Skip only leading, quoted cat documents with literal destinations. An
+// unquoted delimiter, pipeline, shell reader or computed target stays visible.
+fn after_documents(mut command: &str) -> &str {
+    static START: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"^[ \t]*cat[ \t]+(?:>>?[ \t]*[A-Za-z0-9_./-]+[ \t]+)?<<[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)(['"])(?:[ \t]+>>?[ \t]*[A-Za-z0-9_./-]+)?[ \t]*$"#
+    ).unwrap()
+    });
+    if !command.contains("<<") {
+        return command;
+    }
+    while let Some((line, body)) = command.split_once('\n') {
+        let Some(m) = START.captures(line) else { break };
+        if m[1] != m[3] {
+            break;
+        }
+        let mut rest = body;
+        let found = body.split_inclusive('\n').any(|part| {
+            rest = &rest[part.len()..];
+            part.strip_suffix('\n').unwrap_or(part) == &m[2]
+        });
+        if !found {
+            break;
+        }
+        command = rest;
+    }
+    command
+}
+
+fn needs_queue_at(command: &str, depth: usize, ctx: Context<'_>) -> bool {
+    let mut lexer = Lexer::new(after_documents(command), true);
+    let mut segment = Vec::new();
+    loop {
+        match lexer.word() {
+            Ok(Some(token)) if !token.is_empty() && token.chars().all(punctuation) => {
+                if self::segment(&segment, depth, ctx) {
+                    return true;
+                }
+                segment.clear();
+            }
+            Ok(Some(token)) => segment.push(token),
+            Ok(None) => return self::segment(&segment, depth, ctx),
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn needs_queue(command: &str) -> bool {
+    needs_queue_at(command, 0, None)
+}
+
+pub fn hook_result(payload: &Value, registry: &crate::plugins::Registry) -> Value {
+    if !matches!(
+        payload["tool_name"].as_str(),
+        Some("Bash" | "bash" | "exec_command")
+    ) {
+        return json!({});
+    }
+    let input = &payload["tool_input"];
+    let command = input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(Value::as_str);
+    let cwd = payload["cwd"]
+        .as_str()
+        .map(std::path::Path::new)
+        .filter(|p| p.is_absolute())
+        .unwrap_or(std::path::Path::new("."));
+    if !command.is_some_and(|s| needs_queue_at(s, 0, Some((registry, cwd)))) {
+        return json!({});
+    }
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": ("Local workload queue: run this finite build/verify/E2E step through devq -- command [args]. \
+             For a compound check, pass bash -lc with the original check quoted as one argument. \
+             Keep git/publish/deploy steps separate. Preserve the project's checks and normal approvals; \
+             do not modify repository files just to apply this machine-local budget.")
+    }})
+}
