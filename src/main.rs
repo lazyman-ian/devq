@@ -291,11 +291,7 @@ impl Job {
             info["locks"] = json!(self
                 .locks
                 .iter()
-                .map(|x| if x == "dev-limit-shared.lock" {
-                    "machine"
-                } else {
-                    "worktree"
-                })
+                .map(|x| commands::lock_scope(x))
                 .collect::<Vec<_>>())
         }
         if !self.plan.is_null() {
@@ -574,6 +570,19 @@ fn cli() -> Result<i32> {
         }
     }
     let kind = commands::classify(a, true);
+    if !adapter && mode != Some("--heavy") && kind == commands::mobile::DEBUG {
+        let effects = commands::effects(&registry, a, &env::current_dir()?);
+        // Explicit plugin rules can still request a queued, capped invocation.
+        if !effects.hook && effects.max_workers.is_none() && effects.worker_env.is_empty() {
+            if explain {
+                return status::decision(
+                    &json!({"lane":"direct", "kind":kind, "reason":"interactive-debug", "worker_ceiling":null}),
+                    human,
+                );
+            }
+            return Ok(child::exec(a, &env));
+        }
+    }
     let nested = env.get("DEV_LIMIT_ACTIVE").is_some_and(|v| v == "1");
     if adapter {
         if !matches!(kind.as_str(), "git-pre-commit" | "git-pre-push") || explain {

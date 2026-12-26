@@ -71,6 +71,9 @@ fn view(base: &Path, policy: &Policy, report: &V) -> V {
     let mut v = json!({"workers":policy.workers,"available_mib":snap.map(|s|s.0),"swapout_mib_total":snap.map(|s|s.1),
         "memory":host::memory_level(),"thermal":host::thermal_level(),"latest_review":report,
         "admitting":held(&base.with_file_name("dev-limit-admission.lock")),"machine_lock":held(&base.with_file_name("dev-limit-shared.lock"))});
+    for (scope, file) in crate::commands::mobile::SCOPES {
+        v["mobile_locks"][scope] = json!(held(&base.with_file_name(file)));
+    }
     for (lane, n, normal) in [
         ("light", policy.light, policy.light),
         ("heavy", max, policy.heavy),
@@ -123,8 +126,22 @@ fn human(v: &V) -> String {
         Some(false) => "free",
         _ => "unknown",
     };
+    let machine = if v["machine_lock"] == false
+        && crate::commands::mobile::SCOPES
+            .iter()
+            .any(|(scope, _)| v["mobile_locks"][scope] == true)
+    {
+        "shared"
+    } else {
+        lock("machine_lock")
+    };
     let mut buf=format!("devq   {}   {}   workers ≤{}\nLocks  admission {}   machine {}\nHost   thermal {}   memory {}   reserved {} MiB   room {} MiB",
-        count("light"),count("heavy"),v["workers"],lock("admitting"),lock("machine_lock"),text(&v["thermal"]),text(&v["memory"]),text(&v["reserved_mib"]),text(&v["room_mib"]));
+        count("light"),count("heavy"),v["workers"],lock("admitting"),machine,text(&v["thermal"]),text(&v["memory"]),text(&v["reserved_mib"]),text(&v["room_mib"]));
+    for (scope, _) in crate::commands::mobile::SCOPES {
+        if v["mobile_locks"][scope] == true {
+            buf += &format!("\nMobile  {scope} busy");
+        }
+    }
     if let Some(stamp) = v["timestamp"].as_f64() {
         use chrono::TimeZone;
         let clock = chrono::Local

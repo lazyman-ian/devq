@@ -182,6 +182,10 @@ fn caps_respect_wrappers_lower_limits_and_tool_delimiters() {
             "swift test --parallel --num-workers 3 -j1",
         ),
         (
+            "xcrun --sdk iphoneos xcodebuild build -jobs 8",
+            "xcrun --sdk iphoneos xcodebuild build -jobs 3",
+        ),
+        (
             "xcrun xcodebuild -jobs 2 test",
             "xcrun xcodebuild -maximum-parallel-testing-workers 3 -jobs 2 test",
         ),
@@ -316,4 +320,116 @@ fn untrusted_git_is_never_probed() {
         git_route(&words("/usr/bin/git --no-pager status")).as_deref(),
         Some("git-direct")
     );
+}
+
+#[test]
+fn mobile_classification_and_hook_use_the_same_operation() {
+    for (kind, commands) in [
+        (
+            "device-list",
+            vec![
+                "xcrun simctl list devices available -j",
+                "xcrun --sdk iphonesimulator simctl list devices",
+                "xcrun devicectl --timeout 5 list devices",
+                "devicectl list devices --json-output -",
+                "xcrun devicectl device info details -d Example",
+                "adb devices -l",
+                "adb -s emulator-5554 get-state",
+                "emulator -list-avds",
+                "adb -d logcat -d",
+            ],
+        ),
+        (
+            "device-debug",
+            vec![
+                "xcrun simctl launch --console-pty booted org.example",
+                "simctl spawn booted log stream --level debug",
+                "xcrun devicectl device process launch -d Example --console org.example",
+                "/sdk/adb -s serial logcat -v time",
+                "adb shell",
+                "adb -d logcat",
+                "xcrun simctl launch -a arm64 --console booted org.example",
+                "emulator -avd Test",
+                "xcrun lldb",
+            ],
+        ),
+        (
+            "ios-simulator",
+            vec![
+                "xcrun simctl boot Example",
+                "simctl install booted App.app",
+                "xcrun simctl launch -w booted org.example --console",
+                "xcrun simctl io booted screenshot example.png",
+            ],
+        ),
+        (
+            "ios-device",
+            vec![
+                "xcrun devicectl device install app --device Example App.app",
+                "devicectl device -q capture screenshot -d Example",
+                "devicectl -j out.json device process -t 5 launch -d Example demo",
+                "devicectl device process launch -d Ex --start-stopped demo -- --console",
+                "xcrun devicectl device process terminate --device Example --pid 123",
+            ],
+        ),
+        (
+            "android-device",
+            vec![
+                "adb -H localhost -P 5037 -s emulator-5554 install -r example.apk",
+                "adb -e shell am start -n org.example/.MainActivity",
+                "adb -t 2 shell am instrument -w org.example.test/Runner",
+                "adb exec-out screencap -p",
+                "./gradlew :app:connectedDebugAndroidTest",
+                "./gradlew installDebug",
+            ],
+        ),
+    ] {
+        for line in commands {
+            let args = words(line);
+            assert_eq!(classify(&args, true), kind, "{line}");
+            assert_eq!(
+                hook::needs_queue(line),
+                !matches!(kind, "device-list" | "device-debug"),
+                "{line}"
+            );
+            assert!(!hook::needs_queue(&format!("devq -- {line}")));
+        }
+    }
+    for cmd in [
+        "adb -s",
+        "xcrun --find simctl boot",
+        "./gradlew --continuous connectedDebugAndroidTest",
+        "adb shell echo install",
+        "xcrun simctl help boot",
+        "simctl io booted recordVideo demo.mp4",
+        "xcrun devicectl device install app --help",
+        "echo adb install example.apk",
+        "adb -s serial logcat -c",
+    ] {
+        assert!(!hook::needs_queue(cmd), "{cmd}");
+    }
+    assert!(hook::needs_queue(
+        "env CI=1 bash -lc 'cd ios && xcrun simctl launch booted org.example'"
+    ));
+    assert_eq!(classify(&words("./gradlew assembleDebug"), true), "build");
+}
+
+#[test]
+fn mobile_test_destinations_keep_worker_caps_and_mixed_targets_take_machine_lock() {
+    let mut args = words("xcrun xcodebuild test -destination");
+    args.push("platform=iOS Simulator,name=Example".into());
+    assert_eq!(classify(&args, true), "ios-simulator");
+    let capped = prepare(&args, &mut HashMap::new(), 2, "ios-simulator");
+    assert!(capped
+        .windows(2)
+        .any(|w| w == ["-maximum-parallel-testing-workers", "2"]));
+    args[4] = "platform=iOS,id=Example".into();
+    assert_eq!(classify(&args, true), "ios-device");
+    args.extend([
+        "-destination".into(),
+        "platform=iOS Simulator,name=Example".into(),
+    ]);
+    assert_eq!(classify(&args, true), "device-e2e");
+    args[2] = "build-for-testing".into();
+    assert_eq!(classify(&args, true), "build");
 }

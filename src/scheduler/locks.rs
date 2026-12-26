@@ -1,4 +1,4 @@
-use crate::check_cancel;
+use crate::{check_cancel, commands};
 use anyhow::{Context, Result};
 use std::{
     ffi::CString,
@@ -80,11 +80,11 @@ pub(super) fn admission_gate(base: &Path) -> io::Result<File> {
 // Every caller keeps the File alive for the entire protected operation.
 // Never delete a lock path. Closing the final descriptor releases the lock.
 pub(super) fn flock(file: &File, blocking: bool) -> Result<bool> {
-    let op = if blocking {
-        libc::LOCK_EX
-    } else {
-        libc::LOCK_EX | libc::LOCK_NB
-    };
+    acquire(file, libc::LOCK_EX, blocking)
+}
+
+fn acquire(file: &File, mode: libc::c_int, blocking: bool) -> Result<bool> {
+    let op = if blocking { mode } else { mode | libc::LOCK_NB };
     loop {
         check_cancel()?;
         // SAFETY: file owns a live descriptor. The signal handler does not close it.
@@ -105,18 +105,42 @@ pub(super) fn try_lock(path: &Path) -> Result<Option<File>> {
     Ok(flock(&file, false)?.then_some(file))
 }
 
-pub(super) fn exclusive(base: &Path, name: &str) -> Result<File> {
-    let file = open_lock(&base.with_file_name(name), false).context("open exclusive lock")?;
-    if !flock(&file, false)? {
-        let scope = if name == "dev-limit-shared.lock" {
-            "machine"
-        } else {
-            "worktree"
-        };
+fn resource(base: &Path, name: &str, mode: libc::c_int) -> Result<File> {
+    let file = open_lock(&base.with_file_name(name), false).context("open resource lock")?;
+    if !acquire(&file, mode, false)? {
+        let scope = commands::lock_scope(name);
         eprintln!("devq: waiting for {scope} lock, no worker slot held");
-        flock(&file, true)?;
+        acquire(&file, mode, true)?;
     }
     Ok(file)
+}
+
+// Acquire a group first so same-group waiters never occupy the machine
+// gate. A previous runner or --heavy still takes that gate exclusively.
+pub(super) fn lock_resource(base: &Path, name: &str, held: &mut Vec<File>) -> Result<()> {
+    let group = resource(base, name, libc::LOCK_EX);
+    if commands::mobile::scope(name).is_none() {
+        held.push(group?);
+        return Ok(());
+    }
+    let mode = match group {
+        Ok(file) => {
+            held.push(file);
+            libc::LOCK_SH
+        }
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            // A sandbox may only allow the legacy files. Preserve exclusion.
+            eprintln!("devq: mobile lock access denied, using exclusive machine lock");
+            libc::LOCK_EX
+        }
+        Err(err) => return Err(err),
+    };
+    held.push(resource(base, commands::MACHINE, mode)?);
+    Ok(())
 }
 
 // Notifications are hints. Arm before trying the locks, then retry all of
@@ -268,6 +292,28 @@ mod tests {
         assert!(try_lock(&base)?.is_none());
         drop(held);
         assert!(try_lock(&base)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn mobile_lock_denied_keeps_exclusive_machine_protection() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("legacy.lock");
+        let machine = dir.path().join(commands::MACHINE);
+        File::create(&machine)?;
+        let group = commands::mobile::SCOPES[0].1;
+        File::create(dir.path().join(group))?
+            .set_permissions(std::fs::Permissions::from_mode(0o000))?;
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(()); // root ignores file mode bits
+        }
+        let mut held = Vec::new();
+        lock_resource(&base, group, &mut held)?;
+        let reader = read_existing(&machine)?;
+        assert!(!acquire(&reader, libc::LOCK_SH, false)?);
+        drop(held);
+        assert!(acquire(&reader, libc::LOCK_SH, false)?);
         Ok(())
     }
 

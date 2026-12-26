@@ -123,7 +123,10 @@ class PluginTests(unittest.TestCase):
     def test_marker_scopes_port_locks_without_removing_device_lock(self):
         self.install("ports", dict(marker="package.json", isolated_ports=True))
         self.assertEqual(self.explain("pnpm", "test:e2e")["locks"], ["worktree"])
-        self.assertIn("machine", self.explain("xcrun", "simctl", "list")["locks"])
+        self.assertEqual(self.explain("xcrun", "simctl", "list")["lane"], "light")
+        self.assertEqual(self.explain("xcrun", "simctl", "boot", "Example")["locks"],
+                         ["worktree", "ios-simulator"])
+        self.assertIn("machine", self.explain("xcrun", "simctl", "spawn", "booted", "tool")["locks"])
         self.marker.unlink()
         self.assertEqual(self.explain("pnpm", "test:e2e")["locks"], ["machine"])
 

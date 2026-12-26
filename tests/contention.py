@@ -104,6 +104,55 @@ class Contention(unittest.TestCase):
         self.assertEqual(child.returncode, 0, err)
         return out.strip(), self.records()[-1]
 
+    def test_mobile_groups_share_capacity_but_respect_machine_exclusion(self):
+        for tool in ("simctl", "devicectl", "adb"):
+            stub = self.root / tool
+            stub.write_text(f'#!{sys.executable}\nimport sys, time\nfrom pathlib import Path\n'
+                            'tag = sys.argv[-1]\nPath(tag).touch()\n'
+                            'while not Path(tag + ".go").exists(): time.sleep(.005)\n')
+            stub.chmod(0o700)
+        sim = self.launch(["simctl", "boot", "first"])
+        self.ready(self.root / "first")
+        second = self.launch(["simctl", "boot", "second"])
+        self.until(second, "waiting for ios-simulator lock")
+        phone = self.launch(["devicectl", "device", "install", "app", "-d", "Example", "phone"])
+        self.ready(self.root / "phone")
+        state = self.inspect("--status", "--json")
+        self.assertEqual(state["mobile_locks"], {"ios-simulator": True, "ios-device": True,
+                                                  "android-device": False})
+        self.cancel(second)
+        self.assertFalse((self.root / "second").exists())
+        self.release((phone, "phone"))
+        machine = self.launch(["adb", "install", "all"], mode="--heavy")
+        self.until(machine, "waiting for machine lock")
+        self.assertEqual(self.inspect("--status", "--json")["heavy"]["busy"], 1)
+        self.release((sim, "first"))
+        self.ready(self.root / "all")
+        android = self.launch(["adb", "-s", "serial", "install", "android"])
+        self.until(android, "waiting for machine lock")
+        self.release((machine, "all"))
+        self.ready(self.root / "android")
+        self.release((android, "android"))
+        self.assertFalse(any(self.inspect("--status", "--json")["mobile_locks"].values()))
+
+    def test_debug_stream_skips_slots_and_history_but_dump_uses_light(self):
+        stub = self.root / "adb"
+        stub.write_text('#!/bin/sh\necho "${DEV_LIMIT_LANE:-direct} $*"\nexit 17\n')
+        stub.chmod(0o700)
+        self.hold("dev-limit-shared.lock")
+        self.hold("dev-limit-admission.lock")
+        args = ["adb", "-s", "example-serial", "logcat"]
+        self.assertEqual(self.explain(args)["lane"], "direct")
+        self.assertEqual(self.explain(args, mode="--heavy")["locks"], ["machine"])
+        stream = self.launch(args)
+        self.assertEqual(stream.communicate(timeout=2), ("direct -s example-serial logcat\n", ""))
+        self.assertEqual(stream.returncode, 17)
+        self.assertFalse(self.log.exists())
+        dump = self.launch([*args, "-d"])
+        self.assertEqual(dump.communicate(timeout=2)[0], "light -s example-serial logcat -d\n")
+        self.assertEqual(dump.returncode, 17)
+        self.assertNotIn("example-serial", self.log.read_text())
+
     def test_heavy_wakes_on_light_memory_release(self):
         light = self.holder("light", light=True)
         self.set_sensor(20, available=8192 + 4096)

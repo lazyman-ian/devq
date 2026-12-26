@@ -256,7 +256,9 @@ pub(super) fn light_target(
     let (entry, mut args) = argv.split_first()?;
     let mut name = basename(entry);
     match name {
-        "xcrun" if args == ["devicectl", "list", "devices"] => return Some("device-list"),
+        _ if !learned && super::mobile::classify(name, args) == Some(super::mobile::QUERY) => {
+            return Some(super::mobile::QUERY);
+        }
         "env" => return light_target(skip_assignments(args), cwd, depth + 1, learned),
         "sh" | "bash" | "zsh" if args.len() == 2 && matches!(first(args), "-c" | "-lc") => {
             let raw = &args[1];

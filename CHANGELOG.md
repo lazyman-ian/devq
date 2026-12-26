@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Schedule mobile queries, finite device operations and interactive debug
+  sessions separately. Show iOS simulator, Apple device and Android locks in status.
+
 ## 1.0.0
 
 First public release of devq for macOS.

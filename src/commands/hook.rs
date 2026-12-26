@@ -83,8 +83,14 @@ fn segment(words: &[String], depth: usize, ctx: Context<'_>) -> bool {
             return segment(args, depth + 1, ctx);
         }
         "xcodebuild" if has(args, &["-help", "-version", "-showsdks", "-list"]) => return false,
-        "xcrun" if first(args) == "xcodebuild" => return segment(args, depth + 1, ctx),
+        "xcrun" if first(super::mobile::xcrun_tool(args)) == "xcodebuild" => {
+            return segment(super::mobile::xcrun_tool(args), depth + 1, ctx);
+        }
+        "gradle" | "gradlew" if has(args, &["--continuous", "-t"]) => return false,
         _ => {}
+    }
+    if let Some(kind) = super::mobile::classify(name, args) {
+        return !matches!(kind, super::mobile::QUERY | super::mobile::DEBUG);
     }
     if has(
         args,

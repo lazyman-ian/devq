@@ -102,6 +102,11 @@ class CliTests(unittest.TestCase):
                 ("devq -- pnpm test && cargo test", True),
                 ("git status", False),
                 ("cargo watch -x test", False),
+                ("xcrun simctl install booted App.app", True),
+                ("xcrun devicectl device process launch -d Example demo", True),
+                ("xcrun devicectl device process launch --console -d Example demo", False),
+                ("adb -s serial install -r app.apk", True),
+                ("adb -s serial logcat", False),
             ):
                 with self.subTest(tool=name, command=command):
                     payload = {"tool_name": name, "tool_input": {field: command}}

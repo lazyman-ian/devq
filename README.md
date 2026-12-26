@@ -57,6 +57,26 @@ publishing outside the queue. Commands started without devq use no slots.
 | `devq --show-policy` | Show active settings, sensors and local paths |
 | `devq --hook` | Evaluate a PreToolUse JSON event from stdin |
 
+## Debug mobile apps
+
+Use your existing tools and device selectors. Preview a launch with `why`
+before running it.
+
+```sh
+devq -- xcrun simctl list devices available
+devq -- xcrun devicectl list devices
+devq -- adb devices -l
+devq why -- xcrun simctl launch --wait-for-debugger booted com.example.app
+devq why -- xcrun devicectl device process launch --device "$UDID" --start-stopped com.example.app
+devq why -- adb -s "$SERIAL" shell am start -D -n com.example/.MainActivity
+```
+
+Queries normally use light slots. Recognized installs, launches, screenshots
+and device tests run one at a time within each of three groups. An iOS
+simulator and an iPhone can run side by side when capacity permits. Live
+console sessions, interactive LLDB and streaming logcat run directly.
+See [mobile scheduling](docs/scheduling.md#mobile-development) for details.
+
 ## Teach devq about your project
 
 Save this as `~/.config/devq/plugins.d/app.json`. Create the directory first.

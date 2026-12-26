@@ -1,6 +1,6 @@
 # How devq schedules work
 
-Every foreground invocation competes for the same macOS user's slots across
+Every queued foreground invocation competes for the same macOS user's slots across
 terminals, projects, and agents. File locks coordinate the processes without a
 daemon. A nested invocation inherits the active budget. Long-running servers
 and watch commands hold a slot until they exit.
@@ -41,6 +41,49 @@ heavy suite into a light slot. Use `--heavy` for work that needs the shared
 machine lock. This lock serializes jobs that request it. Other jobs may still
 run. See [classification](../src/commands.rs) and
 [admission rules](../src/scheduler/resources.rs).
+
+## Mobile development
+
+Run each tool directly under devq. The optional agent hook asks to wrap
+recognized finite actions. It leaves queries and interactive sessions alone.
+Classification uses command arguments only. `why` neither connects to devices
+nor starts a simulator. devq leaves device selection and debugger attachment
+to the original tools.
+
+| Example after `devq --` | Default behavior |
+| --- | --- |
+| `xcrun simctl list devices`, `xcrun devicectl list devices`, `adb devices -l`, `emulator -list-avds` | Light query without an exclusive lock |
+| `xcrun simctl install booted App.app`, `xcrun simctl launch -w booted com.example.app` | Heavy, `ios-simulator` |
+| `xcrun devicectl device install app --device "$UDID" App.app` | Heavy, `ios-device` |
+| `adb -s "$SERIAL" install -r app.apk`, `./gradlew :app:connectedDebugAndroidTest` | Heavy, `android-device` |
+| `adb logcat -d` | Light log dump |
+| `adb logcat`, `adb shell`, `emulator -avd Demo`, `xcrun lldb`, `xcrun simctl spawn booted log stream` | Direct interactive or streaming session |
+
+Each group serializes its queued actions across projects, even when two
+commands use different IDs. Android emulators and phones share one group.
+Different groups may overlap subject to worktree locks, slots and pressure.
+They share the machine lock in read mode, so an exclusive machine job
+(including `--heavy` or an older runner holding that lock) still blocks them.
+If the sandbox denies access to a group lock, devq reports the fallback on
+stderr and takes the exclusive machine lock. Use `devq status --json` to
+inspect `mobile_locks`. A group can be busy while its owner waits for a slot.
+Waiting for a lock consumes no slot.
+
+`xcodebuild test` and `test-without-building` use the group matching
+an explicit `-destination` platform. Mixed simulator and hardware destinations
+or a destination with only an ID take the machine lock. Build-only actions
+and tests without a destination keep their existing behavior. Xcode worker
+caps still apply. For opaque scripts that need exclusive access, use
+`devq --heavy -- ./run-device-tests.sh`.
+
+For a debugger to attach later, launch with `simctl launch --wait-for-debugger`
+or `devicectl device process launch --start-stopped`. The lock ends when the
+launcher exits. Adding `--console` (also `--console-pty` for simctl) makes the
+session direct. Direct sessions use no slots, locks or timing rows and can
+overlap queued actions on the same device. Use `--heavy` if you need to hold
+exclusive access for the whole session. A matching plugin hook or worker
+rule can also keep a session queued. A nested invocation cannot release
+its parent's resources. Keep live logs separate from compound build scripts.
 
 ## Configure and diagnose
 

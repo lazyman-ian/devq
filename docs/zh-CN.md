@@ -41,6 +41,24 @@ devq 会降低新任务的并发上限。第三方脚本可能自行启动更多
 首个任务也可能一直排队。** 可对照 `devq --explain -- cargo test` 中的
 `request_mib` 和 `devq status --json` 中的 `room_mib`。修改配置后重新提交任务。
 
+## 模拟器与真机调试
+
+沿用原来的设备参数。下面前三条查询设备，后三条只预览调度。将示例中的应用标识和设备参数换成项目实际值，去掉 `why` 即可运行。
+
+```sh
+devq -- xcrun simctl list devices available
+devq -- xcrun devicectl list devices
+devq -- adb devices -l
+devq why -- xcrun simctl launch --wait-for-debugger booted com.example.app
+devq why -- xcrun devicectl device process launch --device "$UDID" --start-stopped com.example.app
+devq why -- adb -s "$SERIAL" shell am start -D -n com.example/.MainActivity
+```
+
+- 设备列表和 `adb logcat -d` 通常走轻队列，不申请独占锁。
+- 安装、普通启动、截图和指定目标的设备测试按组排队。iOS 模拟器、Apple 真机、Android 各一组，同组串行。Android 模拟器和真机共用一组。不同组在名额和其他锁允许时可以并行。沙箱拒绝访问分组锁时，devq 会提示并回退到整机独占。用 `devq status --json` 查看 `mobile_locks`。
+- 等待调试器的启动命令退出后即释放锁，再用 LLDB 等工具连接。带 `--console` 的启动、交互式 LLDB、`adb shell` 和持续输出的 `adb logcat` 默认直接运行，不占名额，也不保护设备。若整个会话都需要整机独占，可显式加 `--heavy`。
+- Hook 会提示把能识别的有限操作放进队列。建议把日志流和构建命令分开执行，外层脚本持有的名额不会因内部启动调试器而释放。详见[调度规则](scheduling.md#mobile-development)。
+
 ## 接入编程助手
 
 将 [Hook 示例](../examples/agent-hook.json)中的规则合并到原有配置，保留其他规则。

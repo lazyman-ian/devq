@@ -16,6 +16,14 @@ Examples
   devq why -- pnpm test
   devq status --watch
 
+Mobile development
+  devq -- xcrun simctl list devices
+  devq why -- xcrun devicectl device install app --device ID App.app
+  devq why -- adb -s SERIAL install -r app.apk
+Device queries normally use light slots. Finite actions serialize per group
+(ios-simulator, ios-device, android-device). Recognized interactive debugging
+and live logs run directly without a slot or lock unless explicitly queued.
+
 Use -- before a command named why, plugins or status. Keep Git and publishing separate.
 --light is for short independent helpers. --heavy also requests the machine lock.
 Optional settings live at ~/.config/devq/config.json.

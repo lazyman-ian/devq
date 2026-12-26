@@ -7,7 +7,7 @@ mod resources;
 
 use crate::{check_cancel, commands, host, monotonic};
 use anyhow::{anyhow, Result};
-use locks::{admission_gate, exclusive, flock, pause, try_lock, ReleaseEvents};
+use locks::{admission_gate, flock, lock_resource, pause, try_lock, ReleaseEvents};
 use movement::Probe;
 use resources::{admission_sample, budget, forecast, projected_cpu, reserve, Memory, Mode, Ticks};
 use serde_json::{json, Value as V};
@@ -123,9 +123,9 @@ pub fn admit(
     };
     let mut held = Vec::new();
     for name in exclusive_names {
-        let acquired = exclusive(base, name);
+        let acquired = lock_resource(base, name, &mut held);
         details["exclusive_ms"] = json!(((monotonic() - queued) * 1000.).round_ties_even() as u64);
-        held.push(acquired?);
+        acquired?;
     }
     held.reverse();
     let mut job = Request {

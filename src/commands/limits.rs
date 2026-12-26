@@ -189,7 +189,9 @@ pub(super) fn cap_command(argv: &[String], mut workers: usize, env: &Env) -> Vec
                     inner = &inner[1..];
                 }
             }
-            "xcrun" if first(args) == "xcodebuild" => inner = args,
+            "xcrun" if first(super::mobile::xcrun_tool(args)) == "xcodebuild" => {
+                inner = super::mobile::xcrun_tool(args);
+            }
             "node" => match node_entry(first(args)) {
                 "vitest" => break ("vitest", 2),
                 "jest" | "jest-cli" => break ("jest", 2),

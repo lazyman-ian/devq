@@ -1,6 +1,7 @@
 //! Classify foreground checks and apply native worker budgets before exec.
 mod hook;
 mod limits;
+pub mod mobile;
 mod targets;
 #[cfg(test)]
 mod tests;
@@ -129,6 +130,7 @@ pub fn is_light(kind: &str) -> bool {
 pub fn classify(mut argv: &[String], bounded: bool) -> String {
     // Inspect paths relative to this invocation, including changes while queued.
     let cwd = Path::new(".");
+    let mut package = false;
     let (mut name, mut args) = loop {
         if argv.is_empty() {
             return "other".into();
@@ -167,6 +169,7 @@ pub fn classify(mut argv: &[String], bounded: bool) -> String {
         if inner.is_empty() {
             break (name, args);
         }
+        package |= name != "env";
         argv = inner;
     };
     if matches!(name, "pre-commit" | "pre-push") {
@@ -177,6 +180,12 @@ pub fn classify(mut argv: &[String], bounded: bool) -> String {
             && matches!(basename(first(args)), "push-gate.sh" | "jest.js"))
     {
         return "nested-suite".into();
+    }
+    if let Some(kind) = mobile::classify(name, args) {
+        // Package launchers can fetch or run additional work before the tool.
+        if (kind != mobile::QUERY || bounded) && (kind != mobile::DEBUG || !package) {
+            return kind.into();
+        }
     }
     if name.starts_with("python") {
         args = python_args(args);
@@ -195,7 +204,7 @@ pub fn classify(mut argv: &[String], bounded: bool) -> String {
         "node" if basename(first(args)) == "vitest.mjs" => "suite",
         "node" if matches!(basename(first(args)), "eslint.js" | "tsc" | "tsc.js") => "checks",
         "sh" | "bash" | "zsh" if basename(first(args)) == "prepush.sh" => "nested-suite",
-        "xcrun" if first(args) == "xcodebuild" => "build",
+        "xcrun" if first(mobile::xcrun_tool(args)) == "xcodebuild" => "build",
         "xcodebuild" | "xcodebuildmcp" | "make" | "ninja" | "gradlew" | "gradle" | "swift"
         | "swiftc" | "build" => "build",
         "maestro" | "playwright" | "agent-device" => "device-e2e",
@@ -332,7 +341,8 @@ pub fn tool_family(mut argv: &[String]) -> String {
             "bash" | "zsh" | "sh" => "shell",
             "git" | "pytest" | "jest" | "vitest" | "eslint" | "prettier" | "turbo" | "swift"
             | "swiftlint" | "tsc" | "xcodebuild" | "xcrun" | "make" | "go" | "ruff" | "ruby"
-            | "pre-commit" | "pre-push" => name,
+            | "pre-commit" | "pre-push" | "adb" | "simctl" | "devicectl" | "emulator" | "lldb"
+            | "gradle" | "gradlew" => name,
             _ => "other",
         }
         .into();
@@ -403,6 +413,16 @@ pub fn effects(
     registry.matches(args, command_worktree(&args.join(" "), cwd).as_deref())
 }
 
+pub const MACHINE: &str = "dev-limit-shared.lock";
+
+pub fn lock_scope(name: &str) -> &'static str {
+    if name == MACHINE {
+        "machine"
+    } else {
+        mobile::scope(name).unwrap_or("worktree")
+    }
+}
+
 pub fn exclusive_locks(
     args: &[String],
     kind: &str,
@@ -413,32 +433,41 @@ pub fn exclusive_locks(
     static OWN_PORTS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:push-gate|pre-?push|git push|test:(?:e2e|accept))\b").unwrap()
     });
-    const MACHINE: &str = "dev-limit-shared.lock";
     let text = args.join(" ");
     let push = kind == "git-pre-push";
     let force = mode == Some("--heavy");
+    let device = mobile::lock(kind);
+    let compound_device = kind == "compound"
+        && (text.contains("devicectl")
+            || (text.contains("xcodebuild")
+                && text.contains("-destination")
+                && text.contains("test")));
+    let needs_resource = force
+        || device.is_some()
+        || compound_device
+        || matches!(kind, "device-e2e" | mobile::DEBUG);
     if kind == "git-pre-commit"
-        || !(push
-            || matches!(kind, "device-e2e" | "nested-suite")
-            || force
-            || SHARED.is_match(&text))
+        || !(push || kind == "nested-suite" || needs_resource || SHARED.is_match(&text))
     {
         return Vec::new();
     }
+    let resource = if force {
+        MACHINE
+    } else {
+        device.unwrap_or(MACHINE)
+    };
     // Opt in only if the repository already assigns independent ports per
     // worktree. The marker never disables a device or explicit machine lock.
     let Some(root) = isolated_ports
         .then(|| command_worktree(&text, cwd))
         .flatten()
     else {
-        return vec![MACHINE.into()];
+        return vec![resource.into()];
     };
     let key = format!("{:x}", Sha256::digest(root.as_os_str().as_bytes()));
     let mut locks = vec![format!("dev-limit-worktree-{}.lock", &key[..16])];
-    if !push
-        && (kind == "device-e2e" || force || SHARED.is_match(&OWN_PORTS.replace_all(&text, "")))
-    {
-        locks.push(MACHINE.into());
+    if !push && (needs_resource || SHARED.is_match(&OWN_PORTS.replace_all(&text, ""))) {
+        locks.push(resource.into());
     }
     locks
 }
