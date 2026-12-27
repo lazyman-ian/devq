@@ -26,4 +26,6 @@ and live logs run directly without a slot or lock unless explicitly queued.
 
 Use -- before a command named why, plugins or status. Keep Git and publishing separate.
 --single caps workers at one. --exclusive requests the machine lock. Both use the same pool.
+For a configured Playwright suite, pass --workers N to request bounded parallelism.
+Without an explicit count devq preserves serial execution when a config may apply.
 Optional settings live at ~/.config/devq/config.json.

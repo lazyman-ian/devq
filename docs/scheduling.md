@@ -26,6 +26,22 @@ pool. Status reads at most 256 KiB per timing log and refreshes this summary
 every ten seconds in watch mode. Check `limited` for incomplete tail coverage.
 The dated daily review remains available separately.
 
+## Worker limits
+
+For direct Cargo builds and tests, devq caps positive `-j` and `--jobs` values.
+It leaves special values and arguments after `--` alone. A parent jobserver
+suppresses the `CARGO_BUILD_JOBS` default. For Gradle, pytest-xdist, Make,
+Ninja, CMake builds and CTest, devq only lowers explicit positive numeric
+worker counts. It leaves automatic counts and project defaults alone.
+Opaque scripts may override environment hints.
+
+Playwright CLI flags override the project's JavaScript or TypeScript config.
+With a config or an uncertain working directory, devq uses one worker unless
+you request a count, for example `devq -- npx playwright test --workers=4`.
+This keeps serial suites serial without evaluating project code during setup.
+An explicit `-j` or `--workers` is capped at the allocation. Without a config
+or an explicit count, the default half-CPU limit also applies.
+
 ## One resource pool
 
 The [default policy](../examples/default.json) lets a single job draw from

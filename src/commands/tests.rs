@@ -251,6 +251,95 @@ fn caps_respect_wrappers_lower_limits_and_tool_delimiters() {
 }
 
 #[test]
+fn cargo_jobs_cannot_escape_the_budget_or_rewrite_child_arguments() {
+    for (cmd, expected) in [
+        ("cargo test -j8", "cargo test -j3"),
+        (
+            "cargo +nightly -v check --jobs=8",
+            "cargo +nightly -v check --jobs=3",
+        ),
+        ("env CI=1 cargo build -j 8", "env CI=1 cargo build -j 3"),
+        ("cargo run --jobs 9 -- -j8", "cargo run --jobs 3 -- -j8"),
+        (
+            "cargo clippy -j=9 -- --jobs=10",
+            "cargo clippy -j=3 -- --jobs=10",
+        ),
+        ("cargo bench --jobs 1", "cargo bench --jobs 1"),
+        ("cargo check --jobs -1", "cargo check --jobs -1"),
+        ("cargo build -jdefault", "cargo build -jdefault"),
+        ("cargo watch -j8", "cargo watch -j8"),
+        ("cargo test -- --jobs 12", "cargo test -- --jobs 12"),
+    ] {
+        assert_eq!(
+            prepare(&words(cmd), &mut HashMap::new(), 3, "project"),
+            words(expected),
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn only_explicit_positive_worker_counts_are_trimmed_for_build_and_test_tools() {
+    for (cmd, expected) in [
+        (
+            "./gradlew :app:assembleDebug --max-workers=8",
+            "./gradlew :app:assembleDebug --max-workers=3",
+        ),
+        ("gradle --max-workers 2 test", "gradle --max-workers 2 test"),
+        ("gradle test", "gradle test"),
+        ("pytest -n 8", "pytest -n 3"),
+        ("python3 -B -m pytest -n8", "python3 -B -m pytest -n3"),
+        ("pytest --numprocesses=4", "pytest --numprocesses=3"),
+        ("pytest -n 0", "pytest -n 0"),
+        ("pytest tests -- -n8", "pytest tests -- -n8"),
+        ("python3 app.py -n8", "python3 app.py -n8"),
+        (
+            "cmake --build out --parallel 8 -- -j9",
+            "cmake --build out --parallel 3 -- -j9",
+        ),
+        ("cmake -S . -B out", "cmake -S . -B out"),
+        ("ctest --test-dir out -j4", "ctest --test-dir out -j3"),
+        ("make -j8", "make -j3"),
+        ("ninja -j8", "ninja -j3"),
+        ("make test", "make test"),
+    ] {
+        assert_eq!(
+            limits::cap_command(&words(cmd), 3, &HashMap::new()),
+            words(expected),
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn playwright_caps_explicit_jobs_without_raising_lower_settings() {
+    for (cmd, expected) in [
+        ("playwright test -j 1", "playwright test --workers=1"),
+        ("npx playwright test -j8", "npx playwright test --workers=3"),
+        (
+            "pnpm exec playwright test --workers=1 -- -j8",
+            "pnpm exec playwright test --workers=1 -- -j8",
+        ),
+        (
+            "playwright test -c alt.ts",
+            "playwright test -c alt.ts --workers=1",
+        ),
+        (
+            "playwright test --config=dir --workers 8",
+            "playwright test --config=dir --workers=3",
+        ),
+        ("playwright test --debug", "playwright test --debug"),
+        ("playwright show-report test", "playwright show-report test"),
+    ] {
+        assert_eq!(
+            limits::cap_command(&words(cmd), 3, &HashMap::new()),
+            words(expected),
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
 fn cargo_defaults_respect_explicit_limits_and_jobservers() {
     let command = words("cargo build -j1");
     for (given, expected) in [("1", "1"), ("8", "3"), ("-2", "-2"), ("default", "default")] {

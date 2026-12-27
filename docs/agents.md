@@ -40,6 +40,11 @@ For compound checks, keep the shell expression together, for example
 `devq -- bash -lc 'cargo check && cargo test'`. Run Git and publishing steps
 separately.
 
+Tool lookups such as `command -v pytest` and `command -V make` pass through.
+The hook still checks the test in `command -v pytest && pytest`. Standalone
+Gradle daemon status and stop requests and Xcode build settings queries also
+pass through. A separate build in the same shell command still needs devq.
+
 ## Add a local rule
 
 Review [mobile.json](../examples/plugins/mobile.json) and save it under
