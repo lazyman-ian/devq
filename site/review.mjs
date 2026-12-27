@@ -65,26 +65,35 @@ async function offerTranslation(button) {
   if (state === 'unavailable') return
   button.textContent = state === 'available' ? '试译新增英文行' : '下载浏览器语言包并试译'
   button.disabled = false
+  let active
   button.onclick = async () => {
     const output = button.nextElementSibling
+    if (active) {
+      active.abort()
+      return
+    }
+    active = new AbortController()
+    const { signal } = active
+    const timeout = setTimeout(() => active.abort(), 120000)
     output.hidden = false
     output.textContent = '正在准备本机翻译…'
-    button.disabled = true
+    button.textContent = '取消试译'
     let translator
     try {
-      translator = await Translator.create({...options, monitor(m) {
+      translator = await Translator.create({...options, signal, monitor(m) {
         m.addEventListener('downloadprogress', e => {
           output.textContent = '正在下载语言包 ' + Math.round(e.loaded * 100) + '%'
         })
       }})
       output.textContent = ''
-      for (const line of lines) output.textContent += await translator.translate(line) + '\\n'
-      button.textContent = '重新试译'
+      for (const line of lines) output.textContent += await translator.translate(line, { signal }) + '\\n'
     } catch {
-      output.textContent += '本机翻译未完成，请对照原文校对。'
+      output.textContent = '本机翻译未完成，请重试或对照原文校对。'
     } finally {
+      clearTimeout(timeout)
+      active = null
+      button.textContent = '重新试译'
       translator?.destroy()
-      button.disabled = false
     }
   }
 }
