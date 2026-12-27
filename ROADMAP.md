@@ -36,6 +36,10 @@ fixtures. After an interrupted wait, the next eligible job must still start.
   environment hints, explicit overrides and inherited jobservers without
   printing the full command or environment. For example, make it clear
   when Cargo's explicit `-j` takes precedence over an environment hint.
+- Preserve lower limits set by the project. For example, when devq grants
+  two workers, a Playwright suite configured with `workers: 1` should
+  still run serially. Check both the project setting and `--workers=1`
+  by measuring whether test bodies overlap.
 - Test the two-terminal walkthrough on smaller Macs and with multiple agents.
   A new user should be able to spot a mismatched binary and confirm which
   checks join the queue without changing client trust settings.
