@@ -281,6 +281,25 @@ class QueueTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.locks(args, a, mode), [*gate, "dev-limit-shared.lock"])
 
+    def test_playwright_never_raises_project_concurrency_or_loads_config_itself(self):
+        atomic_json(self.config, dict(workers=3, adaptive=dict(history=dict(enabled=False))))
+        tool = self.root / "playwright"
+        tool.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        tool.chmod(0o700)
+        def delivered(*args):
+            job = self.launch([str(tool), "test", *args])
+            out, err = job.communicate(timeout=5)
+            self.assertEqual(job.returncode, 0, err)
+            return json.loads(out)
+        self.assertIn(f"--workers={min(3, max(1, os.cpu_count() // 2))}", delivered())
+        for ext in ("ts", "cjs", "mjs", "js", "cts", "mts"):
+            config = self.root / f"playwright.config.{ext}"
+            config.write_text("require('fs').writeFileSync('loaded','yes')\nmodule.exports={workers:1}\n")
+            with self.subTest(ext=ext):
+                self.assertEqual(delivered("foo", "--", "bar"), ["test", "foo", "--workers=1", "--", "bar"])
+                self.assertFalse((self.root / "loaded").exists())
+            config.unlink()
+
     def test_browser_sharing_requires_isolation_and_preserves_machine_exclusion(self):
         a,b = self.worktree("browser-a"),self.worktree("browser-b")
         tool = self.root / "playwright"
