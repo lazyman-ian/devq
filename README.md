@@ -70,8 +70,8 @@ publishing outside the queue. Commands started without devq use no slots.
 | `devq --show-policy` | Show active settings, sensors and local paths |
 | `devq --hook` | Evaluate a PreToolUse JSON event from stdin |
 
-Check `devq --help` for `--max-wait` before using it. The 2.1.0 release
-predates this option. Waiting messages on stderr identify the lock or compare requested and
+Starting in 2.2, `--max-wait` limits time in the queue. Waiting
+messages on stderr identify the lock or compare requested and
 available resources. A [queue timeout](docs/scheduling.md#limit-queue-time)
 returns 124 with “command not started”. A child can also return 124, so
 check the diagnostic before retrying. By default the queue has no deadline.

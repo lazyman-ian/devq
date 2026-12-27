@@ -4,10 +4,10 @@
 
 devq helps terminals and coding agents share one Mac across projects. Keep
 commands in the foreground, preserve their streams, signals and exit status,
-and coordinate without a daemon. The versions below are planning targets.
+and coordinate without a daemon. Future versions are planning targets.
 See the [changelog](CHANGELOG.md) for shipped features.
 
-## Implemented · 2.2 · Explain and bound queue waits (unreleased)
+## Released · 2.2 · Explain and bound queue waits
 
 A pre-push check can look stuck while another terminal builds an app.
 The submitting terminal now reports the lock or the CPU and memory

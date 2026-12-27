@@ -1,17 +1,26 @@
 # Changelog
 
-## Unreleased
+## 2.2.0 — 2026-12-28
 
-- Limit queue time with `--max-wait 30s`. A timeout before admission
-  exits 124 and leaves no pending command. Running jobs keep their own
-  exit status. Waiting messages report lock scope or resource headroom.
+- Use `devq --max-wait 30s -- cargo test` to limit the total wait for
+  resource locks and pool admission. On timeout devq reports “command
+  not started” and exits 124. The default wait stays unlimited. Running
+  commands keep their own exit status, which can also be 124.
+- See the lock or the requested and available CPU and memory while
+  waiting. Missing readings appear as `?`.
 - Compare memory, swap and other waits across live and daily summaries.
   Distinguish interrupted waits, queue timeouts and failed preflight checks.
-- Cap explicit worker counts on more build and test commands. Configured
-  Playwright runs default to one worker to preserve serial suites. Pass an
-  explicit count to request parallelism within the allocation.
+- Cap explicit worker counts for Cargo, Gradle, pytest-xdist, Make, Ninja,
+  CMake builds and CTest. Configured Playwright runs default to one worker
+  to preserve serial suites. Pass `--workers=4` to request up to four
+  workers within the allocation.
 - Skip tool lookups, Gradle daemon controls and Xcode settings queries in
   the agent hook while still checking other commands on the same line.
+
+See the [scheduling guide](https://github.com/lazyman-ian/devq/blob/v2.2.0/docs/scheduling.md)
+for wait limits and worker settings. If upgrading from 1.x, let all
+running and queued 1.x jobs finish first and follow the
+[migration guide](https://github.com/lazyman-ian/devq/blob/v2.2.0/docs/upgrading.md).
 
 ## 2.1.0 — 2026-12-27
 
