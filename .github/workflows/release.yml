@@ -14,6 +14,8 @@ jobs:
   version:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      notes: ${{ steps.changelog.outputs.notes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,11 +27,24 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "v$version" = "$GITHUB_REF_NAME"
           git merge-base --is-ancestor HEAD origin/main
+      - name: Read the tagged changelog entry
+        id: changelog
+        run: |
+          notes="$(awk -v version="${GITHUB_REF_NAME#v}" '
+            /^## / { if (found) exit; found = ($2 == version); next }
+            found { print }
+          ' CHANGELOG.md)"
+          test -n "$notes"
+          {
+            echo "notes<<DEVQ_RELEASE_END"
+            echo "$notes"
+            echo "DEVQ_RELEASE_END"
+          } >> "$GITHUB_OUTPUT"
   test:
     needs: version
     uses: ./.github/workflows/ci.yml
   publish:
-    needs: test
+    needs: [version, test]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -58,10 +73,12 @@ jobs:
       - name: Publish verified archives
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ needs.version.outputs.notes }}
         working-directory: dist
         run: |
+          printf '%s\n\n%s\n' "$RELEASE_NOTES" "Install with \`brew install lazyman-ian/goku/devq\`." > notes.md
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "devq $GITHUB_REF_NAME" --generate-notes \
-            --notes "Install with \`brew install lazyman-ian/goku/devq\`. See the [changelog](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md)." \
+            --notes-file notes.md \
             SHA256SUMS "devq-${GITHUB_REF_NAME#v}-aarch64-apple-darwin.tar.gz" \
             "devq-${GITHUB_REF_NAME#v}-x86_64-apple-darwin.tar.gz"

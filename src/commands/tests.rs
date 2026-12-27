@@ -106,7 +106,7 @@ fn bounded_files_and_standalone_history() {
     ] {
         fs::write(cwd.join(name), "").unwrap();
     }
-    let check = |line: &str, learned| light_target(&words(line), cwd, 0, learned);
+    let check = |line: &str, learned| bounded_target(&words(line), cwd, 0, learned);
     let suite = "env CI=1 pnpm exec vitest run a.test.ts b.spec.mjs c.test.js d.test.ts";
     assert_eq!(check(suite, false), None);
     assert_eq!(check(suite, true), Some("vitest"));
@@ -141,8 +141,8 @@ fn bounded_files_and_standalone_history() {
     assert_eq!(check("jest --maxWorkers=80%", true), Some("jest"));
     assert_eq!(check("vitest --run", true), Some("vitest"));
     let shell = ["bash", "-lc", "cd . && pnpm exec eslint --fix 'a file.ts'"].map(String::from);
-    assert_eq!(light_target(&shell, cwd, 0, false), Some("single-check"));
-    assert_eq!(light_target(&shell, cwd, 0, true), None);
+    assert_eq!(bounded_target(&shell, cwd, 0, false), Some("single-check"));
+    assert_eq!(bounded_target(&shell, cwd, 0, true), None);
     let script = "pnpm run test --runTestsByPath a.test.ts";
     for body in [
         r#"{"test":"jest","pretest":"prepare"}"#,
@@ -162,7 +162,8 @@ fn reviewed_helper_must_match_argv_and_contents() {
     let dir = tempdir().unwrap();
     let script = dir.path().join("helper.py");
     let digest = format!("{:x}", Sha256::digest(b"pass"));
-    let config = json!({"light_python":[{"file":"helper.py","args":["--check"],"sha256":digest}]});
+    let config =
+        json!({"reviewed_python":[{"file":"helper.py","args":["--check"],"sha256":digest}]});
     fs::write(&script, b"pass").unwrap();
     let approved = |line| targets::reviewed_helper(dir.path(), &words(line), &config);
     assert!(approved("helper.py --check"));
@@ -212,6 +213,10 @@ fn caps_respect_wrappers_lower_limits_and_tool_delimiters() {
         (
             "node node_modules/jest/bin/jest.js --runInBand=true",
             "node node_modules/jest/bin/jest.js --runInBand=true",
+        ),
+        (
+            "turbo run build --concurrency=8",
+            "turbo run build --concurrency=3",
         ),
         ("pnpm verify", "pnpm verify"),
     ] {
@@ -278,13 +283,25 @@ fn lock_order_and_worktree_scoping() {
     let locks = |line, kind, mode| {
         let isolated = command_worktree(line, root)
             .is_some_and(|dir| dir.join(".devq/isolated-ports").is_file());
-        exclusive_locks(&words(line), kind, mode, root, isolated)
+        exclusive_locks(
+            &words(line),
+            kind,
+            mode,
+            root,
+            &crate::plugins::Effects {
+                isolated_ports: isolated,
+                ..Default::default()
+            },
+        )
     };
     let a = locks("pnpm -C a test:e2e", "project", None);
     let b = locks("pnpm -C b test:e2e", "project", None);
     assert_eq!(a.len(), 1);
     assert_ne!(a, b);
-    assert_eq!(a, locks("git -C a push", "git-pre-push", Some("--heavy")));
+    assert_eq!(
+        a,
+        locks("git -C a push", "git-pre-push", Some("--exclusive"))
+    );
     assert_eq!(
         locks("pnpm -C a exec playwright test", "device-e2e", None),
         [a[0].as_str(), "dev-limit-shared.lock"]
@@ -293,7 +310,7 @@ fn lock_order_and_worktree_scoping() {
         locks("cd a && test:e2e && cd b", "compound", None),
         ["dev-limit-shared.lock"]
     );
-    assert!(locks("git -C a commit", "git-pre-commit", Some("--heavy")).is_empty());
+    assert!(locks("git -C a commit", "git-pre-commit", Some("--exclusive")).is_empty());
     fs::remove_file(root.join("a/.devq/isolated-ports")).unwrap();
     assert_eq!(
         locks("pnpm -C a test:e2e", "project", None),

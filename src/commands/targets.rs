@@ -1,6 +1,7 @@
-//! Only bounded literal commands qualify immediately. Learned eligibility is
-//! separate: a larger file list never makes a cold command light.
-use super::{basename, first, has, hook, node_entry, python_args, skip_assignments, HEAVY_TARGET};
+//! Identify literal targets for worker flags and command-specific resource history.
+use super::{
+    basename, first, has, hook, node_entry, python_args, skip_assignments, INTEGRATION_TARGET,
+};
 use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -34,7 +35,7 @@ pub(super) fn reviewed_helper(cwd: &Path, args: &[String], policy: &Value) -> bo
     if script.starts_with('-') || !script.ends_with(".py") {
         return false;
     }
-    let Some(rules) = policy["light_python"].as_array() else {
+    let Some(rules) = policy["reviewed_python"].as_array() else {
         return false;
     };
     for rule in rules {
@@ -67,7 +68,7 @@ fn unittest(args: &[String], cwd: &Path) -> Option<&'static str> {
             continue;
         }
         if arg.starts_with('-')
-            || HEAVY_TARGET.is_match(arg)
+            || INTEGRATION_TARGET.is_match(arg)
             || !TEST_NAME.is_match(basename(arg))
             || !cwd.join(arg).is_file()
         {
@@ -183,7 +184,7 @@ fn file_batch(name: &str, args: &[String], cwd: &Path, learned: bool) -> Option<
             let value = value.or_else(|| it.next())?;
             if value.is_empty()
                 || value.starts_with('-')
-                || (matches!(key, "--config" | "-c") && HEAVY_TARGET.is_match(value))
+                || (matches!(key, "--config" | "-c") && INTEGRATION_TARGET.is_match(value))
             {
                 return None;
             }
@@ -228,7 +229,8 @@ fn file_batch(name: &str, args: &[String], cwd: &Path, learned: bool) -> Option<
     for path in &paths {
         if !cwd.join(path).is_file()
             || (testing
-                && (HEAVY_TARGET.is_match(path) || (name != "pytest" && !JS_TEST.is_match(path))))
+                && (INTEGRATION_TARGET.is_match(path)
+                    || (name != "pytest" && !JS_TEST.is_match(path))))
         {
             return None;
         }
@@ -244,7 +246,7 @@ fn file_batch(name: &str, args: &[String], cwd: &Path, learned: bool) -> Option<
     })
 }
 
-pub(super) fn light_target(
+pub(super) fn bounded_target(
     argv: &[String],
     cwd: &Path,
     depth: usize,
@@ -259,7 +261,7 @@ pub(super) fn light_target(
         _ if !learned && super::mobile::classify(name, args) == Some(super::mobile::QUERY) => {
             return Some(super::mobile::QUERY);
         }
-        "env" => return light_target(skip_assignments(args), cwd, depth + 1, learned),
+        "env" => return bounded_target(skip_assignments(args), cwd, depth + 1, learned),
         "sh" | "bash" | "zsh" if args.len() == 2 && matches!(first(args), "-c" | "-lc") => {
             let raw = &args[1];
             if learned
@@ -285,7 +287,7 @@ pub(super) fn light_target(
             if has(parts, &["--test"]) && parts.iter().any(|p| basename(p) == "node") {
                 return None;
             }
-            return light_target(parts, &dir, depth + 1, false);
+            return bounded_target(parts, &dir, depth + 1, false);
         }
         "pnpm" | "npm" | "yarn" | "bun" | "npx" => {
             let mut dir = cwd.to_owned();
@@ -306,7 +308,7 @@ pub(super) fn light_target(
                 }
                 let mut inner = vec!["jest".into()];
                 inner.extend_from_slice(tests);
-                let kind = light_target(&inner, &dir, depth + 1, learned)?;
+                let kind = bounded_target(&inner, &dir, depth + 1, learned)?;
                 return if learned {
                     Some(kind)
                 } else {
@@ -325,7 +327,7 @@ pub(super) fn light_target(
             } else {
                 return None;
             }
-            return light_target(args, &dir, depth + 1, learned);
+            return bounded_target(args, &dir, depth + 1, learned);
         }
         _ => {}
     }

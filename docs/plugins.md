@@ -61,3 +61,20 @@ and symlinked plugin files fail validation. Use `devq plugins` for a diagnostic.
 Move a broken file outside the directory or give it a non-JSON extension.
 Plugins are data only. A repository cannot install one by supplying a marker.
 They cannot run scripts, grant agent permissions or replace the original command.
+
+## Browser locks
+
+With an `isolated_ports` rule, a headless Playwright test can take the
+worktree lock plus a shared machine lock in either of these cases.
+
+- The command runs `node <allocator.mjs> -- playwright test` and the
+  allocator resolves to the exact marker configured in the port rule.
+- The worktree also contains a regular `.devq/isolated-browser` file
+  declaring that direct `playwright test` runs use independent ports,
+  profiles and output directories. Only add it where this is guaranteed.
+
+Check for `worktree` and `browser-shared` with `devq why`. Shared browser
+jobs in different worktrees may overlap. The same worktree stays serialized.
+Explicit exclusivity, UI or debug mode, custom configuration or output
+arguments, port overrides and recognized remote endpoints keep machine
+exclusion. The scheduler never launches the allocator to inspect a command.

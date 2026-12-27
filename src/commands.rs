@@ -6,7 +6,7 @@ mod targets;
 #[cfg(test)]
 mod tests;
 
-use hook::heavy_segment;
+use hook::finite_segment;
 pub use hook::hook_result;
 pub use limits::prepare;
 use regex::Regex;
@@ -17,15 +17,15 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
-use targets::light_target;
+use targets::bounded_target;
 
-static HEAVY_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
+static GATE_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(verify|validate|check|test|e2e|build|typecheck|lint|coverage|accept)(?:[:_-].*)?$",
     )
     .unwrap()
 });
-static HEAVY_TARGET: LazyLock<Regex> = LazyLock::new(|| {
+static INTEGRATION_TARGET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r"(?i)(?:^|[./_-])(?:integration|e2e|acceptance|playwright|testcontainers?|docker|maestro|simctl|push-gate|prepush|pre-push)(?:[./_-]|$)"
 ).unwrap()
@@ -110,11 +110,109 @@ fn python_args(mut args: &[String]) -> &[String] {
     args
 }
 
+// Keep the wrapper, directory, script and operation. Normalize only
+// target lists of known tools. Environment values and unknown commands
+// remain part of the digest and never appear in timing rows.
+fn operation(args: &[String]) -> Option<usize> {
+    let mut a = skip_assignments(args);
+    if basename(first(a)) == "env" {
+        a = skip_assignments(&a[1..]);
+    }
+    match basename(first(a)) {
+        "pnpm" | "npm" | "yarn" | "bun" => {
+            a = &a[1..];
+            if matches!(first(a), "-C" | "--dir") {
+                a = a.get(2..)?;
+            }
+            if matches!(first(a), "exec" | "run") {
+                a = &a[1..];
+            }
+            if first(a) == "--" {
+                a = &a[1..];
+            }
+        }
+        "npx" => {
+            a = &a[1..];
+            if matches!(first(a), "-y" | "--yes") {
+                a = &a[1..];
+            }
+        }
+        _ => {}
+    }
+    let n = match executable(first(a)) {
+        "eslint" | "prettier" | "jest" | "pytest" | "swiftlint" => 1,
+        "vitest" if matches!(first(&a[1..]), "run" | "--run") => 2,
+        "playwright" if first(&a[1..]) == "test" => 2,
+        "cargo" | "swift" | "go" | "ruff"
+            if matches!(
+                first(&a[1..]),
+                "build" | "test" | "check" | "clippy" | "vet"
+            ) =>
+        {
+            2
+        }
+        "node" | "python" | "python3" | "bash" | "sh"
+            if a.get(1).is_some_and(|x| !x.starts_with('-')) =>
+        {
+            2
+        }
+        task if a.len() < args.len() && GATE_SCRIPT.is_match(task) => 1,
+        _ => return None,
+    };
+    // Preserve selectors such as --project and --config. Only discard
+    // positional targets after the last option and its possible value.
+    let rest = &a[n..];
+    let opts = rest
+        .iter()
+        .rposition(|s| s.starts_with('-'))
+        .map_or(0, |i| {
+            if rest[i].contains('=')
+                || matches!(
+                    rest[i].as_str(),
+                    "--" | "--runInBand" | "--runTestsByPath" | "--fix"
+                )
+            {
+                i + 1
+            } else {
+                (i + 2).min(rest.len())
+            }
+        });
+    Some(args.len() - rest.len() + opts)
+}
+
+pub fn workload_group(args: &[String], tool: &str) -> Option<Vec<String>> {
+    if tool == "shell" && args.len() == 3 && matches!(args[1].as_str(), "-c" | "-lc") {
+        let mut parts = hook::chain(&args[2])?;
+        let mut known = false;
+        for part in parts.iter_mut().step_by(2) {
+            if let Some(n) = operation(part) {
+                part.truncate(n);
+                known = true;
+            }
+        }
+        return known.then(|| {
+            vec![
+                args[0].clone(),
+                args[1].clone(),
+                serde_json::to_string(&parts).unwrap(),
+            ]
+        });
+    }
+    if matches!(
+        basename(first(args)),
+        "env" | "npm" | "pnpm" | "yarn" | "bun" | "npx"
+    ) {
+        let n = operation(args)?;
+        return Some(args[..n].to_vec());
+    }
+    None
+}
+
 pub fn shared(args: &[String]) -> bool {
     SHARED.is_match(&args.join(" "))
 }
 
-pub fn is_light(kind: &str) -> bool {
+pub fn is_bounded(kind: &str) -> bool {
     matches!(
         kind,
         "single-test"
@@ -136,7 +234,7 @@ pub fn classify(mut argv: &[String], bounded: bool) -> String {
             return "other".into();
         }
         if bounded {
-            if let Some(kind) = light_target(argv, cwd, 0, false) {
+            if let Some(kind) = bounded_target(argv, cwd, 0, false) {
                 return kind.into();
             }
         }
@@ -220,17 +318,17 @@ pub fn classify(mut argv: &[String], bounded: bool) -> String {
         "jest" | "vitest" | "pytest" | "ctest" | "unittest" | "node"
             if name != "node" || has(args, &["--test"]) =>
         {
-            if args.iter().any(|a| HEAVY_TARGET.is_match(a)) {
+            if args.iter().any(|a| INTEGRATION_TARGET.is_match(a)) {
                 "integration-or-gate"
             } else {
                 "suite"
             }
         }
         "pnpm" | "npm" | "yarn" | "bun" | "turbo" | "npx" | "git" => "project",
-        _ if heavy_segment(argv, 0) => "project",
+        _ if finite_segment(argv, 0) => "project",
         _ if (matches!(name, "node" | "ruby") || name.starts_with("python"))
             && !first(args).starts_with('-')
-            && args.iter().any(|a| HEAVY_TARGET.is_match(a)) =>
+            && args.iter().any(|a| INTEGRATION_TARGET.is_match(a)) =>
         {
             "integration-or-gate"
         }
@@ -250,44 +348,13 @@ pub fn history_runner(args: &[String], kind: &str) -> Option<String> {
         || shared(args)
         || args
             .iter()
-            .any(|a| HEAVY_TARGET.is_match(a) || PROTECTED.is_match(a))
+            .any(|a| INTEGRATION_TARGET.is_match(a) || PROTECTED.is_match(a))
     {
         return None;
     }
-    light_target(args, Path::new("."), 0, true)
+    bounded_target(args, Path::new("."), 0, true)
         .filter(|r| matches!(*r, "jest" | "vitest"))
         .map(String::from)
-}
-
-pub fn can_demote(args: &[String], kind: &str) -> bool {
-    if history_runner(args, kind).is_some() {
-        return true;
-    }
-    let Some((program, rest)) = args.split_first() else {
-        return false;
-    };
-    let name = basename(program);
-    let python = name.starts_with("python");
-    let rest = if python { python_args(rest) } else { rest };
-    let helper = kind == "other"
-        && (python || matches!(name, "node" | "ruby"))
-        && !has(rest, &["--run"])
-        && !first(rest).starts_with('-')
-        && Path::new(first(rest)).is_file();
-    let checks = kind == "checks"
-        && matches!(
-            name,
-            "eslint" | "ruff" | "swiftlint" | "prettier" | "py_compile"
-        );
-    (helper || checks)
-        && !shared(args)
-        && !args[1..].iter().any(|a| {
-            let stem = Path::new(a)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            HEAVY_TARGET.is_match(a) || HEAVY_SCRIPT.is_match(stem)
-        })
 }
 
 /// Only fixed labels may be logged. Do not return arbitrary filenames or arguments.
@@ -414,9 +481,81 @@ pub fn effects(
 }
 
 pub const MACHINE: &str = "dev-limit-shared.lock";
+// Internal lock mode, never a file name. Shares the existing machine inode.
+pub const BROWSER: &str = "browser-shared";
+
+fn isolated_browser(args: &[String], cwd: &Path, root: &Path, markers: &[String]) -> bool {
+    let [program, rest @ ..] = args else {
+        return false;
+    };
+    // Port overrides and remote browser endpoints can point two otherwise
+    // independent worktrees at the same service.
+    if env::vars_os().any(|(key, value)| {
+        !value.is_empty()
+            && key.to_str().is_some_and(|k| {
+                matches!(
+                    k,
+                    "GITHUB_ACTIONS"
+                        | "PORT"
+                        | "PW_TEST_CONNECT_WS_ENDPOINT"
+                        | "PWDEBUG"
+                        | "PLAYWRIGHT_WS_ENDPOINT"
+                        | "BROWSER_WS_ENDPOINT"
+                ) || k.ends_with("_PORT")
+                    || k.ends_with("_CDP_ENDPOINT")
+            })
+    }) {
+        return false;
+    }
+    let playwright = match (basename(program), rest) {
+        ("node", [script, sep, tool, tail @ ..])
+            if sep == "--" && basename(tool) == "playwright" =>
+        {
+            // Only the actual allocator registered in the user's port rule
+            // can guarantee independent ports for a wrapped browser launch.
+            let Ok(path) = cwd.join(script).canonicalize() else {
+                return false;
+            };
+            if !markers
+                .iter()
+                .any(|m| root.join(m) == path && m.ends_with(".mjs"))
+            {
+                return false;
+            }
+            tail
+        }
+        (name, rest) if crate::plugins::marker_present(root, ".devq/isolated-browser") => {
+            match (name, rest) {
+                ("playwright", a) => a,
+                ("npx", [tool, a @ ..]) if tool == "playwright" => a,
+                ("pnpm" | "npm" | "yarn" | "bun", [exec, tool, a @ ..])
+                    if exec == "exec" && tool == "playwright" =>
+                {
+                    a
+                }
+                _ => return false,
+            }
+        }
+        _ => return false,
+    };
+    first(playwright) == "test"
+        && !playwright.iter().any(|a| {
+            a.starts_with("--ui")
+                || a.starts_with("--debug")
+                || a.starts_with("--config")
+                || a.starts_with("-c")
+                || a.starts_with("--output")
+                || a.starts_with("--headed")
+                || a.starts_with("--browser")
+                || a == "-C"
+                || a.starts_with("--user-data-dir")
+        })
+}
 
 pub fn lock_scope(name: &str) -> &'static str {
-    if name == MACHINE {
+    if name == BROWSER {
+        BROWSER
+    } else if name == MACHINE {
         "machine"
     } else {
         mobile::scope(name).unwrap_or("worktree")
@@ -428,14 +567,14 @@ pub fn exclusive_locks(
     kind: &str,
     mode: Option<&str>,
     cwd: &Path,
-    isolated_ports: bool,
+    effects: &crate::plugins::Effects,
 ) -> Vec<String> {
     static OWN_PORTS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:push-gate|pre-?push|git push|test:(?:e2e|accept))\b").unwrap()
     });
     let text = args.join(" ");
     let push = kind == "git-pre-push";
-    let force = mode == Some("--heavy");
+    let force = mode == Some("--exclusive");
     let device = mobile::lock(kind);
     let compound_device = kind == "compound"
         && (text.contains("devicectl")
@@ -458,7 +597,8 @@ pub fn exclusive_locks(
     };
     // Opt in only if the repository already assigns independent ports per
     // worktree. The marker never disables a device or explicit machine lock.
-    let Some(root) = isolated_ports
+    let Some(root) = effects
+        .isolated_ports
         .then(|| command_worktree(&text, cwd))
         .flatten()
     else {
@@ -466,7 +606,13 @@ pub fn exclusive_locks(
     };
     let key = format!("{:x}", Sha256::digest(root.as_os_str().as_bytes()));
     let mut locks = vec![format!("dev-limit-worktree-{}.lock", &key[..16])];
-    if !push && (needs_resource || SHARED.is_match(&OWN_PORTS.replace_all(&text, ""))) {
+    if !force
+        && device.is_none()
+        && !compound_device
+        && isolated_browser(args, cwd, &root, &effects.port_markers)
+    {
+        locks.push(BROWSER.into());
+    } else if !push && (needs_resource || SHARED.is_match(&OWN_PORTS.replace_all(&text, ""))) {
         locks.push(resource.into());
     }
     locks

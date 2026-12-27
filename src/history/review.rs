@@ -1,4 +1,4 @@
-use super::{logs, measured, number, truthy, vote, window};
+use super::{logs, measured, number, truthy, window};
 use anyhow::{ensure, Result};
 use chrono::{Local, TimeZone};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
@@ -78,9 +78,10 @@ pub(super) fn read_review(paths: &[PathBuf], keys: &[&str]) -> (Vec<V>, Vec<V>) 
             }
         }
         let sql = match keys.len() {
-            0 => "SELECT samples FROM profiles",
+            0 => "SELECT samples FROM profiles WHERE length(digest)=64",
             1 => "SELECT samples FROM profiles WHERE digest=?",
-            _ => "SELECT samples FROM profiles WHERE digest IN (?,?)",
+            2 => "SELECT samples FROM profiles WHERE digest IN (?,?)",
+            _ => "SELECT samples FROM profiles WHERE digest IN (?,?,?)",
         };
         let mut statement = db.prepare(sql)?;
         let mut result = statement.query(params_from_iter(keys))?;
@@ -116,12 +117,8 @@ fn wait_summary(mut waits: Vec<V>) -> V {
 
 #[derive(Default)]
 struct Counts {
-    light: Vec<V>,
-    heavy: Vec<V>,
+    pool: Vec<V>,
     excluded: usize,
-    moved: usize,
-    moved_failed: usize,
-    borrowed: usize,
 }
 
 impl Counts {
@@ -143,44 +140,30 @@ impl Counts {
         if end <= now - 86400. || end > now + 1. {
             return;
         }
-        // Queue delay belongs to the original lane. Count cancellations too.
-        let bucket = match (r["initial_lane"].as_str(), r["lane"].as_str()) {
-            (Some("heavy"), Some("light")) => {
-                self.moved += 1;
-                if r["exit_code"].as_f64() != Some(0.) {
-                    self.moved_failed += 1;
-                }
-                &mut self.heavy
-            }
-            (Some("light"), Some("heavy")) => {
-                self.borrowed += 1;
-                &mut self.light
-            }
-            (_, Some("light")) => &mut self.light,
-            (_, Some("heavy")) => &mut self.heavy,
-            _ => return,
-        };
-        bucket.push(r["wait_ms"].clone());
+        self.pool.push(r["wait_ms"].clone());
         self.excluded += (!valid) as usize;
     }
 }
 
 type Groups = HashMap<String, Vec<V>>;
 
-fn save_sample(groups: &mut Groups, mut r: V, saved: bool) {
+fn save_sample(groups: &mut Groups, mut r: V) {
     // Use an allow-list even when rebuilding from a previous snapshot. Never
     // persist argv, project names, paths, output or free-form event fields.
-    let light = if saved {
-        r["light"] == true
-    } else {
-        r["lane"] == "light"
-    };
-    let eligible = if saved {
-        r["eligible"] == true
-    } else {
-        r["can_demote"] == true && r["reason"] != "forced-heavy"
-    };
-    r.as_object_mut().unwrap().retain(|k, _| {
+    if let Some(floor) = super::trace_floor(&r) {
+        r["trace_floor"] = json!(floor);
+    }
+    let valid_family = r["family"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("f:"))
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    r.as_object_mut().unwrap().retain(|k, v| {
+        if matches!(k.as_str(), "trace_floor" | "sustained_cores") {
+            return v.as_f64().is_some_and(|n| (0.0..=4096.).contains(&n));
+        }
+        if k == "family" {
+            return valid_family;
+        }
         matches!(
             k.as_str(),
             "profile"
@@ -189,12 +172,11 @@ fn save_sample(groups: &mut Groups, mut r: V, saved: bool) {
                 | "wait_ms"
                 | "peak_mib"
                 | "cpu_cores"
+                | "workers"
                 | "partial_tree"
                 | "exit_code"
         )
     });
-    r["light"] = json!(light);
-    r["eligible"] = json!(eligible);
     groups
         .entry(r["profile"].as_str().unwrap().to_owned())
         .or_default()
@@ -270,37 +252,37 @@ pub(super) fn review_at(paths: &[PathBuf], cfg: &V, now: f64) -> Result<V> {
     let mut counts = Counts::default();
     for sample in saved {
         if valid_key(&sample) && measured(&sample, cfg, now) {
-            save_sample(&mut groups, sample, true);
+            save_sample(&mut groups, sample);
         }
     }
     logs::visit_rows(paths, &[], |row| {
         let valid = valid_key(&row) && measured(&row, cfg, now);
         counts.observe(&row, valid, now);
         if valid {
-            save_sample(&mut groups, row, false);
+            save_sample(&mut groups, row);
         }
     })?;
-    let (mut promote, mut demote, mut total) = (0usize, 0usize, 0usize);
-    let mut votes = HashMap::<&str, usize>::new();
+    let mut total = 0;
     for group in groups.values_mut() {
         *group = window(std::mem::take(group), cfg);
         total += group.len();
-        let choice = vote(group, cfg);
-        *votes.entry(choice.unwrap_or("unchanged")).or_default() += 1;
-        let last = group.last().unwrap();
-        if choice == Some("history-small") {
-            demote += (last["light"] != true && last["eligible"] == true) as usize;
-        } else if choice.is_some() {
-            promote += (last["light"] == true) as usize;
+    }
+    let summary = json!({"date":day,"last_24h":{"pool":wait_summary(counts.pool)},
+               "excluded_24h":counts.excluded,"profiles":groups.len(),"samples":total});
+    // Index one bounded family window for cold starts. The next daily
+    // pass rebuilds this index from exact profiles only.
+    let mut families = Groups::new();
+    for row in groups.values().flatten() {
+        if let Some(key) = row["family"].as_str() {
+            families
+                .entry(key.to_owned())
+                .or_default()
+                .push(row.clone());
         }
     }
-    let summary = json!({
-        "date":day,
-        "last_24h":{"heavy":wait_summary(counts.heavy),"light":wait_summary(counts.light)},
-        "moved_24h":counts.moved, "moved_failed_24h":counts.moved_failed,
-        "borrowed_24h":counts.borrowed, "excluded_24h":counts.excluded,
-        "profiles":groups.len(),"samples":total,"votes":votes,"promote":promote,"demote":demote
-    });
+    for (key, rows) in families {
+        groups.insert(key, window(rows, cfg));
+    }
     reports.push(summary.clone());
     persist(&path, &reports, &groups)?;
     Ok(summary)

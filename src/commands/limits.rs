@@ -1,7 +1,8 @@
 //! Native flags are only added to recognized launchers. Opaque scripts receive
 //! environment defaults and retain their original arguments.
 use super::{
-    executable, first, has, heavy_segment, history_runner, is_light, node_entry, skip_assignments,
+    executable, finite_segment, first, has, history_runner, is_bounded, node_entry,
+    skip_assignments,
 };
 use regex::Regex;
 use std::collections::HashMap;
@@ -208,7 +209,7 @@ pub(super) fn cap_command(argv: &[String], mut workers: usize, env: &Env) -> Vec
     };
     let mut args = inner[extra..].to_vec();
     match name {
-        "xcodebuild" if heavy_segment(inner, 0) => {
+        "xcodebuild" if finite_segment(inner, 0) => {
             if has(
                 &args,
                 &[
@@ -238,7 +239,7 @@ pub(super) fn cap_command(argv: &[String], mut workers: usize, env: &Env) -> Vec
                 );
             }
         }
-        "swift" if matches!(first(&args), "test" | "build") && heavy_segment(inner, 0) => {
+        "swift" if matches!(first(&args), "test" | "build") && finite_segment(inner, 0) => {
             let mut rest = args.split_off(1);
             cap_jobs(&mut rest, &["--jobs", "-j"], workers, true);
             if args[0] == "test" && has(&rest, &["--parallel"]) && !has(&rest, &["--no-parallel"]) {
@@ -247,13 +248,13 @@ pub(super) fn cap_command(argv: &[String], mut workers: usize, env: &Env) -> Vec
             args.extend(rest);
         }
         "go" => go_jobs(&mut args, workers, env),
-        "turbo" if heavy_segment(inner, 0) => {
+        "turbo" if finite_segment(inner, 0) => {
             args = bound_flag(&args, &["--concurrency"], workers, false)
         }
         "playwright" if has(&args, &["test"]) => {
             args = bound_flag(&args, &["--workers"], workers, false)
         }
-        "vitest" if heavy_segment(inner, 0) => {
+        "vitest" if finite_segment(inner, 0) => {
             args = bound_flag(&args, &["--maxWorkers", "--max-workers"], workers, false)
         }
         "jest" => {
@@ -310,7 +311,7 @@ pub fn prepare(args: &[String], env: &mut Env, workers: usize, kind: &str) -> Ve
     if git_hook
         || matches!(kind, "nested-suite" | "jest-script")
         || history_runner(args, kind).as_deref() == Some("jest")
-        || (is_light(kind) && args.iter().any(|s| s.contains("jest")))
+        || (is_bounded(kind) && args.iter().any(|s| s.contains("jest")))
     {
         let preload = crate::asset("dev_limit_jest.cjs");
         // Optional when running just the binary. A nonexistent --require would

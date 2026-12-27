@@ -1,5 +1,4 @@
-//! Compatible with the existing private dev-limit logs and daily SQLite snapshots.
-//! Only exact command digests cross worktrees. Queue time never influences resource votes.
+//! Private local forecasts. Queue time never influences resource estimates.
 use anyhow::{ensure, Result};
 use serde_json::{json, Value as V};
 use sha2::{Digest, Sha256};
@@ -13,7 +12,7 @@ mod review;
 mod tests;
 
 pub use logs::{log_paths, record};
-pub use review::{latest_review, review_path, review_queue};
+pub use review::{latest_review, review_queue};
 
 pub fn history_policy(adaptive: &V) -> Result<V> {
     let Some(cfg) = adaptive.get("history") else {
@@ -23,22 +22,13 @@ pub fn history_policy(adaptive: &V) -> Result<V> {
         cfg.is_object() && cfg.get("enabled").is_none_or(V::is_boolean),
         "history.enabled must be boolean"
     );
-    if cfg["enabled"] != true {
-        return Ok(V::Null);
-    }
-    ensure!(
-        cfg.get("recheck_seconds")
-            .is_none_or(|x| x.as_u64().is_some_and(|n| n <= 60)),
-        "invalid history.recheck_seconds"
-    );
     for name in [
         "window",
         "days",
         "min_samples",
         "reserve_mib",
         "padding_pct",
-        "cold_light_mib",
-        "cold_heavy_mib",
+        "cold_mib",
         "swap_burst_mib",
         "swap_hold_seconds",
     ] {
@@ -55,14 +45,6 @@ pub fn history_policy(adaptive: &V) -> Result<V> {
         2 <= min && min <= window && window <= 100 && cfg["padding_pct"].as_u64().unwrap() <= 100,
         "invalid history sample window or padding"
     );
-    for unit in ["mib", "seconds", "cores"] {
-        let lo = number(&cfg[format!("light_{unit}")]);
-        let hi = number(&cfg[format!("heavy_{unit}")]);
-        ensure!(
-            0.0 < lo && lo < hi && hi < 1e7,
-            "invalid history thresholds for {unit}"
-        );
-    }
     Ok(cfg.clone())
 }
 
@@ -117,8 +99,11 @@ fn wait_ms(row: &V) -> f64 {
 }
 
 pub fn measured(row: &V, cfg: &V, now: f64) -> bool {
+    row["exit_code"].as_i64() == Some(0) && observation(row, cfg, now)
+}
+
+fn observation(row: &V, cfg: &V, now: f64) -> bool {
     row["profile"].is_string()
-        && row["exit_code"].as_i64() == Some(0)
         && !truthy(&row["signal"])
         && ["queued_at", "peak_mib", "cpu_cores", "run_ms"]
             .iter()
@@ -128,6 +113,32 @@ pub fn measured(row: &V, cfg: &V, now: f64) -> bool {
         && number(&row["peak_mib"]) > 0.
         && number(&row["run_ms"]) > 0.
         && (0.0..=number(&cfg["days"]) * 86400.).contains(&(now - number(&row["queued_at"])))
+}
+
+// Historic traces can bound CPU demand only if every bin represents
+// exactly one interval. Merged bins contain maxima, not average rates.
+fn trace_floor(r: &V) -> Option<f64> {
+    if r.get("cpu_seconds_tree").is_some() || r["partial_tree"] != false {
+        return None;
+    }
+    let trace = r["usage_trace"].as_array()?;
+    if trace.is_empty() || trace.len() > 32 || trace.len() as u64 != r["tree_samples"].as_u64()? {
+        return None;
+    }
+    let duration = r["run_ms"].as_f64()?;
+    let mut last = 0;
+    let mut total = 0.;
+    for bin in trace {
+        let end = bin[0].as_u64()?;
+        let rate = bin[1].as_u64()?;
+        if end <= last || end as f64 > duration || rate > 4_096_000 {
+            return None;
+        }
+        total += (end - last) as f64 * rate as f64;
+        last = end;
+    }
+    let floor = (total / duration).floor() / 1000.;
+    (floor > number(&r["cpu_cores"]) + 0.001).then_some(floor)
 }
 
 fn finished(row: &V) -> f64 {
@@ -162,14 +173,81 @@ fn window(rows: Vec<V>, cfg: &V) -> Vec<V> {
     unique
 }
 
+// Scope related invocations to one directory, tool and operation. Include
+// the entry point for scripts so unrelated helpers never share a profile.
+pub fn family_key(cwd: &Path, args: &[String], kind: &str, tool: &str) -> String {
+    let prefix = match tool {
+        "pre-commit" | "pre-push" => 0,
+        "python-inline" | "python-module" | "wrapper" => args.len(),
+        _ if args
+            .first()
+            .is_some_and(|s| matches!(s.rsplit('/').next(), Some("env" | "npx")))
+            || args
+                .get(1)
+                .is_some_and(|s| matches!(s.as_str(), "-C" | "--dir" | "exec")) =>
+        {
+            args.len()
+        }
+        "node-script" | "python-script" | "shell"
+            if args.get(1).is_some_and(|s| s.starts_with('-')) =>
+        {
+            args.len()
+        }
+        "package-other" if args.get(1).is_some_and(|s| s == "run") => 3,
+        "shell" | "node-script" | "python-script" | "swift" | "go" | "git" | "make" | "ruby"
+        | "xcrun" | "package-other" | "other" => 2,
+        _ => 1,
+    };
+    let normalized = crate::commands::workload_group(args, tool);
+    let group = profile_key(
+        cwd,
+        normalized
+            .as_deref()
+            .unwrap_or(&args[..prefix.min(args.len())]),
+        &format!("family:{tool}:{kind}"),
+    );
+    format!("f:{group}")
+}
+
+#[derive(Default)]
+pub struct Recent {
+    pub rows: Vec<V>,
+    pub daily: usize,
+    pub shared: bool,
+    pub demand: f64,
+}
+
+// Only the latest exact invocation can warn about work outside the worker
+// limit. A failed attempt may raise a retry's CPU reservation briefly, but
+// never supplies a success, a memory estimate or a worker ceiling.
+fn excess(row: &V, now: f64) -> f64 {
+    if row["partial_tree"] != false || number(&row["run_ms"]) < 1000. {
+        return 0.;
+    }
+    let workers = row["workers"].as_u64().unwrap_or_default();
+    let rate = match row["exit_code"].as_i64() {
+        Some(0) => row["sustained_cores"].as_f64().unwrap_or_default(),
+        Some(1..=125) if (0.0..=900.0).contains(&(now - finished(row))) => {
+            number(&row["cpu_cores"])
+        }
+        _ => return 0.,
+    };
+    if workers > 0 && (workers as f64 + 0.5..=4096.).contains(&rate) {
+        rate
+    } else {
+        0.
+    }
+}
+
 pub fn recent_runs(
     paths: &[PathBuf],
     key: &str,
     cfg: &V,
     previous: Option<&str>,
-) -> (Vec<V>, usize) {
+    family: &str,
+) -> Recent {
     let now = crate::wall();
-    let mut keys = vec![key];
+    let mut keys = vec![key, family];
     if let Some(old) = previous.filter(|&old| !old.is_empty() && old != key) {
         keys.push(old);
     }
@@ -178,16 +256,54 @@ pub fn recent_runs(
         .iter()
         .filter_map(|r| Some((r["profile"].as_str()?.to_owned(), r["queued_at"].as_f64()?)))
         .collect();
-    let mut rows = Vec::new();
+    let mut exact = Vec::new();
+    let mut related = Vec::new();
+    let mut latest = 0.;
+    let mut demand = 0.;
     let mut select = |r: V| {
-        if r["profile"].as_str().is_some_and(|p| keys.contains(&p)) && measured(&r, cfg, now) {
-            rows.push(r);
+        if !observation(&r, cfg, now) {
+            return;
+        }
+        if r["profile"] == key && finished(&r) >= latest && r["exit_code"].is_i64() {
+            latest = finished(&r);
+            demand = excess(&r, now);
+        }
+        if r["exit_code"] != 0 {
+            return;
+        }
+        if r["profile"] == key || r["profile"].as_str() == previous {
+            exact.push(r);
+        } else if r["family"] == family {
+            related.push(r);
         }
     };
     saved.into_iter().for_each(&mut select);
-    // A missing or inaccessible live log must not prevent a launch.
     let _ = logs::visit_rows(paths, &keys, select);
-    let rows = window(rows, cfg);
+    let mut rows = window(exact, cfg);
+    let min = cfg["min_samples"].as_u64().unwrap() as usize;
+    let mut shared = false;
+    if !related.is_empty() && rows.iter().filter(|r| r["partial_tree"] != true).count() < min {
+        // Keep the exact observations even if newer siblings fill the window.
+        let mut others = window(related, cfg);
+        let space = cfg["window"].as_u64().unwrap() as usize - rows.len();
+        others.drain(..others.len().saturating_sub(space));
+        // Sparse evidence can raise a request immediately. The cold memory
+        // floor and worker-cap guard still require complete measurements.
+        if !others.is_empty() {
+            shared = true;
+            rows.extend(others);
+            rows.sort_by(|a, b| finished(a).total_cmp(&finished(b)));
+        }
+    }
+    // Apply the correction only after merging identical log and daily
+    // measurements. Leave the raw metrics intact for deduplication.
+    for row in &mut rows {
+        if let Some(floor) = trace_floor(row).or_else(|| row["trace_floor"].as_f64()) {
+            if floor > number(&row["cpu_cores"]) && floor <= 4096. {
+                row["cpu_cores"] = json!(floor);
+            }
+        }
+    }
     let count = rows
         .iter()
         .filter(|r| {
@@ -196,57 +312,43 @@ pub fn recent_runs(
                 .any(|(key, t)| r["profile"] == key.as_str() && number(&r["queued_at"]) == *t)
         })
         .count();
-    (rows, count)
-}
-
-pub fn vote(rows: &[V], cfg: &V) -> Option<&'static str> {
-    let min = cfg["min_samples"].as_u64().unwrap() as usize;
-    let recent = &rows[rows.len().saturating_sub(min)..];
-    for r in recent.iter().rev() {
-        if number(&r["peak_mib"]) >= number(&cfg["heavy_mib"]) {
-            return Some("history-mib");
-        }
-        if number(&r["cpu_cores"]) >= number(&cfg["heavy_cores"]) {
-            return Some("history-cores");
-        }
-        if number(&r["run_ms"]) >= 1000. * number(&cfg["heavy_seconds"]) {
-            return Some("history-seconds");
-        }
-    }
-    if recent.len() < min || recent.iter().any(|r| r["partial_tree"] == true) {
-        return None;
-    }
-    let small = recent
-        .iter()
-        .filter(|r| {
-            number(&r["peak_mib"]) <= number(&cfg["light_mib"])
-                && number(&r["cpu_cores"]) <= number(&cfg["light_cores"])
-                && number(&r["run_ms"]) <= 1000. * number(&cfg["light_seconds"])
-        })
-        .count();
-    if small == min {
-        Some("history-small")
-    } else if small == 0 {
-        Some("history-sustained")
-    } else {
-        None
+    Recent {
+        rows,
+        daily: count,
+        shared,
+        demand,
     }
 }
 
-pub fn predict(rows: &[V], cfg: &V) -> V {
+pub fn predict(rows: &[V], cfg: &V, exact: Option<&str>) -> V {
     let Some(last) = rows.last() else {
         return json!({"samples":0});
     };
+    // A full family window can hide a costly exact run below the P90.
+    // Keep its observed demand as a floor while borrowing sibling history.
+    let priority: Vec<_> = rows
+        .iter()
+        .filter(|r| exact.is_some_and(|id| r["profile"] == id))
+        .collect();
     let upper = |key: &str| {
         let mut values: Vec<_> = rows.iter().map(|r| &r[key]).collect();
         let p90 = (9 * values.len()).div_ceil(10) - 1;
         let (_, selected, _) =
             values.select_nth_unstable_by(p90, |a, b| number(a).total_cmp(&number(b)));
-        if number(&last[key]) >= number(selected) {
-            &last[key]
-        } else {
-            *selected
-        }
+        priority
+            .iter()
+            .map(|r| &r[key])
+            .chain([&last[key]])
+            .fold(
+                *selected,
+                |high, v| {
+                    if number(v) >= number(high) {
+                        v
+                    } else {
+                        high
+                    }
+                },
+            )
     };
     let peak = upper("peak_mib");
     let seconds = number(upper("run_ms")) / 1000.;
@@ -256,41 +358,30 @@ pub fn predict(rows: &[V], cfg: &V) -> V {
            "peak_mib":peak, "cpu_cores":upper("cpu_cores"), "seconds":seconds, "padded_mib":padded})
 }
 
-pub fn request_size(forecast: &V, cfg: &V, lane: &str) -> u64 {
+// A job that used its entire allocation may scale further on an idle host.
+// Only infer a lower ceiling from runs that actually had spare workers.
+pub fn worker_cap(rows: &[V], forecast: &V, cfg: &V) -> Option<usize> {
+    let demand = (forecast["cpu_cores"].as_f64()?.ceil() as u64).max(1);
+    let mut spare = 0;
+    for row in rows.iter().filter(|r| r["partial_tree"] != true) {
+        let Some(workers) = row["workers"].as_u64() else {
+            continue;
+        };
+        if workers > demand {
+            spare += 1;
+        } else if number(&row["cpu_cores"]).ceil() >= demand as f64 {
+            return None;
+        }
+    }
+    (spare >= cfg["min_samples"].as_u64().unwrap()).then_some(demand as usize)
+}
+
+pub fn request_size(forecast: &V, cfg: &V) -> u64 {
     let floor = if forecast["complete"].as_u64().unwrap_or(0) < cfg["min_samples"].as_u64().unwrap()
     {
-        cfg[if lane == "heavy" {
-            "cold_heavy_mib"
-        } else {
-            "cold_light_mib"
-        }]
-        .as_u64()
-        .unwrap()
+        cfg["cold_mib"].as_u64().unwrap()
     } else {
         128
     };
     floor.max(forecast["padded_mib"].as_u64().unwrap_or(0))
-}
-
-pub fn learned_lane(
-    args: &[String],
-    kind: &str,
-    lane: &str,
-    reason: &str,
-    mode: Option<&str>,
-    rows: &[V],
-    cfg: &V,
-) -> (String, String) {
-    if !rows.is_empty() && mode != Some("--heavy") {
-        match vote(rows, cfg) {
-            Some("history-small") => {
-                if lane == "heavy" && crate::commands::can_demote(args, kind) {
-                    return ("light".into(), "history-small".into());
-                }
-            }
-            Some(choice) if lane == "light" => return ("heavy".into(), choice.into()),
-            _ => {}
-        }
-    }
-    (lane.into(), reason.into())
 }

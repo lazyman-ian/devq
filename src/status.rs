@@ -2,94 +2,56 @@ use crate::{child, history, host, monotonic, scheduler, wall, Policy};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value as V};
 use std::{
-    fs::{File, OpenOptions},
-    io::{self, ErrorKind, IsTerminal, Read, Write},
+    fs::OpenOptions,
+    io::{self, ErrorKind, IsTerminal, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
     time::Duration,
 };
 
-enum State {
-    Free,
-    Held(File),
-    Absent,
+fn held(path: &Path) -> Option<bool> {
+    conflicts(path, libc::LOCK_SH)
 }
-
-fn inspect(path: &Path) -> io::Result<(State, Option<File>)> {
+fn conflicts(path: &Path, mode: i32) -> Option<bool> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((State::Absent, None)),
-        Err(e) => return Err(e),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
     };
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-        Ok((State::Free, Some(file)))
+    if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
+        Some(false)
     } else {
-        let e = io::Error::last_os_error();
-        if e.kind() != ErrorKind::WouldBlock {
-            return Err(e);
-        }
-        Ok((State::Held(file), None))
+        (io::Error::last_os_error().kind() == ErrorKind::WouldBlock).then_some(true)
     }
-}
-
-fn held(path: &Path) -> Option<bool> {
-    inspect(path).ok().map(|(s, _)| matches!(s, State::Held(_)))
-}
-
-fn reserved(base: &Path, limits: [(&str, usize); 2]) -> Option<u64> {
-    let gate = inspect(&base.with_file_name("dev-limit-memory.lock")).ok()?;
-    // Keep the gate during all read-side reservation probes.
-    match gate.0 {
-        State::Absent => return Some(0),
-        State::Held(_) => return None,
-        State::Free => (),
-    }
-    let mut total = 0u64;
-    for (lane, n) in limits {
-        for slot in 1..=n {
-            let path = base.with_file_name(format!("dev-limit-reserve-{lane}-{slot}"));
-            if let State::Held(f) = inspect(&path).ok()?.0 {
-                let mut text = String::new();
-                f.take(32).read_to_string(&mut text).ok()?;
-                total = total.checked_add(text.parse::<u64>().ok()?)?;
-            }
-        }
-    }
-    Some(total)
 }
 
 fn view(base: &Path, policy: &Policy, report: &V) -> V {
     let snap = host::vm_snapshot();
-    let max = policy.adaptive["max_heavy"]
-        .as_u64()
-        .map(|n| n as usize)
-        .unwrap_or(policy.heavy);
     let mut v = json!({"workers":policy.workers,"available_mib":snap.map(|s|s.0),"swapout_mib_total":snap.map(|s|s.1),
         "memory":host::memory_level(),"thermal":host::thermal_level(),"latest_review":report,
         "admitting":held(&base.with_file_name("dev-limit-admission.lock")),"machine_lock":held(&base.with_file_name("dev-limit-shared.lock"))});
+    if v["machine_lock"] == false {
+        v["machine_shared"] = json!(conflicts(
+            &base.with_file_name(crate::commands::MACHINE),
+            libc::LOCK_EX
+        ));
+    }
+    if v["memory"].is_null() && snap.is_some() {
+        v["memory_source"] = json!("vm-swap");
+    }
     for (scope, file) in crate::commands::mobile::SCOPES {
         v["mobile_locks"][scope] = json!(held(&base.with_file_name(file)));
     }
-    for (lane, n, normal) in [
-        ("light", policy.light, policy.light),
-        ("heavy", max, policy.heavy),
-    ] {
-        let mut busy = 0;
-        let mut unknown = 0;
-        for path in scheduler::slot_paths(base, lane, n) {
-            match held(&path) {
-                Some(true) => busy += 1,
-                None => unknown += 1,
-                _ => (),
-            }
-        }
-        v[lane] = json!({"busy":busy,"unknown":unknown,"normal":normal,"maximum":n});
-    }
-    let claimed = reserved(base, [("light", policy.light), ("heavy", max)]);
+
+    let cores = policy.adaptive["cores"].as_u64().unwrap() as usize;
+    let usage = scheduler::pool::usage(base, cores);
+    v["pool"] = json!({"busy":usage.as_ref().map(|u|u.active),"cores":cores,"ram_mib":policy.adaptive["ram_mib"],
+            "reserved_cores":usage.as_ref().map(|u|u.reserved_cores())});
+    let claimed = usage.map(|u| u.mib);
     v["reserved_mib"] = json!(claimed);
     if let Some(reserve) = policy.cfg["reserve_mib"].as_u64() {
         v["reserve_mib"] = json!(reserve);
@@ -107,36 +69,35 @@ fn text(v: &V) -> String {
     }
 }
 fn human(v: &V) -> String {
-    let count = |lane: &str| {
-        let r = &v[lane];
-        let extra = if r["maximum"] != r["normal"] {
-            format!(" (up to {})", r["maximum"])
-        } else {
-            String::new()
-        };
-        let used = if r["unknown"] == 0 {
-            text(&r["busy"])
-        } else {
-            "?".into()
-        };
-        format!("{lane} {used}/{}{extra}", r["normal"])
-    };
     let lock = |key: &str| match v[key].as_bool() {
         Some(true) => "busy",
         Some(false) => "free",
         _ => "unknown",
     };
     let machine = if v["machine_lock"] == false
-        && crate::commands::mobile::SCOPES
-            .iter()
-            .any(|(scope, _)| v["mobile_locks"][scope] == true)
+        && (v["machine_shared"] == true
+            || crate::commands::mobile::SCOPES
+                .iter()
+                .any(|(scope, _)| v["mobile_locks"][scope] == true))
     {
         "shared"
     } else {
         lock("machine_lock")
     };
-    let mut buf=format!("devq   {}   {}   workers ≤{}\nLocks  admission {}   machine {}\nHost   thermal {}   memory {}   reserved {} MiB   room {} MiB",
-        count("light"),count("heavy"),v["workers"],lock("admitting"),machine,text(&v["thermal"]),text(&v["memory"]),text(&v["reserved_mib"]),text(&v["room_mib"]));
+    let pool = &v["pool"];
+    let queue = format!(
+        "pool {} active   CPU {} of {} cores reserved   RAM {} MiB",
+        text(&pool["busy"]),
+        text(&pool["reserved_cores"]),
+        pool["cores"],
+        pool["ram_mib"]
+    );
+    let memory = v["memory"]
+        .as_str()
+        .or_else(|| v["memory_source"].as_str())
+        .unwrap_or("?");
+    let mut buf=format!("devq   {queue}   workers ≤{}\nLocks  admission {}   machine {}\nHost   thermal {}   memory {}   reserved {} MiB   room {} MiB",
+        v["workers"],lock("admitting"),machine,text(&v["thermal"]),memory,text(&v["reserved_mib"]),text(&v["room_mib"]));
     for (scope, _) in crate::commands::mobile::SCOPES {
         if v["mobile_locks"][scope] == true {
             buf += &format!("\nMobile  {scope} busy");
@@ -162,23 +123,13 @@ fn human(v: &V) -> String {
         )
     }
     let report = &v["latest_review"];
-    if let Some(last) = report["last_24h"].as_object() {
-        let mut lines = vec![];
-        for lane in ["light", "heavy"] {
-            if let Some(r) = last.get(lane) {
-                if let (Some(n @ 1..), Some(wait)) = (r["count"].as_u64(), r["p95_ms"].as_f64()) {
-                    lines.push(format!("{lane} {}s (n={n})", wait / 1000.))
-                }
-            }
-        }
-        if lines.is_empty() {
-            lines.push("no jobs".into())
-        }
+    let last = &report["last_24h"]["pool"];
+    if let (Some(n), Some(wait)) = (last["count"].as_u64(), last["p95_ms"].as_f64()) {
         buf += &format!(
-            "\nReview {}   prior 24h wait P95   {}",
+            "\nReview {}   prior 24h wait P95   pool {}s (n={n})",
             text(&report["date"]),
-            lines.join("   ")
-        )
+            wait / 1000.
+        );
     }
     buf
 }
@@ -284,6 +235,9 @@ pub fn decision(v: &V, human: bool) -> Result<i32> {
             locks.iter().map(text).collect::<Vec<_>>().join(" then ")
         );
     }
+    if let Some(cores) = v.get("cores") {
+        line += &format!("\nHost   {cores} cores   {} MiB RAM", v["ram_mib"]);
+    }
     if let Some(p) = v.get("prediction") {
         line += &format!(
             "\nMemory {} MiB requested   {} MiB protected\nHistory {} runs",
@@ -295,10 +249,6 @@ pub fn decision(v: &V, human: bool) -> Result<i32> {
                 p["peak_mib"], p["cpu_cores"], p["seconds"]
             )
         }
-        if v["may_borrow"] == true {
-            line +=
-                "\nCan borrow one idle heavy slot if light slots are full and host load permits."
-        }
     }
     writeln!(io::stdout().lock(), "{line}")?;
     Ok(0)
@@ -308,24 +258,25 @@ pub fn decision(v: &V, human: bool) -> Result<i32> {
 mod tests {
     use super::*;
     #[test]
-    fn read_only_and_busy_reservations() {
+    fn pooled_status_does_not_mix_prior_lane_percentiles() {
         let d = tempfile::tempdir().unwrap();
-        let base = d.path().join("heavy.lock");
-        let limits = [("light", 2), ("heavy", 3)];
-        assert_eq!(reserved(&base, limits), Some(0));
-        assert_eq!(d.path().read_dir().unwrap().count(), 0);
-        let gate = File::create(d.path().join("dev-limit-memory.lock")).unwrap();
-        let mut f = File::create(d.path().join("dev-limit-reserve-light-1")).unwrap();
-        f.write_all(b"738").unwrap();
-        assert_eq!(reserved(&base, limits), Some(0));
-        unsafe {
-            libc::flock(f.as_raw_fd(), libc::LOCK_EX);
-        }
-        assert_eq!(reserved(&base, limits), Some(738));
-        unsafe {
-            libc::flock(gate.as_raw_fd(), libc::LOCK_EX);
-        }
-        assert_eq!(reserved(&base, limits), None);
+        let p = Policy::parse(json!({})).unwrap();
+        let machine = d.path().join("dev-limit-shared.lock");
+        std::os::unix::fs::symlink("missing", &machine).unwrap();
+        let mut state = view(
+            &d.path().join("queue"),
+            &p,
+            &json!({"last_24h":{"light":{"count":5,"p95_ms":200}}}),
+        );
+        assert_eq!(state["machine_lock"], V::Null);
+        assert_eq!(state["pool"]["busy"], 0);
+        assert_eq!(state["reserved_mib"], 0);
+        assert!(!human(&state).contains("light"));
+        state["memory"] = V::Null;
+        state["memory_source"] = json!("vm-swap");
+        assert!(human(&state).contains("memory vm-swap"));
+        state["latest_review"]["last_24h"] = json!({"pool":{"count":2,"p95_ms":300}});
+        assert!(human(&state).contains("pool 0.3s (n=2)"));
     }
     #[test]
     fn watch_requires_fresh_samples() {

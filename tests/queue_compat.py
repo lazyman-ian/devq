@@ -19,11 +19,6 @@ import unittest
 
 
 SCRIPT = Path(sys.argv.pop(1)).resolve(strict=True) if __name__ == "__main__" else None
-HISTORY = dict(enabled=True, window=12, days=30, min_samples=3, recheck_seconds=1,
-               light_mib=768, heavy_mib=1536, light_seconds=10, heavy_seconds=30,
-               light_cores=1.2, heavy_cores=1.75, reserve_mib=8192,
-               cold_light_mib=768, cold_heavy_mib=4096, padding_pct=25,
-               swap_burst_mib=128, swap_hold_seconds=10)
 
 
 def profile_key(cwd, args, kind):
@@ -50,24 +45,18 @@ class QueueTests(unittest.TestCase):
         self.config.parent.mkdir(parents=True)
         self.lock = self.root / "queue.lock"
         self.host = self.root / "sensor.json"
-        self.set_sensor(60)
+        self.set_sensor(20)
         self.configure()
         # Stop before launching anything if this is a release binary.
         policy = self.inspect("--show-policy")
         self.assertEqual(policy["lock_file"], str(self.lock), "requires --features fixtures")
         self.assertEqual(policy["timing_logs"][0], str(self.log))
 
-    def configure(self, heavy=1, adaptive=False):
-        data = dict(workers=3, light_jobs=2, heavy_jobs=2 if adaptive else heavy)
-        if adaptive:
-            data["adaptive"] = dict(enabled=True, max_heavy=3, expand_below=55,
-                                    reduce_at=70, busy_at=85, stable_seconds=2)
-            if adaptive == 2:
-                data["adaptive"]["history"] = HISTORY
-        atomic_json(self.config, data)
+    def configure(self):
+        atomic_json(self.config, dict(workers=3))
 
     def set_sensor(self, cpu, available=32000):
-        atomic_json(self.host, dict(available_mib=available, swapouts=0, memory="normal",
+        atomic_json(self.host, dict(cores=12,ram_mib=32768,available_mib=available, swapouts=0, memory="normal",
                                     thermal="nominal", cpu_pct=cpu))
 
     def environment(self):
@@ -96,8 +85,7 @@ class QueueTests(unittest.TestCase):
             if child.stderr:
                 child.stderr.close()
 
-    def launch(self, args, cwd=None, mode=None, heavy=1, adaptive=False):
-        self.configure(heavy, adaptive)
+    def launch(self, args, cwd=None, mode=None):
         child = subprocess.Popen(
             [str(SCRIPT), *([mode] if mode else []), "--", *args],
             cwd=cwd or self.root, env=self.environment(), stdout=subprocess.PIPE,
@@ -105,43 +93,16 @@ class QueueTests(unittest.TestCase):
         self.children.append(child)
         return child
 
-    def enqueued(self, child):
-        # Read just the queue announcement, leaving all later diagnostics intact.
-        line = bytearray()
-        fd = child.stderr.fileno()
-        while not line.endswith(b"\n"):
-            self.assertTrue(select.select([fd], [], [], 3)[0], "missing queue announcement")
-            byte = os.read(fd, 1)
-            self.assertTrue(byte, "launcher exited before queueing")
-            line.extend(byte)
-        self.assertIn(b"heavy queue", line)
-
     def ready(self, path):
         deadline = time.monotonic() + 7
         while not path.exists():
             self.assertLess(time.monotonic(), deadline, "fixture never started")
             time.sleep(0.02)
 
-    def blocked_helper(self, code=0, mode=None):
-        # --heavy changes admission, not the history key. Use distinct script
-        # paths so a real measurement in one case cannot change the next cap.
-        helper = self.root/("forced.py" if mode else "inspect.py")
-        helper.write_text("import os,sys\nfrom pathlib import Path\n"
-                          "print(os.environ['DEV_LIMIT_LANE'],os.environ['DEV_LIMIT_WORKERS'],flush=True)\n"
-                          "with open('runs','a') as f: f.write('1')\n"
-                          "print('child output',file=sys.stderr)\n"
-                          f"sys.exit({code})")
-        args = [sys.executable, str(helper)]
-        key = profile_key(self.root.resolve(),args,"other")
-        self.set_sensor(80)
-        child = self.launch(args,self.root,mode=mode,adaptive=2)
-        self.enqueued(child)
-        return child, key
-
     def add_runs(self, key, count=3, **changes):
         for i in range(count):
             row = dict(queued_at=time.time()-50+i, profile=key, wait_ms=20000, run_ms=1000,
-                       cpu_cores=.5,peak_mib=150,exit_code=0,partial_tree=False,lane="heavy")
+                       cpu_cores=.5,peak_mib=150,exit_code=0,partial_tree=False,lane="pool")
             self.log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with self.log.open("a") as stream:
                 print(json.dumps(dict(row, **changes)), file=stream)
@@ -152,87 +113,27 @@ class QueueTests(unittest.TestCase):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return fd
 
-    def test_move_behind_gate_notifies_parent_once_and_propagates_failure(self):
-        self.hold("dev-limit-admission.lock")
-        child,key = self.blocked_helper(code=23)
-        self.add_runs(key)
-        stdout,stderr = child.communicate(timeout=5)
-        self.assertEqual(child.returncode,23,stderr)
-        self.assertEqual(stdout.strip(),"light 1")
-        self.assertIn("waiting behind",stderr)
-        self.assertIn("heavy -> light (history-small)",stderr)
-        self.assertIn("child output",stderr)
-        self.assertEqual(stderr.count("moved job finished (light), exit=23"),1)
-        self.assertEqual((self.root/"runs").read_text(),"1")
-        rows=self.records()
-        self.assertEqual(len(rows),4)
-        row=rows[-1]
-        self.assertEqual((row["initial_lane"],row["lane"],row["samples"],row["exit_code"]),("heavy","light",3,23))
-        self.assertGreaterEqual(row["wait_ms"],row["moved_ms"])
-        self.assertNotIn("inspect.py",json.dumps(row))
-        report = self.inspect("--queue-review")
-        self.assertEqual((report["moved_24h"],report["moved_failed_24h"]),(1,1))
-        self.assertEqual(report["last_24h"]["light"]["count"],0)
-        self.hold("dev-limit-light-1.lock")
-        self.hold("dev-limit-reserve-light-1")
-
-    def test_move_at_front_respects_memory_and_light_capacity(self):
-        self.hold("queue.lock")
-        self.hold("dev-limit-heavy-2.lock")
-        self.hold("dev-limit-light-1.lock")
-        busy = self.hold("dev-limit-light-2.lock")
-        child,key = self.blocked_helper()
-        self.add_runs(key)
-        # Exercise at least one real two-second admission cycle in each state.
-        time.sleep(2.25)
-        self.assertIsNone(child.poll())
-        self.set_sensor(80, available=500)
-        fcntl.flock(busy,fcntl.LOCK_UN)
-        time.sleep(2.25)
-        self.assertIsNone(child.poll())
-        self.set_sensor(80)
-        stdout,stderr = child.communicate(timeout=4)
-        self.assertEqual((child.returncode,stdout.strip()),(0,"light 1"),stderr)
-        self.assertIn("exit=0",stderr)
-        self.assertEqual(self.records()[-1]["slot"],2)
-        self.hold("dev-limit-admission.lock")
-
-    def test_queued_forced_or_unproven_stays_heavy(self):
-        gate=self.hold("dev-limit-admission.lock")
-        for mode in [None,"--heavy"]:
-            child,key=self.blocked_helper(mode=mode)
-            # Keep projected CPU below 85% even on a single core. This case
-            # exercises queue eligibility at 80%, not the predicted-CPU cap.
-            self.add_runs(key, partial_tree=mode is None, cpu_cores=0.02)
-            time.sleep(1.2)
-            self.assertIsNone(child.poll())
-            fcntl.flock(gate,fcntl.LOCK_UN)
-            stdout,stderr=child.communicate(timeout=5)
-            self.assertEqual(stdout.strip(),"heavy 2",stderr)
-            self.assertNotIn("heavy -> light",stderr)
-            fcntl.flock(gate,fcntl.LOCK_EX|fcntl.LOCK_NB)
-
-    def test_forced_heavy_honors_cpu_history_from_the_same_command(self):
+    def test_exclusive_honors_cpu_history_from_the_same_command(self):
         helper = self.root/"budget.py"
         helper.write_text("import os; print(os.environ['DEV_LIMIT_LANE'],os.environ['DEV_LIMIT_WORKERS'])")
         args = [sys.executable,str(helper)]
         self.set_sensor(80)
         self.add_runs(profile_key(self.root,args,"other"), count=1,
-                      cpu_cores=(os.cpu_count() or 1)*0.1)
-        child=self.launch(args,self.root,mode="--heavy",adaptive=2)
+                      cpu_cores=2.1)
+        child=self.launch(args,self.root,mode="--exclusive")
         stdout,stderr=child.communicate(timeout=5)
         self.assertEqual(child.returncode,0,stderr)
-        self.assertEqual(stdout.strip(),"heavy 1",stderr)
+        self.assertEqual(stdout.strip(),"pool 1",stderr)
         self.assertIn("decision=predicted-cpu",stderr)
 
     def test_live_admission_counts_holes_and_inherits_worker_limit(self):
         # Real lock files and independent launchers, with only the sensor readings simulated.
-        self.set_sensor(40)
+        self.set_sensor(15)
         def launch(key):
             return self.launch([str(SCRIPT), "--", sys.executable, "-c",
                 "import os,sys,time;from pathlib import Path;p=Path(sys.argv[1]);"
                 "p.write_text(os.environ['DEV_LIMIT_WORKERS']+os.environ['VITEST_MAX_FORKS']);"
-                "\nwhile not Path('go'+p.name).exists():time.sleep(.02)", key], self.root, heavy=2, adaptive=True)
+                "\nwhile not Path('go'+p.name).exists():time.sleep(.02)", key], self.root)
         a = launch("a")
         self.ready(self.root / "a")
         b = launch("b")
@@ -251,6 +152,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(b.wait(timeout=3), 0)
         time.sleep(.25)
         self.assertFalse((self.root / "d").exists())
+        self.set_sensor(75)
         (self.root / "goc").touch()
         self.assertEqual(c.wait(timeout=3), 0)
         self.ready(self.root / "d")
@@ -259,9 +161,10 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(d.wait(timeout=3), 0)
         rows = self.records()
         self.assertEqual([r["workers"] for r in rows], [3, 3, 2, 1])
-        self.assertEqual([r["decision"] for r in rows], ["normal", "normal", "spare", "busy"])
+        self.assertEqual([r["decision"] for r in rows], ["balanced", "balanced", "balanced", "warm"])
 
     def test_different_repositories_share_one_queue(self):
+        self.set_sensor(0, available=6144)
         a, b = self.root / "repo-a", self.root / "repo-b"
         a.mkdir(); b.mkdir()
         ready, release, second = self.root / "ready", self.root / "release", self.root / "second"
@@ -294,64 +197,25 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(run.returncode, 39, run.stderr)
         self.assertEqual(run.stdout, b"origin\npath with spaces\n" + refs)
         row, = self.records()
-        self.assertEqual((row["lane"], row["exit_code"]), ("heavy", 39))
+        self.assertEqual((row["lane"], row["exit_code"]), ("pool", 39))
 
     def records(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
-    def test_light_classification_is_narrow(self):
-        file = str(self.root / "foo.test.js")
-        Path(file).touch()
-        for args in [["node", "--test", file], ["pnpm", "exec", "vitest", "run", file],
-                     ["jest", "--runTestsByPath", file], ["pytest", file + "::test_x"]]:
-            self.assertEqual(self.explain(args)["kind"], "single-test")
-        self.assertEqual(self.explain(["eslint", file])["kind"], "single-check")
-        for args in [["vitest", "run"], ["jest", file], ["pytest", str(self.root)],
-                     ["pnpm", "verify"], ["playwright", "test", file], ["xcodebuild"],
-                     ["node", "--test", file, file, file, file], ["bash", "-c", "pnpm test"]]:
-            self.assertEqual(self.explain(args)["lane"], "heavy")
-
-    def test_two_light_slots_alongside_one_heavy_and_timing(self):
-        def hold(key, mode):
-            return self.launch([sys.executable, "-c",
-                "from pathlib import Path;import time,sys;Path('ready'+sys.argv[1]).touch();\n"
-                "while not Path('go'+sys.argv[1]).exists():time.sleep(.01)", key],
-                self.root, mode)
-        a = hold("a", "--heavy")
-        b = hold("b", "--light")
-        c = hold("c", "--light")
-        for key in "abc":
-            self.ready(self.root / ("ready" + key))
-        waiting = hold("d", "--light")
-        time.sleep(.3)
-        self.assertFalse((self.root / "readyd").exists())
-        (self.root / "goc").touch()
-        self.ready(self.root / "readyd")
-        for key in "abd":
-            (self.root / ("go" + key)).touch()
-        for p in [a,b,c,waiting]:
-            self.assertEqual(p.wait(timeout=3), 0)
-        rows = self.records()
-        self.assertEqual(sorted(r["lane"] for r in rows), ["heavy","light","light","light"])
-        self.assertEqual({r["slot"] for r in rows if r["lane"]=="light"}, {1,2})
-        self.assertGreater(max(r["wait_ms"] for r in rows), 100)
-        self.assertGreater(max(r["run_ms"] for r in rows), 200)
-        self.assertNotIn(str(self.root), json.dumps(rows))
-        self.assertNotIn("ready", json.dumps(rows))
-
-    def test_two_heavy_slots_share_the_machine_but_not_ports_or_devices(self):
+    def test_resource_waiters_do_not_claim_memory(self):
+        self.set_sensor(0, available=8192)
         def hold(key, *extra, mode=None):
             return self.launch([sys.executable, "-c",
                 "from pathlib import Path;import time,sys;Path('ready'+sys.argv[1]).touch();\n"
                 "while not Path('go'+sys.argv[1]).exists():time.sleep(.01)", key, *extra],
-                self.root, mode, heavy=2)
+                self.root, mode)
         def started(key):
             return (self.root / ("ready" + key)).exists()
         def go(key):
             (self.root / ("go" + key)).touch()
         jobs = [hold("a", "scripts/e2e-local.sh")]
         self.ready(self.root / "readya")
-        jobs += [hold("b", "pnpm test:e2e"), hold("c", mode="--heavy")]
+        jobs += [hold("b", "pnpm test:e2e"), hold("c", mode="--exclusive")]
         time.sleep(.6)
         self.assertFalse(started("b") or started("c"))
         # The jobs waiting for the shared lock hold no slot, so an ordinary one takes the second.
@@ -384,11 +248,11 @@ class QueueTests(unittest.TestCase):
 
     def test_only_jobs_that_share_ports_or_a_device_take_a_lock(self):
         for args, mode in [(["bash", "scripts/e2e/run.sh"], None), (["git", "push"], None),
-                           (["pre-push"], "--heavy"), (["pytest", "tests/test_db.py"], "--heavy"),
+                           (["pre-push"], "--exclusive"), (["pytest", "tests/test_db.py"], "--exclusive"),
                            (["bash", "-lc", "pnpm drive:web"], None)]:
             with self.subTest(args=args):
                 self.assertEqual(self.locks(args, self.root, mode), ["dev-limit-shared.lock"])
-        for args, mode in [(["pnpm", "verify"], None), (["/x/source/pre-commit"], "--heavy"),
+        for args, mode in [(["pnpm", "verify"], None), (["/x/source/pre-commit"], "--exclusive"),
                            (["vitest", "run"], None)]:
             with self.subTest(args=args):
                 self.assertEqual(self.locks(args, self.worktree("w" + args[0].replace("/", "")), mode), [])
@@ -396,7 +260,7 @@ class QueueTests(unittest.TestCase):
     def test_a_worktree_with_its_own_ports_shares_them_with_no_other(self):
         a, b, old = self.worktree("a"), self.worktree("b"), self.worktree("old", own_ports=False)
         for args, mode in [(["bash", "scripts/push-gate.sh"], None), (["git", "push", "-u", "origin", "x"], None),
-                           (["/x/source/pre-push"], "--heavy"), (["pnpm", "test:e2e", "account.spec.ts"], None),
+                           (["/x/source/pre-push"], "--exclusive"), (["pnpm", "test:e2e", "account.spec.ts"], None),
                            (["bash", "-lc", "cd app && pnpm test:accept"], None),
                            (["bash", "scripts/prepush.sh"], None)]:
             with self.subTest(args=args):
@@ -407,15 +271,58 @@ class QueueTests(unittest.TestCase):
                 self.assertNotEqual(own, self.locks(args, b, mode))
                 self.assertEqual(self.locks(args, old, mode), ["dev-limit-shared.lock"])
 
-    def test_a_phone_a_direct_playwright_and_an_explicit_heavy_job_stay_alone_on_the_machine(self):
+    def test_a_phone_a_direct_playwright_and_an_exclusive_job_stay_alone_on_the_machine(self):
         a = self.worktree("a")
         gate = self.locks(["bash", "scripts/push-gate.sh"], a)
         for args, mode in [(["bash", "scripts/e2e/run.sh"], None), (["pnpm", "e2e:local", "web"], None),
                            (["pnpm", "exec", "playwright", "test"], None), (["agent-device", "open"], None),
                            (["bash", "-lc", "pnpm test:e2e && xcrun simctl list"], None),
-                           (["pytest", "tests/test_db.py"], "--heavy")]:
+                           (["pytest", "tests/test_db.py"], "--exclusive")]:
             with self.subTest(args=args):
                 self.assertEqual(self.locks(args, a, mode), [*gate, "dev-limit-shared.lock"])
+
+    def test_browser_sharing_requires_isolation_and_preserves_machine_exclusion(self):
+        a,b = self.worktree("browser-a"),self.worktree("browser-b")
+        tool = self.root / "playwright"
+        tool.write_text(f'#!{sys.executable}\nimport sys,time\nfrom pathlib import Path\n'
+                        'p=Path(sys.argv[2]);p.touch()\nwhile not p.with_suffix(".go").exists():time.sleep(.02)\n')
+        tool.chmod(0o700)
+        for cwd in (a,b):
+            (cwd / ".devq").mkdir(exist_ok=True)
+            (cwd / ".devq/isolated-browser").touch()
+        args = [str(tool), "test"]
+        environment = self.environment
+        self.environment = lambda: {k:v for k,v in environment().items()
+                                    if not k.endswith(("_PORT","_CDP_ENDPOINT")) and k not in
+                                    ("GITHUB_ACTIONS","PORT","PW_TEST_CONNECT_WS_ENDPOINT",
+                                     "PWDEBUG","PLAYWRIGHT_WS_ENDPOINT","BROWSER_WS_ENDPOINT")}
+        self.assertEqual(self.explain(args,a)["locks"], ["worktree","browser-shared"])
+        for extra in ("--ui","--debug","--config=elsewhere","--output=/tmp/test"):
+            self.assertEqual(self.explain(args+[extra],a)["locks"], ["worktree","machine"])
+        x=self.launch(args+["first"],a)
+        y=self.launch(args+["other"],b)
+        self.ready(a/"first")
+        self.ready(b/"other")
+        self.assertTrue(self.inspect("--status","--json")["machine_shared"])
+        z=self.launch(args+["same"],a)
+        exclusive=self.launch(args+["exclusive"],self.root,"--exclusive")
+        time.sleep(.18)
+        self.assertFalse((a/"same").exists() or (self.root/"exclusive").exists())
+        for cwd,name,child in ((a,"first",x),(b,"other",y),(a,"same",z),(self.root,"exclusive",exclusive)):
+            (cwd/(name+".go")).touch()
+        for child in (x,y,z,exclusive):
+            self.assertEqual(child.wait(timeout=6),0)
+        plugin=self.home/".config/devq/plugins.d/ports.json"
+        plugin.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(plugin,dict(version=1,name="ports",rules=[dict(marker="ports.mjs",isolated_ports=True)]))
+        (a/"ports.mjs").touch()
+        (a/".devq/isolated-browser").unlink()
+        wrapped=["node","../ports.mjs","--","playwright","test"]
+        self.assertEqual(self.explain(wrapped,a/"app")["locks"],["worktree","browser-shared"])
+        self.assertEqual(self.explain(wrapped,a/"app","--exclusive")["locks"],["worktree","machine"])
+        self.assertEqual(self.explain(["node","other.mjs",*wrapped[2:]],a)["locks"],["worktree","machine"])
+        self.environment = lambda: dict(environment(), E2E_WEB_PORT="3100")
+        self.assertEqual(self.explain(wrapped,a/"app")["locks"],["worktree","machine"])
 
     def test_the_worktree_is_the_one_the_command_goes_to(self):
         a, b = self.worktree("a"), self.worktree("b")
@@ -432,7 +339,7 @@ class QueueTests(unittest.TestCase):
         def gate(key, cwd):
             return self.launch([sys.executable, "-c",
                 "from pathlib import Path;import time,sys;r=Path(sys.argv[1]);r.with_name('ready'+r.name).touch();\n"
-                "while not r.with_name('go'+r.name).exists():time.sleep(.01)", str(self.root / key), "push-gate"], cwd, heavy=3)
+                "while not r.with_name('go'+r.name).exists():time.sleep(.01)", str(self.root / key), "push-gate"], cwd)
         jobs = [gate("x", a), gate("y", b)]
         self.ready(self.root / "readyx")
         self.ready(self.root / "readyy")
@@ -444,42 +351,17 @@ class QueueTests(unittest.TestCase):
         for job in jobs:
             self.assertEqual(job.wait(timeout=5), 0)
 
-    def test_old_lockf_blocks_heavy_but_not_auto_light(self):
-        marker = self.root / "native"
-        holder = subprocess.Popen(["/usr/bin/lockf","-k",str(self.root/"queue.lock"),
-            sys.executable, "-c", "import time,pathlib;pathlib.Path('native').touch();time.sleep(30)"],
-            cwd=self.root, start_new_session=True)
-        self.children.append(holder)
-        self.ready(marker)
-        file = self.root / "check.py"
-        file.write_text("x = 1")
-        heavy = self.launch([sys.executable, "-m", "py_compile", str(file)], mode="--heavy")
-        light = self.launch([sys.executable, "-m", "py_compile", str(file)])
-        self.assertEqual(light.wait(timeout=3), 0)
-        self.assertIsNone(heavy.poll())
-        heavy.terminate()
-        self.assertEqual(heavy.wait(timeout=3), 143)
-        done, cancelled = self.records()
-        self.assertEqual(done["lane"], "light")
-        self.assertIsNone(cancelled["run_ms"])
-        self.assertEqual(cancelled["signal"], 15)
-
     def test_nested_inherits_and_only_outer_is_timed(self):
-        p = self.launch([str(SCRIPT), "--heavy", "--", sys.executable, "-c",
-                         "import os;print(os.environ['DEV_LIMIT_LANE'])"], mode="--light")
-        self.assertEqual(p.communicate(timeout=3)[0].strip(), "light")
+        p = self.launch([str(SCRIPT), "--exclusive", "--", sys.executable, "-c",
+                         "import os;print(os.environ['DEV_LIMIT_LANE'])"], mode="--single")
+        self.assertEqual(p.communicate(timeout=3)[0].strip(), "pool")
         self.assertEqual(len(self.records()), 1)
-
-    def test_explicit_light_cannot_demote_a_known_heavy_job(self):
-        p = self.launch(["bash", "-c", "echo $DEV_LIMIT_LANE; false && pnpm verify"], mode="--light")
-        self.assertEqual(p.communicate(timeout=3)[0].strip(), "heavy")
-        self.assertEqual(self.records()[0]["exit_code"], 1)
 
     def test_direct_termination_forwards_and_records_signal(self):
         ready = self.root / "start"
         p = self.launch([sys.executable, "-c",
                          "import time,sys,pathlib;pathlib.Path(sys.argv[1]).touch();time.sleep(30)",
-                         str(ready)], mode="--light")
+                         str(ready)], mode="--single")
         self.ready(ready)
         p.terminate()
         self.assertEqual(p.wait(timeout=3), 143)
@@ -494,7 +376,7 @@ class QueueTests(unittest.TestCase):
         child = self.launch([sys.executable, "-c", "pass"])
         self.assertEqual(child.wait(timeout=3), 0)
         row = json.loads(log.read_text())
-        self.assertEqual((row["lane"], row["exit_code"]), ("heavy", 0))
+        self.assertEqual((row["lane"], row["exit_code"]), ("pool", 0))
         self.assertFalse(self.log.exists())
         self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 

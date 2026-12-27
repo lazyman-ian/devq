@@ -25,6 +25,7 @@ pub struct Effects {
     pub worker_env: Vec<String>,
     pub hook: bool,
     pub isolated_ports: bool,
+    pub port_markers: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -146,7 +147,7 @@ impl Rule {
 
 // Reject both file and directory symlinks: the marker must refer to this
 // checkout, even when a path component points to another checkout.
-fn marker_present(root: &Path, marker: &str) -> bool {
+pub(crate) fn marker_present(root: &Path, marker: &str) -> bool {
     let mut path = root.to_owned();
     for part in marker.split('/') {
         path.push(part);
@@ -246,7 +247,10 @@ impl Registry {
                     }
                 }
                 effects.hook |= rule.hook;
-                effects.isolated_ports |= rule.isolated_ports;
+                if rule.isolated_ports {
+                    effects.isolated_ports = true;
+                    effects.port_markers.push(rule.marker.clone().unwrap());
+                }
             }
             if matched {
                 effects.names.push(plugin.name.clone());

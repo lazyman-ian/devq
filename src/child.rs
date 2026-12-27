@@ -1,4 +1,6 @@
 //! Preserve the caller's terminal and exit status. Single foreground job per invocation.
+mod sampling;
+use crate::scheduler::Admission;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::{
@@ -106,45 +108,53 @@ fn cpu(usage: &libc::rusage) -> f64 {
 fn measured_wait(
     child: &mut Child,
     start: f64,
-    before: libc::rusage,
+    before: Option<libc::rusage>,
+    admission: &mut Admission,
     details: &mut Value,
 ) -> io::Result<ExitStatus> {
-    let (mut samples, mut peak, mut partial) = (0u64, 0u64, false);
+    let mut samples = sampling::Samples::new(before.is_some());
+    let mut tree = crate::host::ProcessTree::default();
     let status = loop {
-        let ms = match samples {
-            0 => 150,
-            1..=4 => 600,
-            _ => 1500,
-        };
-        match child.wait_timeout(Duration::from_millis(ms)) {
+        match child.wait_timeout(Duration::from_millis(samples.delay_ms())) {
             Ok(Some(code)) => break code,
             Ok(None) => {
-                let (size, missing) = crate::host::tree_rss(child.id() as i32);
-                partial |= missing;
-                peak = peak.max(size);
-                samples += 1;
+                let usage = tree.sample(child.id() as i32);
+                let target = samples.read(crate::monotonic() - start, usage, admission.original());
+                let old = admission.current();
+                if let Err(e) = admission.update(target) {
+                    eprintln!("devq: cannot update reservation: {e}");
+                    samples.partial = true;
+                    break child.wait()?;
+                }
+                samples.account(crate::monotonic() - start, old, admission.current(), target);
             }
             Err(_) => {
-                partial = true;
+                samples.partial = true;
                 break child.wait()?;
             }
         }
     };
+    admission.cache_exit();
+    let Some(before) = before else {
+        return Ok(status);
+    };
     let elapsed = (crate::monotonic() - start).max(0.001);
     let after = usage();
     let seconds = (cpu(&after) - cpu(&before)).max(0.);
-    let peak = peak.max(after.ru_maxrss.max(0) as u64);
-    details["cpu_seconds"] = json!((seconds * 1e4).round_ties_even() / 1e4);
-    details["cpu_cores"] = json!((seconds / elapsed * 1e3).round_ties_even() / 1e3);
-    details["peak_mib"] = json!(peak.div_ceil(1 << 20));
-    details["tree_samples"] = json!(samples);
-    details["partial_tree"] = json!(partial);
+    samples.peak = samples
+        .peak
+        .max((after.ru_maxrss.max(0) as u64).div_ceil(1 << 20));
+    details["peak_mib"] = json!(samples.peak);
+    let held = admission.current();
+    samples.account(elapsed, held, held, held);
+    samples.finish(details, seconds, elapsed);
     Ok(status)
 }
 
 pub fn run(
     args: &[String],
     env: &HashMap<String, String>,
+    admission: &mut Admission,
     measured: bool,
     started: f64,
     details: &mut Value,
@@ -162,11 +172,7 @@ pub fn run(
             libc::kill(child.id() as i32, sig);
         }
     }
-    let status = if let Some(usage) = before {
-        measured_wait(&mut child, started, usage, details)
-    } else {
-        child.wait()
-    };
+    let status = measured_wait(&mut child, started, before, admission, details);
     PID.store(0, SeqCst);
     let status = status?;
     Ok(status

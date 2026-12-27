@@ -1,11 +1,7 @@
-use super::{
-    locks::{flock, open_lock, read_existing},
-    Slot,
-};
 use crate::{check_cancel, host, monotonic};
-use anyhow::{ensure, Result};
-use serde_json::{json, Value as V};
-use std::{fs::File, io, os::unix::fs::FileExt, path::Path};
+use anyhow::Result;
+use serde_json::Value as V;
+use std::{fs::File, io, os::unix::fs::FileExt};
 
 pub(super) type Ticks = [u32; 4];
 pub(super) type Point = (f64, Ticks);
@@ -21,28 +17,65 @@ fn baselines(gate: &File, now: f64) -> Vec<Point> {
     points
 }
 
-// Called only while owning the admission gate. Reuse recent tick counters,
-// never another job's CPU, thermal, or memory decision.
-pub(super) fn admission_sample(gate: &File, previous: Option<Point>) -> Result<(Option<Ticks>, V)> {
+fn store(gate: &File, points: &[Point]) {
+    // A read-only gate still coordinates admission. The cache is optional.
+    if let Ok(mut bytes) = serde_json::to_vec(&points[points.len().saturating_sub(8)..]) {
+        bytes.resize(1024, b' ');
+        let _ = gate.write_all_at(&bytes, 0);
+    }
+}
+
+// Leave a fresh tick baseline for the next command in a serial pipeline.
+// No timer or background sampler. Never hold up an exiting job for the gate.
+pub(super) fn cache_exit(gate: &File) {
     let now = monotonic();
     let mut points = baselines(gate, now);
+    if points.last().is_some_and(|p| now - p.0 < 0.1) {
+        return;
+    }
+    if let Some(ticks) = host::cpu_ticks() {
+        points.push((now, ticks));
+        store(gate, &points);
+    }
+}
+
+fn interval(cores: usize) -> f64 {
+    // Keep a longer interval on small hosts with fewer ticks per sample.
+    if cores >= 8 {
+        0.05
+    } else {
+        0.1
+    }
+}
+
+// Called only while owning the admission gate. Reuse recent tick counters,
+// never another job's CPU, thermal, or memory decision.
+pub(super) fn admission_sample(
+    gate: &File,
+    previous: Option<Point>,
+    cores: usize,
+) -> Result<(Option<Ticks>, V)> {
+    let now = monotonic();
+    let mut points = baselines(gate, now);
+    let window = interval(cores);
     let baseline = points
         .iter()
         .rev()
-        .find(|(stamp, _)| now - stamp >= 0.25)
+        .find(|(stamp, _)| now - stamp >= window)
         .copied()
-        .or_else(|| previous.filter(|p| (0.25..=3.0).contains(&(now - p.0))))
+        .or_else(|| previous.filter(|p| (window..=2.0).contains(&(now - p.0))))
         .or_else(|| points.first().copied())
         .or_else(|| previous.filter(|p| (0.0..=2.0).contains(&(now - p.0))))
         .or_else(|| host::cpu_ticks().map(|t| (now, t)));
-    // Keep the original timestamp. A caller joining a 200ms-old window
-    // only needs the missing 50ms. Never trust stale pressure or CPU%.
+    // Reuse raw ticks and wait only for the remaining sample interval.
     if let Some((stamp, ticks)) = baseline {
         if points.is_empty() {
             points.push((stamp, ticks));
         }
-        let remaining = stamp + 0.25 - monotonic();
-        if remaining > 0.0 && !cfg!(feature = "fixtures") {
+        let remaining = stamp + window - monotonic();
+        if remaining > 0.0
+            && !(cfg!(feature = "fixtures") && std::env::var_os("DEVQ_FIXTURE_HOST").is_some())
+        {
             super::pause(remaining)?;
         }
     }
@@ -50,102 +83,15 @@ pub(super) fn admission_sample(gate: &File, previous: Option<Point>) -> Result<(
     check_cancel()?;
     if let Some(ticks) = after {
         let stamp = monotonic();
-        if points.last().is_none_or(|p| stamp - p.0 >= 0.1) {
+        if points.last().is_none_or(|p| stamp - p.0 >= window) {
             points.push((stamp, ticks));
-        }
-        // A read-only gate still coordinates admission. Skip the optional cache.
-        if let Ok(mut bytes) = serde_json::to_vec(&points[points.len().saturating_sub(8)..]) {
-            bytes.resize(1024, b' ');
-            let _ = gate.write_all_at(&bytes, 0);
+            store(gate, &points);
         }
     }
     Ok((after, metrics))
 }
 
-pub(super) fn projected_cpu(cpu: f64, cores: f64) -> f64 {
-    // SAFETY: sysconf reads a single integer with no pointer arguments.
-    let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1);
-    cpu + 100.0 * cores / cpus as f64
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Budget {
-    pub target: usize,
-    pub cap: usize,
-    pub why: &'static str,
-}
-
-pub(super) fn budget(
-    policy: &V,
-    normal: usize,
-    workers: usize,
-    metrics: &V,
-    active: usize,
-    cool_for: f64,
-    recovering: bool,
-) -> Budget {
-    let cpu = metrics["cpu_pct"].as_f64();
-    let mem = metrics["memory"].as_str();
-    let heat = metrics["thermal"].as_str();
-    let (target, cap, why) = if matches!(mem, Some("warning" | "critical"))
-        || matches!(heat, Some("serious" | "critical"))
-    {
-        (1, 1, "pressure")
-    } else if cpu.is_some_and(|x| x >= policy["busy_at"].as_f64().unwrap()) {
-        (1, 1, "busy")
-    } else if recovering {
-        (1, workers.min(2), "cooldown")
-    } else if heat == Some("fair")
-        || cpu.is_some_and(|x| x >= policy["reduce_at"].as_f64().unwrap())
-    {
-        (normal, workers.min(2), "warm")
-    } else if cpu.is_none() || mem.is_none() || heat.is_none() {
-        (normal, workers, "partial")
-    } else if active == normal
-        && cpu.is_some_and(|x| x < policy["expand_below"].as_f64().unwrap())
-        && cool_for >= policy["stable_seconds"].as_f64().unwrap()
-    {
-        (
-            policy["max_heavy"].as_u64().unwrap() as usize,
-            workers.min(2),
-            "spare",
-        )
-    } else {
-        (normal, workers, "normal")
-    };
-    Budget { target, cap, why }
-}
-
-pub(super) fn forecast(policy: &V, metrics: &V, mut current: Budget, prediction: &V) -> Budget {
-    if matches!(current.why, "pressure" | "busy" | "cooldown") {
-        return current;
-    }
-    if let (Some(cpu), Some(cores)) = (
-        metrics["cpu_pct"].as_f64(),
-        prediction["cpu_cores"].as_f64(),
-    ) {
-        if cores > 0.0 {
-            let projected = projected_cpu(cpu, cores);
-            if projected >= policy["busy_at"].as_f64().unwrap() {
-                return Budget {
-                    target: 1,
-                    cap: 1,
-                    why: "predicted-cpu",
-                };
-            }
-            if projected >= policy["reduce_at"].as_f64().unwrap() {
-                current.target = current
-                    .target
-                    .min(policy["max_heavy"].as_u64().unwrap() as usize - 1);
-                current.cap = current.cap.min(2);
-                current.why = "predicted-warm";
-            }
-        }
-    }
-    current
-}
-
-fn swap_hold(gate: &File, total: u64, now: f64, cfg: &V) -> io::Result<bool> {
+pub(super) fn swap_hold(gate: &File, total: u64, now: f64, cfg: &V) -> io::Result<bool> {
     let seconds = cfg["swap_hold_seconds"].as_f64().unwrap();
     let total = total as f64;
     let (mut since, mut baseline, mut until) = (now, total, 0.0);
@@ -181,11 +127,11 @@ fn swap_hold(gate: &File, total: u64, now: f64, cfg: &V) -> io::Result<bool> {
     Ok(until > now)
 }
 
-fn memory_budget(
-    protected: u64,
+pub(super) fn memory_budget(
+    room: Option<u64>,
+    ram: u64,
+    pool: usize,
     level: Option<&str>,
-    available: Option<u64>,
-    reserved: u64,
     active: bool,
     need: u64,
     cap: usize,
@@ -196,143 +142,35 @@ fn memory_budget(
     if level == Some("warning") && active {
         return (0, "memory-warning");
     }
-    let Some(available) = available else {
+    let Some(room) = room.filter(|_| ram > 0) else {
         return (usize::from(!active), "memory-unknown");
     };
-    let room = available.saturating_sub(protected).saturating_sub(reserved);
     if room < need {
         (0, "memory-wait")
-    } else if level == Some("warning") || room < need.saturating_mul(2) {
+    } else if level == Some("warning")
+        || room < need.saturating_mul(2)
+        || level.is_none() && room < ram / 8
+    {
         (1, "memory-tight")
     } else {
-        (cap, "fit")
-    }
-}
-
-fn reserved_memory(base: &Path, plan: &V) -> Result<(u64, bool)> {
-    let mut reserved = 0u64;
-    let mut active = false;
-    for lane in ["heavy", "light"] {
-        for i in 1..=plan["slots"][lane].as_u64().unwrap() {
-            let path = base.with_file_name(format!("dev-limit-reserve-{lane}-{i}"));
-            let file = match read_existing(&path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-            if !flock(&file, false)? {
-                active = true;
-                let mut buf = [0; 32];
-                let n = file.read_at(&mut buf, 0)?;
-                let value = std::str::from_utf8(&buf[..n])
-                    .ok()
-                    .filter(|raw| raw.as_bytes().iter().all(u8::is_ascii_digit))
-                    .and_then(|raw| raw.parse::<u64>().ok())
-                    .unwrap_or_else(|| plan["cfg"][format!("cold_{lane}_mib")].as_u64().unwrap());
-                reserved = reserved.saturating_add(value);
-            }
+        // The RSS estimate is for the entire job. Scale parallelism by the
+        // share of physical RAM still free after reserves, not RSS per worker.
+        let slots = (room / ram.div_ceil(pool as u64)).max(1) as usize;
+        if slots < cap {
+            (slots, "memory-share")
+        } else {
+            (cap, "fit")
         }
     }
-    Ok((reserved, active))
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Mode {
-    Normal,
-    Borrow,
-    Move,
-}
-
-// Keep the pressure reading used by the CPU budget but re-read available RAM
-// and cumulative swapouts only inside the cross-lane critical section.
-#[derive(Clone, Copy)]
-pub(super) struct Memory {
-    pub level: Option<&'static str>,
-    pub snapshot: fn() -> Option<(u64, u64)>,
-}
-
-impl Memory {
-    pub(super) fn live(level: Option<&'static str>) -> Self {
-        Self {
-            level,
-            snapshot: host::vm_snapshot,
-        }
-    }
-}
-
-// Always acquire the slot first. The memory lock protects the scan and claim
-// across both lanes, while the reservation lock lasts for the entire job.
-// A speculative lane change must not wait while holding unrelated capacity.
-pub(super) fn reserve(
-    base: &Path,
-    lane: &str,
-    mut slot: Slot,
-    plan: &V,
-    details: &mut V,
-    memory: Memory,
-    mode: Mode,
-) -> Result<Option<Slot>> {
-    let gate = open_lock(&base.with_file_name("dev-limit-memory.lock"), true)?;
-    if !flock(&gate, mode == Mode::Normal)? {
-        return Ok(None);
-    }
-    let (reserved, active) = reserved_memory(base, plan)?;
-    let cfg = &plan["cfg"];
-    let mut need = plan["need"].as_u64().unwrap();
-    let mut protected = cfg["reserve_mib"].as_u64().unwrap();
-    if mode == Mode::Borrow {
-        let cold = cfg["cold_heavy_mib"].as_u64().unwrap();
-        need = need.max(cold);
-        protected = protected.saturating_add(cold);
-    }
-    let level = memory.level;
-    let vm = (memory.snapshot)();
-    let available = vm.map(|(avail, _)| avail);
-    let hold = match vm {
-        Some((_, total)) => swap_hold(&gate, total, monotonic(), cfg)?,
-        None => false,
-    };
-    let (workers, decision) = if hold {
-        (0, "recent-swapout")
-    } else {
-        memory_budget(
-            protected,
-            level,
-            available,
-            reserved,
-            active,
-            need,
-            slot.workers,
-        )
-    };
-    details["available_mib"] = json!(available);
-    details["reserved_mib"] = json!(reserved);
-    details["memory_decision"] = json!(decision);
-    details["memory"] = json!(level);
-    if workers == 0 || (mode == Mode::Borrow && decision != "fit") {
-        return Ok(None);
-    }
-    let path = base.with_file_name(format!("dev-limit-reserve-{lane}-{}", slot.number));
-    let file = open_lock(&path, true)?;
-    ensure!(flock(&file, false)?, "reservation unexpectedly in use");
-    file.set_len(0)?;
-    file.write_all_at(need.to_string().as_bytes(), 0)?;
-    slot.reservation = Some(file);
-    slot.workers = workers;
-    details["request_mib"] = json!(need);
-    Ok(Some(slot))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::locks::try_lock;
     use super::*;
-
+    use serde_json::json;
     fn cfg() -> V {
-        json!({"swap_hold_seconds":10, "swap_burst_mib":128, "reserve_mib":8192,
-               "cold_light_mib":768, "cold_heavy_mib":4096})
+        json!({"swap_hold_seconds":10, "swap_burst_mib":128})
     }
-
     #[test]
     fn compatible_gate_data_expiry_and_swap_burst() -> Result<()> {
         let gate = tempfile::tempfile()?;
@@ -350,117 +188,36 @@ mod tests {
     }
 
     #[test]
-    fn pressure_precedes_spare_capacity_and_predictions() {
-        let policy = json!({"max_heavy":3,"expand_below":55,"reduce_at":70,"busy_at":85,"stable_seconds":12});
-        let metrics = json!({"cpu_pct":42,"thermal":"nominal","memory":"normal"});
-        let b = budget(&policy, 2, 3, &metrics, 2, 12.0, false);
-        assert_eq!(
-            b,
-            Budget {
-                target: 3,
-                cap: 2,
-                why: "spare"
-            }
-        );
-        assert_eq!(
-            forecast(&policy, &metrics, b, &json!({"cpu_cores":4096})).why,
-            "predicted-cpu"
-        );
-        let mut p = metrics.clone();
-        p["memory"] = json!("warning");
-        assert_eq!(budget(&policy, 2, 3, &p, 2, 15.0, false).why, "pressure");
-        assert_eq!(
-            budget(&policy, 2, 3, &metrics, 2, 15.0, true).why,
-            "cooldown"
-        );
-        p["memory"] = V::Null;
-        assert_eq!(budget(&policy, 2, 3, &p, 2, 15.0, false).why, "partial");
-    }
-
-    #[test]
-    fn reservation_prevents_cross_lane_overcommit_and_drops_with_slot() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let base = root.path().join("legacy");
-        let plan = json!({"cfg":cfg(), "slots":{"heavy":3,"light":2}, "need":4096});
-        let mut info = json!({});
-        let heavy = Slot::new(try_lock(&base)?.unwrap(), 1, 3);
-        let memory = Memory {
-            level: Some("normal"),
-            snapshot: || Some((12500, 0)),
-        };
-        let heavy = reserve(
-            &base,
-            "heavy",
-            heavy,
-            &plan,
-            &mut info,
-            memory,
-            Mode::Normal,
-        )?
-        .unwrap();
-        assert_eq!(heavy.workers, 1);
-        let light = || {
-            Slot::new(
-                try_lock(&base.with_file_name("light")).unwrap().unwrap(),
-                1,
-                1,
-            )
-        };
-        let mut other = plan.clone();
-        other["need"] = json!(768);
-        assert!(reserve(
-            &base,
-            "light",
-            light(),
-            &other,
-            &mut info,
-            memory,
-            Mode::Move,
-        )?
-        .is_none());
-        assert_eq!(info["reserved_mib"], 4096);
-        drop(heavy);
-        assert!(reserve(
-            &base,
-            "light",
-            light(),
-            &other,
-            &mut info,
-            memory,
-            Mode::Move,
-        )?
-        .is_some());
-        assert_eq!(info["reserved_mib"], 0);
+    fn fresh_exit_counters_expire_without_a_sampler() -> Result<()> {
+        let gate = tempfile::tempfile()?;
+        assert_eq!(interval(4), 0.1);
+        assert_eq!(interval(18), 0.05);
+        cache_exit(&gate);
+        let now = monotonic();
+        let points = baselines(&gate, now);
+        assert_eq!(points.len(), 1);
+        cache_exit(&gate);
+        assert_eq!(baselines(&gate, monotonic()), points);
+        assert!(baselines(&gate, now + 2.1).is_empty());
         Ok(())
     }
 
     #[test]
-    fn backfill_never_waits_on_memory_gate_and_preserves_headroom() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let base = dir.path().join("legacy");
-        let plan = json!({"cfg":cfg(),"slots":{"heavy":3,"light":2},"need":128});
-        let mut info = json!({});
-        let gate = try_lock(&base.with_file_name("dev-limit-memory.lock"))?.unwrap();
-        let offer = |info: &mut V, sensor: fn() -> Option<(u64, u64)>| {
-            let slot = Slot::new(try_lock(&base)?.unwrap(), 1, 1);
-            reserve(
-                &base,
-                "heavy",
-                slot,
-                &plan,
-                info,
-                Memory {
-                    level: Some("normal"),
-                    snapshot: sensor,
-                },
-                Mode::Borrow,
-            )
-        };
-        assert!(offer(&mut info, || Some((32000, 0)))?.is_none());
-        drop(gate);
-        assert!(offer(&mut info, || Some((18000, 0)))?.is_none());
-        assert!(offer(&mut info, || Some((32000, 0)))?.is_some());
-        assert_eq!(info["request_mib"], 4096);
-        Ok(())
+    fn memory_and_pressure_limit_new_work() {
+        let budget = |level, room, active| memory_budget(room, 8192, 8, level, active, 1024, 8);
+        assert_eq!(budget(Some("critical"), Some(8192), false).0, 0);
+        assert_eq!(budget(Some("warning"), Some(8192), true).0, 0);
+        assert_eq!(budget(Some("warning"), Some(8192), false).0, 1);
+        assert_eq!(
+            memory_budget(Some(3072), 32768, 32, None, true, 1024, 12),
+            (1, "memory-tight")
+        );
+        assert_eq!(budget(None, None, false).0, 1);
+        assert_eq!(budget(None, None, true).0, 0);
+        assert_eq!(budget(None, Some(1023), true).0, 0);
+        assert_eq!(budget(None, Some(1024), true).0, 1);
+        assert_eq!(budget(None, Some(3072), true), (3, "memory-share"));
+        assert_eq!(budget(None, Some(8192), true), (8, "fit"));
+        assert_eq!(memory_budget(Some(8192), 0, 8, None, false, 1024, 8).0, 1);
     }
 }

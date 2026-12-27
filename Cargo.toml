@@ -1,6 +1,6 @@
 [package]
 name = "devq"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 description = "A shared, adaptive build and test queue for macOS"
 repository = "https://github.com/lazyman-ian/devq"

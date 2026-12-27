@@ -1,9 +1,9 @@
 devq   Share a build and test budget across projects on macOS
 
 Usage
-  devq [--light|--heavy] [--] command [args...]   Run a job
-  devq why [--light|--heavy] [--] command [...]   Explain a decision without running
-  devq status [--watch] [--json]                  Show slots and pressure, optionally every 2s
+  devq [--single|--exclusive] [--] command [args...]   Run a job
+  devq why [--single|--exclusive] [--] command [...]   Explain a decision without running
+  devq status [--watch] [--json]                  Show the pool and pressure, optionally every 2s
   devq --explain -- command [...]                 Print the decision as JSON
   devq --show-policy                              Print effective settings and paths
   devq --queue-review | --queue-status            Update or read a local queue summary
@@ -20,10 +20,10 @@ Mobile development
   devq -- xcrun simctl list devices
   devq why -- xcrun devicectl device install app --device ID App.app
   devq why -- adb -s SERIAL install -r app.apk
-Device queries normally use light slots. Finite actions serialize per group
+Device queries share the CPU and memory pool. Finite actions serialize per group
 (ios-simulator, ios-device, android-device). Recognized interactive debugging
 and live logs run directly without a slot or lock unless explicitly queued.
 
 Use -- before a command named why, plugins or status. Keep Git and publishing separate.
---light is for short independent helpers. --heavy also requests the machine lock.
+--single caps workers at one. --exclusive requests the machine lock. Both use the same pool.
 Optional settings live at ~/.config/devq/config.json.

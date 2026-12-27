@@ -1,13 +1,1 @@
-{
-  "workers": 3,
-  "heavy_jobs": 2,
-  "light_jobs": 2,
-  "adaptive": {
-    "enabled": true,
-    "max_heavy": 3,
-    "expand_below": 55,
-    "reduce_at": 70,
-    "busy_at": 85,
-    "stable_seconds": 12
-  }
-}
+{}

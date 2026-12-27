@@ -115,13 +115,11 @@ fn lock_path() -> Result<PathBuf> {
         root.is_absolute(),
         "cannot resolve the canonical per-user temporary directory"
     );
-    Ok(root.join("dev-limit-heavy-checks.lock"))
+    Ok(root.join("dev-limit-admission.lock"))
 }
 
 struct Policy {
     workers: usize,
-    light: usize,
-    heavy: usize,
     adaptive: V,
     cfg: V,
 }
@@ -130,64 +128,49 @@ impl Policy {
         Self::parse(policy_data()?)
     }
     fn parse(mut data: V) -> Result<Self> {
-        let count = |key: &str, default: u64| -> Result<usize> {
-            let n = data
-                .get(key)
-                .map(|v| v.as_u64().unwrap_or(0))
-                .unwrap_or(default);
-            ensure!(
-                n > 0 && n <= i32::MAX as u64,
-                "policy field {key} must be a positive integer"
-            );
-            Ok(n as usize)
-        };
-        let (workers, light, heavy) = (
-            count("workers", 0)?,
-            count("light_jobs", 2)?,
-            count("heavy_jobs", 1)?,
+        ensure!(data.is_object(), "policy must be an object");
+        let (cores, ram) = host::capacity();
+        let workers = data
+            .get("workers")
+            .map_or(cores as u64, |n| n.as_u64().unwrap_or(0));
+        ensure!(
+            workers > 0 && workers <= i32::MAX as u64,
+            "workers must be a positive integer"
         );
-        let mut adaptive = data
+        let adaptive = data
             .get_mut("adaptive")
             .map(V::take)
             .unwrap_or_else(|| json!({}));
-        ensure!(
-            adaptive.is_object() && adaptive.get("enabled").is_none_or(V::is_boolean),
-            "adaptive.enabled must be boolean"
-        );
-        ensure!(
-            adaptive.get("borrow_idle").is_none_or(V::is_boolean),
-            "adaptive.borrow_idle must be boolean"
-        );
-        ensure!(
-            adaptive.get("short_spare").is_none_or(V::is_boolean),
-            "adaptive.short_spare must be boolean"
-        );
-        if adaptive["enabled"] == true {
-            let [expand, reduce, busy, stable, max] = [
-                "expand_below",
-                "reduce_at",
-                "busy_at",
-                "stable_seconds",
-                "max_heavy",
-            ]
-            .map(|k| adaptive[k].as_u64().unwrap_or(0));
-            ensure!(
-                0 < expand
-                    && expand < reduce
-                    && reduce < busy
-                    && busy <= 100
-                    && (2..=120).contains(&stable)
-                    && max == heavy as u64 + 1,
-                "invalid adaptive thresholds, stability interval or extra slot"
-            );
-        } else {
-            adaptive = V::Null
+        ensure!(adaptive.is_object(), "adaptive must be an object");
+        let history = adaptive
+            .get("history")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        ensure!(history.is_object(), "history must be an object");
+        let mut settings = json!({"enabled":true,"window":12,"days":30,"min_samples":3,
+                "reserve_mib":(ram/8).clamp(512,8192),"cold_mib":(ram/16).clamp(512,4096),
+                "padding_pct":25,"swap_burst_mib":128,"swap_hold_seconds":10});
+        for (key, value) in settings.as_object_mut().unwrap() {
+            if let Some(setting) = history.get(key) {
+                *value = setting.clone();
+            }
         }
+        let busy = adaptive
+            .get("busy_at")
+            .map_or(85, |n| n.as_u64().unwrap_or(0));
+        let reduce = adaptive
+            .get("reduce_at")
+            .map_or(70, |n| n.as_u64().unwrap_or(0));
+        ensure!(
+            0 < reduce && reduce < busy && busy <= 100,
+            "invalid CPU thresholds"
+        );
+        let pool_cores = (cores * busy as usize / 100).max(1);
+        let adaptive = json!({"cores":cores,"pool_cores":pool_cores,"ram_mib":ram,
+            "reduce_at":reduce,"busy_at":busy,"history":settings});
         let cfg = history::history_policy(&adaptive)?;
         Ok(Self {
-            workers,
-            light,
-            heavy,
+            workers: (workers as usize).min(pool_cores),
             adaptive,
             cfg,
         })
@@ -196,7 +179,6 @@ impl Policy {
 
 struct Job {
     kind: String,
-    lane: String,
     reason: String,
     workers: usize,
     locks: Vec<String>,
@@ -220,55 +202,59 @@ impl Job {
         let mut workers = policy
             .workers
             .min(effects.max_workers.unwrap_or(usize::MAX));
-        let forced = mode == Some("--heavy");
-        let manual = mode == Some("--light") && kind == "other" && !commands::shared(args);
-        let mut lane = if (commands::is_light(&kind) || manual) && !forced {
-            "light"
-        } else {
-            "heavy"
+        if mode == Some("--single") {
+            workers = 1;
         }
-        .to_string();
-        let mut reason = match kind.as_str() {
-            _ if forced => "forced-heavy",
-            _ if manual => "manual-helper",
-            "other" => "unknown-command",
-            "checks" | "suite" => "outside-small-file-rules",
-            s => s,
-        }
-        .to_string();
+        let mut reason = String::from("load-balanced");
         let tool = commands::tool_family(args);
         let mut plan = V::Null;
         let mut daily = 0;
         let cfg = &policy.cfg;
-        if learn && !cfg.is_null() {
+        if learn {
             let key = history::profile_key(&cwd, args, &kind);
-            let prev = commands::is_light(&kind)
+            let family = history::family_key(&cwd, args, &kind, &tool);
+            let prev = commands::is_bounded(&kind)
                 .then(|| history::profile_key(&cwd, args, &commands::classify(args, false)));
-            let (rows, n) =
-                history::recent_runs(&history::log_paths(base), &key, cfg, prev.as_deref());
-            daily = n;
-            let forecast = history::predict(&rows, cfg);
-            (lane, reason) = history::learned_lane(args, &kind, &lane, &reason, mode, &rows, cfg);
-            if lane == "heavy" && reason.starts_with("history-") {
-                workers = 1
-            }
-            let cold = if reason == "manual-helper" && tool == "shell" {
-                "heavy"
+            let history::Recent {
+                rows,
+                daily: n,
+                shared,
+                demand,
+            } = if cfg["enabled"] == false {
+                history::Recent::default()
             } else {
-                &lane
+                history::recent_runs(
+                    &history::log_paths(base),
+                    &key,
+                    cfg,
+                    prev.as_deref(),
+                    &family,
+                )
             };
-            let need = history::request_size(&forecast, cfg, cold);
-            plan = json!({"key":key,"reason":reason,"cfg":cfg,"forecast":forecast,"need":need,
-            "slots":{"heavy":policy.adaptive["max_heavy"],"light":policy.light}});
+            daily = n;
+            let mut forecast = history::predict(&rows, cfg, shared.then_some(key.as_str()));
+            if demand > forecast["cpu_cores"].as_f64().unwrap_or_default() {
+                forecast["demand_cores"] = json!(demand);
+            }
+            if forecast["complete"].as_u64().unwrap_or(0) >= cfg["min_samples"].as_u64().unwrap() {
+                reason = "resource-history".into();
+                if let Some(cap) = history::worker_cap(&rows, &forecast, cfg) {
+                    workers = workers.min(cap);
+                }
+            }
+            if shared {
+                reason = "family-history".into();
+            }
+            let need = history::request_size(&forecast, cfg);
+            plan = json!({"key":key,"family":family,"cfg":cfg,"forecast":forecast,"need":need});
         }
-        let locks = if lane == "heavy" {
-            commands::exclusive_locks(args, &kind, mode, &cwd, effects.isolated_ports)
+        let locks = if kind != commands::mobile::QUERY || mode == Some("--exclusive") {
+            commands::exclusive_locks(args, &kind, mode, &cwd, &effects)
         } else {
             Vec::new()
         };
         Ok(Self {
             kind,
-            lane,
             workers,
             reason,
             locks,
@@ -278,36 +264,25 @@ impl Job {
             effects,
         })
     }
-    fn explain(&self, args: &[String], mode: Option<&str>, policy: &Policy) -> V {
-        let light = self.lane == "light";
-        let mut info = json!({"lane":self.lane,"kind":self.kind,"tool":self.tool,"reason":self.reason,"worker_ceiling":if light{1}else{self.workers}});
+    fn explain(&self, args: &[String], policy: &Policy) -> V {
+        let mut info = json!({"lane":"pool","kind":self.kind,"tool":self.tool,"reason":self.reason,"worker_ceiling":self.workers});
         info["plugins"] = json!(self.effects.names);
         info["worker_env"] = json!(self.effects.worker_env);
         #[cfg(feature = "fixtures")]
         if env::var_os("DEVQ_FIXTURE_LOCK_NAMES").is_some() {
             info["fixture_locks"] = json!(self.locks);
         }
-        if !light {
-            info["locks"] = json!(self
-                .locks
-                .iter()
-                .map(|x| commands::lock_scope(x))
-                .collect::<Vec<_>>())
+        info["locks"] = json!(self
+            .locks
+            .iter()
+            .map(|x| commands::lock_scope(x))
+            .collect::<Vec<_>>());
+        info["cores"] = policy.adaptive["cores"].clone();
+        info["ram_mib"] = policy.adaptive["ram_mib"].clone();
+        if let Some(r) = commands::history_runner(args, &self.kind) {
+            info["history_runner"] = json!(r);
         }
         if !self.plan.is_null() {
-            info["may_borrow"] =
-                json!(light && scheduler::can_borrow(&self.kind, args, &policy.adaptive));
-            if mode != Some("--heavy") {
-                if let Some(r) = commands::history_runner(args, &self.kind) {
-                    info["history_runner"] = json!(r)
-                }
-            }
-            if !light && policy.adaptive["short_spare"] == true {
-                info["short_spare_eligible"] = json!(
-                    self.locks.is_empty()
-                        && scheduler::short_candidate(args, &self.kind, &self.plan)
-                );
-            }
             info["daily_samples"] = json!(self.daily);
             info["prediction"] = self.plan["forecast"].clone();
             info["request_mib"] = self.plan["need"].clone();
@@ -351,11 +326,11 @@ impl Job {
             libc::umask(0o077);
         }
         child::install_handlers()?;
-        let measured = !self.plan.is_null();
+        let measured = !self.plan.is_null() && policy.cfg["enabled"] == true;
         let mut details = json!({});
         let summary = if measured {
-            details = json!({"profile":self.plan["key"],"request_mib":self.plan["need"],"samples":self.plan["forecast"]["samples"],
-            "reason":self.reason,"can_demote":self.reason!="forced-heavy" && commands::can_demote(args,&self.kind)});
+            details = json!({"profile":self.plan["key"],"family":self.plan["family"],"request_mib":self.plan["need"],"samples":self.plan["forecast"]["samples"],
+            "reason":self.reason});
             format!(
                 ", samples={} request={} MiB",
                 details["samples"], details["request_mib"]
@@ -363,15 +338,9 @@ impl Job {
         } else {
             String::new()
         };
-        let count = if self.lane == "light" {
-            self.workers = 1;
-            policy.light
-        } else {
-            policy.heavy
-        };
         eprintln!(
-            "devq: {} queue ({}), worker ceiling={}{summary}",
-            self.lane, self.reason, self.workers
+            "devq: pool queue ({}), worker ceiling={}{summary}",
+            self.reason, self.workers
         );
         let paths = history::log_paths(base);
         let (queued_at, queued) = (wall(), monotonic());
@@ -379,43 +348,36 @@ impl Job {
         let mut started = None;
         let admitted = scheduler::admit(
             base,
-            args,
-            &self.lane,
-            count,
-            &self.kind,
             self.workers,
             &self.locks,
             &policy.adaptive,
-            &mut self.plan,
+            &self.plan,
             &mut details,
             queued,
         );
         let result = (|| -> Result<i32> {
-            let guard = admitted?;
-            self.lane = guard.lane.clone();
-            self.kind = guard.kind.clone();
+            let mut guard = admitted?;
             self.workers = guard.workers;
             slot = Some(guard.slot);
             check_cancel()?;
-            if let Some(moved) = details.get("moved_ms") {
-                eprintln!(
-                    "devq: heavy -> light ({}) after {moved} ms",
-                    details["reason"].as_str().unwrap_or("")
-                );
-            }
             env.insert("DEV_LIMIT_ACTIVE".into(), "1".into());
-            env.insert("DEV_LIMIT_LANE".into(), self.lane.clone());
+            env.insert("DEV_LIMIT_LANE".into(), "pool".into());
             let cmd = self.prepare(args, &mut env);
-            let decision = details["decision"]
-                .as_str()
-                .or_else(|| details["memory_decision"].as_str())
-                .unwrap_or("fixed");
             eprintln!(
-                "devq: {} slot={} workers={} decision={decision}",
-                self.lane, guard.slot, self.workers
+                "devq: pool slot={} workers={} decision={}",
+                guard.slot,
+                self.workers,
+                details["decision"].as_str().unwrap()
             );
             started = Some(monotonic());
-            let result = child::run(&cmd, &env, measured, started.unwrap(), &mut details);
+            let result = child::run(
+                &cmd,
+                &env,
+                &mut guard,
+                measured,
+                started.unwrap(),
+                &mut details,
+            );
             drop(guard);
             result
         })();
@@ -431,20 +393,14 @@ impl Job {
         };
         let ms = |secs: f64| (secs * 1000.).round_ties_even() as u64;
         let run = started.map(|t| ms(ended - t));
-        let mut row = json!({"queued_at":ms(queued_at) as f64/1000.,"lane":self.lane,"slot":slot,"kind":self.kind,
+        let mut row = json!({"queued_at":ms(queued_at) as f64/1000.,"lane":"pool","slot":slot,"kind":self.kind,
         "tool":self.tool,"workers":self.workers,"wait_ms":ms(started.unwrap_or(ended)-queued),"run_ms":run,"exit_code":code,"signal":signal});
         row.as_object_mut()
             .unwrap()
             .append(details.as_object_mut().unwrap());
         history::record(&paths, &row);
         if let Some(slot) = slot {
-            scheduler::notify_release(base, &self.lane, slot)
-        }
-        if row.get("moved_ms").is_some() {
-            eprintln!(
-                "devq: moved job finished (light), exit={code}, run={} ms",
-                run.unwrap_or(0)
-            )
+            scheduler::notify_release(base, slot)
         }
         Ok(code)
     }
@@ -524,11 +480,9 @@ fn cli() -> Result<i32> {
         });
     }
     if a == ["--show-policy"] {
-        let active = !policy.adaptive.is_null();
         return emit(
-            &json!({"workers":policy.workers,"light_jobs":policy.light,"heavy_jobs":policy.heavy,
-            "adaptive":policy.adaptive,"sample":active.then(||host::sample(None).1),
-            "available_mib":if active {host::vm_snapshot().map(|s|s.0)}else{None},
+            &json!({"scheduler":"balanced","workers":policy.workers,"adaptive":policy.adaptive,
+            "sample":host::sample(None).1,"available_mib":host::vm_snapshot().map(|s|s.0),
             "lock_file":base,"timing_logs":history::log_paths(&base)}),
         );
     }
@@ -544,7 +498,7 @@ fn cli() -> Result<i32> {
     let mut mode = a
         .first()
         .map(String::as_str)
-        .filter(|v| matches!(*v, "--heavy" | "--light"));
+        .filter(|v| matches!(*v, "--exclusive" | "--single"));
     if mode.is_some() {
         a = &a[1..];
     }
@@ -553,7 +507,7 @@ fn cli() -> Result<i32> {
     }
     ensure!(
         !a.is_empty(),
-        "Usage: devq [--explain] [--light|--heavy] -- command [arguments...]"
+        "Usage: devq [--explain] [--single|--exclusive] -- command [arguments...]"
     );
     let env = env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
@@ -570,7 +524,7 @@ fn cli() -> Result<i32> {
         }
     }
     let kind = commands::classify(a, true);
-    if !adapter && mode != Some("--heavy") && kind == commands::mobile::DEBUG {
+    if !adapter && mode != Some("--exclusive") && kind == commands::mobile::DEBUG {
         let effects = commands::effects(&registry, a, &env::current_dir()?);
         // Explicit plugin rules can still request a queued, capped invocation.
         if !effects.hook && effects.max_workers.is_none() && effects.worker_env.is_empty() {
@@ -591,11 +545,11 @@ fn cli() -> Result<i32> {
         if !nested {
             eprintln!("devq: queueing {kind} checks")
         }
-        mode = Some("--heavy");
+        mode = Some("--exclusive");
     }
     let job = Job::classify(&policy, &base, a, kind, mode, explain || !nested, &registry)?;
     if explain {
-        return status::decision(&job.explain(a, mode, &policy), human);
+        return status::decision(&job.explain(a, &policy), human);
     }
     job.run(&policy, &base, a, env)
 }
@@ -621,13 +575,55 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn unified_jobs_ignore_old_counts_and_keep_locks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("isolated");
+        let p = Policy::parse(json!({"workers":3,"light_jobs":1,"heavy_jobs":1,
+            "adaptive":{"enabled":true,"max_heavy":2,"history":{"enabled":false}}}))?;
+
+        let inspect = |args: &[String], mode| {
+            let job = Job::classify(
+                &p,
+                &base,
+                args,
+                commands::classify(args, true),
+                mode,
+                true,
+                &plugins::Registry::default(),
+            )
+            .unwrap();
+            job.explain(args, &p)
+        };
+        let args = ["adb".into(), "devices".into()];
+        let query = inspect(&args, None);
+        let build = inspect(&["go".into(), "build".into()], None);
+        assert_eq!(query["lane"], "pool");
+        assert_eq!(build["lane"], "pool");
+        assert_eq!(query["worker_ceiling"], build["worker_ceiling"]);
+        assert_eq!(query["request_mib"], build["request_mib"]);
+        assert_eq!(query["prediction"]["samples"], 0);
+        assert_eq!(query["locks"], json!([]));
+        assert_eq!(
+            inspect(&args, Some("--exclusive"))["locks"],
+            json!(["machine"])
+        );
+        let install = ["adb".into(), "install".into(), "app.apk".into()];
+        assert_eq!(
+            inspect(&install, Some("--single"))["locks"],
+            json!(["android-device"])
+        );
+        assert_eq!(inspect(&install, Some("--single"))["worker_ceiling"], 1);
+        Ok(())
+    }
+    #[test]
     fn shipped_policies_are_valid() {
         for text in [
             include_str!("../examples/default.json"),
             include_str!("../examples/history.json"),
         ] {
             let p = Policy::parse(serde_json::from_str(text).unwrap()).unwrap();
-            assert_eq!(p.adaptive["enabled"], true);
+            let cores = p.adaptive["cores"].as_u64().unwrap() as usize;
+            assert_eq!(p.workers, (cores * 85 / 100).max(1));
         }
     }
 
@@ -635,19 +631,18 @@ mod tests {
     fn invalid_config_is_not_silently_disabled() {
         for bad in [
             json!({"workers":false}),
-            json!({"workers":1,"adaptive":{"enabled":1}}),
-            json!({"workers":1,"adaptive":{"enabled":true}}),
+            json!({"adaptive":{"history":{"cold_mib":0}}}),
+            json!({"adaptive":{"reduce_at":90}}),
+            json!({"adaptive":{"busy_at":-1}}),
+            json!({"adaptive":{"history":false}}),
             json!({"workers":0}),
-            json!({"workers":1,"adaptive":{"borrow_idle":[]}}),
+            json!({"adaptive":false}),
         ] {
             assert!(Policy::parse(bad).is_err())
         }
     }
     #[test]
-    fn legacy_defaults_and_canonical_directory() {
-        let p = Policy::parse(json!({"workers":2})).unwrap();
-        assert!(p.adaptive.is_null() && p.cfg.is_null());
-        assert_eq!((p.light, p.heavy), (2, 1));
+    fn canonical_directory() {
         assert!(lock_path().unwrap().is_absolute());
     }
 }

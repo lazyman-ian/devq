@@ -49,9 +49,9 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.call("-V"), version)
         self.assertRegex(version, rb"^devq \d+\.\d+\.\d+")
         self.assertIn(b"devq", self.call("--help"))
-        self.assertIn(b"heavy", self.call())
-        self.assertIn("light", json.loads(self.call("status", "--json")))
-        self.assertIn("heavy", json.loads(self.call("--status", "--json", program=self.legacy)))
+        self.assertIn(b"pool", self.call())
+        self.assertIn("pool", json.loads(self.call("status", "--json")))
+        self.assertIn("pool", json.loads(self.call("--status", "--json", program=self.legacy)))
         self.call(program=self.legacy, code=64)
         self.call("status", "--json", "--json", code=64)
         self.assertFalse(self.config.exists())
@@ -74,11 +74,11 @@ class CliTests(unittest.TestCase):
     def test_config_precedence_and_errors(self):
         self.configure(self.legacy_config, workers=2)
         self.assertEqual(json.loads(self.call("--show-policy"))["workers"], 2)
-        self.configure(self.config, workers=4, heavy_jobs=2, light_jobs=1)
+        self.configure(self.config, workers=4)
         status = json.loads(self.call("status", "--json"))
-        self.assertEqual(status["workers"], 4)
-        self.assertEqual(status["heavy"]["normal"], 2)
-        self.assertEqual(status["light"]["normal"], 1)
+        self.assertEqual(status["workers"],min(4,status["pool"]["cores"]))
+        self.assertNotIn("light",status)
+        self.assertNotIn("heavy",status)
         for bad in ("{", '{"workers":0}', '{"workers":false}'):
             with self.subTest(bad=bad):
                 self.config.write_text(bad)
@@ -88,9 +88,9 @@ class CliTests(unittest.TestCase):
 
     def test_explain_never_executes(self):
         self.configure(self.config, workers=2)
-        self.assertIn(b"heavy", self.call("why", "--", "touch", "not-created"))
+        self.assertIn(b"pool", self.call("why", "--", "touch", "not-created"))
         report = json.loads(self.call("--explain", "--", "touch", "not-created"))
-        self.assertEqual((report["lane"], report["worker_ceiling"]), ("heavy", 2))
+        self.assertEqual((report["lane"], report["worker_ceiling"]), ("pool", 2))
         self.assertFalse((self.home / "not-created").exists())
 
     def test_hooks_only_deny_unwrapped_finite_jobs(self):
@@ -125,11 +125,11 @@ class CliTests(unittest.TestCase):
 
     def test_nested_execution_preserves_streams_status_and_worker_budget(self):
         self.configure(self.config, workers=4)
-        nested = dict(DEV_LIMIT_ACTIVE="1", DEV_LIMIT_WORKERS="2", DEV_LIMIT_LANE="heavy")
+        nested = dict(DEV_LIMIT_ACTIVE="1", DEV_LIMIT_WORKERS="2", DEV_LIMIT_LANE="pool")
         script = 'printf "%s %s\\n" "$DEV_LIMIT_LANE" "$DEV_LIMIT_WORKERS"; /bin/cat; exit 37'
         raw = b"line one\n\x00\xff\n"
         output = self.call("--", "/bin/sh", "-c", script, data=raw, code=37, **nested)
-        self.assertEqual(output, b"heavy 2\n" + raw)
+        self.assertEqual(output, b"pool 2\n" + raw)
         arg = b"spaces \xff\xe8\xa1\x8c"
         self.assertEqual(self.call("--", "/usr/bin/printf", "%s", arg, **nested), arg)
         self.assertFalse((self.home / ".local/state").exists())

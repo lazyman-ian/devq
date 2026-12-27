@@ -1,5 +1,5 @@
 //! Shell inspection only. Never run, expand or rewrite the caller's command.
-use super::{assignment, basename, executable, first, has, node_entry, HEAVY_SCRIPT};
+use super::{assignment, basename, executable, first, has, node_entry, GATE_SCRIPT};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::iter::Peekable;
@@ -38,7 +38,7 @@ fn package_check(name: &str, args: &[String], depth: usize, ctx: Context<'_>) ->
             }
             "run" | "run-script" => {}
             _ if arg.starts_with('-') => {}
-            _ => return HEAVY_SCRIPT.is_match(arg) && !WATCH.is_match(arg),
+            _ => return GATE_SCRIPT.is_match(arg) && !WATCH.is_match(arg),
         }
     }
     false
@@ -50,7 +50,7 @@ fn finite_script(script: &str) -> bool {
     matches!(script, "prepush.sh" | "pre-push.sh") || FINITE.is_match(script)
 }
 
-pub(super) fn heavy_segment(words: &[String], depth: usize) -> bool {
+pub(super) fn finite_segment(words: &[String], depth: usize) -> bool {
     segment(words, depth, None)
 }
 
@@ -243,6 +243,31 @@ impl<'a> Lexer<'a> {
         }
         Ok(started.then_some(token))
     }
+}
+
+// Only simple literal command chains can share resource history. Preserve
+// operator order and keep ambiguous expansions on exact matching.
+pub(super) fn chain(text: &str) -> Option<Vec<Vec<String>>> {
+    if text.len() > 16384 || text.contains(['$', '`', '<', '>', '#', '(', ')']) {
+        return None;
+    }
+    let mut lexer = Lexer::new(text.trim(), true);
+    let mut parts = vec![vec![]];
+    while let Some(token) = lexer.word().ok()? {
+        if !token.is_empty() && token.chars().all(punctuation) {
+            if !matches!(token.as_str(), "&&" | "||" | ";" | "|" | "\n")
+                || parts.last()?.is_empty()
+                || parts.len() >= 31
+            {
+                return None;
+            }
+            parts.push(vec![token]);
+            parts.push(vec![]);
+        } else {
+            parts.last_mut()?.push(token);
+        }
+    }
+    (!parts.last()?.is_empty()).then_some(parts)
 }
 
 pub(super) fn literal_words(text: &str) -> Option<Vec<String>> {

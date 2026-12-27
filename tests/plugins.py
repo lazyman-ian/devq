@@ -98,7 +98,7 @@ class PluginTests(unittest.TestCase):
         worker.chmod(0o700)
         self.install("demo", dict(command="worker", max_workers=2,
                                   worker_env=["TEST_WORKERS_OVERRIDE"]))
-        nested = dict(DEV_LIMIT_ACTIVE="1", DEV_LIMIT_LANE="heavy", DEV_LIMIT_WORKERS="4")
+        nested = dict(DEV_LIMIT_ACTIVE="1", DEV_LIMIT_LANE="pool", DEV_LIMIT_WORKERS="4")
         self.assertEqual(self.call("--", worker, **nested), b"2 2")
         nested["TEST_WORKERS_OVERRIDE"] = "1"
         self.assertEqual(self.call("--", worker, **nested).split()[-1], b"1")
@@ -123,7 +123,7 @@ class PluginTests(unittest.TestCase):
     def test_marker_scopes_port_locks_without_removing_device_lock(self):
         self.install("ports", dict(marker="package.json", isolated_ports=True))
         self.assertEqual(self.explain("pnpm", "test:e2e")["locks"], ["worktree"])
-        self.assertEqual(self.explain("xcrun", "simctl", "list")["lane"], "light")
+        self.assertEqual(self.explain("xcrun", "simctl", "list")["lane"], "pool")
         self.assertEqual(self.explain("xcrun", "simctl", "boot", "Example")["locks"],
                          ["worktree", "ios-simulator"])
         self.assertIn("machine", self.explain("xcrun", "simctl", "spawn", "booted", "tool")["locks"])

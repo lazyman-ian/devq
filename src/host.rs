@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::{collections::HashSet, mem, ptr, sync::OnceLock, time::Duration};
 
 extern "C" {
+    fn mach_timebase_info(rate: *mut [u32; 2]) -> i32;
     fn mach_host_self() -> u32;
     static mach_task_self_: u32;
     fn mach_port_deallocate(task: u32, name: u32) -> i32;
@@ -27,6 +28,38 @@ impl Drop for Host {
         unsafe {
             mach_port_deallocate(mach_task_self_, self.0);
         }
+    }
+}
+
+pub fn capacity() -> (usize, u64) {
+    #[cfg(feature = "fixtures")]
+    if let Some(v) = fixture() {
+        if let (Some(cpu), Some(ram)) = (v["cores"].as_u64(), v["ram_mib"].as_u64()) {
+            return (cpu as usize, ram);
+        }
+    }
+    // SAFETY: sysconf takes no pointers.
+    let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
+    (cores, memory_mib(c"hw.memsize"))
+}
+
+fn memory_mib(name: &std::ffi::CStr) -> u64 {
+    // SAFETY: the kernel receives a live buffer with its actual byte count.
+    let mut bytes = 0u64;
+    let mut size = mem::size_of_val(&bytes);
+    unsafe {
+        if libc::sysctlbyname(
+            name.as_ptr(),
+            ptr::addr_of_mut!(bytes).cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        ) != 0
+            || size != 8
+        {
+            bytes = 0;
+        }
+        bytes >> 20
     }
 }
 
@@ -244,43 +277,103 @@ pub fn sample(before: Option<Ticks>) -> (Option<Ticks>, Value) {
     )
 }
 
-pub fn tree_rss(pid: i32) -> (u64, bool) {
-    let mut next = vec![pid];
-    let mut seen = HashSet::new();
-    let mut partial = false;
-    let mut total = 0u64;
-    let mut children = [0i32; 256];
-    while seen.len() < 512 {
-        let Some(p) = next.pop() else { break };
-        if p <= 0 || !seen.insert(p) {
-            continue;
-        }
-        // SAFETY: pass byte sizes for both Darwin buffers, never index past the capacity.
-        unsafe {
-            let mut info: libc::proc_taskinfo = mem::zeroed();
-            let len = mem::size_of_val(&info) as i32;
-            if libc::proc_pidinfo(
-                p,
-                libc::PROC_PIDTASKINFO,
-                0,
-                ptr::addr_of_mut!(info).cast(),
-                len,
-            ) != len
-            {
-                partial = true;
+// Reuse the traversal buffers across samples. Each rusage call includes
+// both the process and its reaped children. Live children are counted below.
+#[derive(Default)]
+pub struct ProcessTree {
+    next: Vec<i32>,
+    seen: HashSet<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanIssue {
+    Unreadable,
+    Capacity,
+    Deadline,
+}
+
+pub struct Reading {
+    pub seconds: f64,
+    pub rss: u64,
+    pub issue: Option<ScanIssue>,
+    pub processes: usize,
+    pub micros: u64,
+}
+
+impl ProcessTree {
+    pub fn sample(&mut self, pid: i32) -> Reading {
+        // A syscall can overrun the soft deadline. Keep the common path to
+        // a clock check per eight processes.
+        self.scan(pid, std::time::Duration::from_millis(5))
+    }
+
+    fn scan(&mut self, pid: i32, budget: std::time::Duration) -> Reading {
+        const MAX: usize = 512;
+        let start = std::time::Instant::now();
+        static SECONDS_PER_TICK: OnceLock<f64> = OnceLock::new();
+        let scale = SECONDS_PER_TICK.get_or_init(|| {
+            // SAFETY: Darwin fills the two timebase fields in this local buffer.
+            let mut rate = [0; 2];
+            unsafe { mach_timebase_info(&mut rate) };
+            rate[0] as f64 / rate[1] as f64 / 1e9
+        });
+        self.next.clear();
+        self.seen.clear();
+        self.next.push(pid);
+        let (mut ticks, mut rss, mut issue) = (0u64, 0u64, None);
+        let mut children = [0i32; 256];
+        while let Some(p) = self.next.pop() {
+            if self.seen.len() >= MAX {
+                issue = Some(ScanIssue::Capacity);
+                break;
+            }
+            if self.seen.len().is_multiple_of(8) && start.elapsed() >= budget {
+                issue = Some(ScanIssue::Deadline);
+                break;
+            }
+            if !self.seen.insert(p) {
                 continue;
             }
-            total = total.saturating_add(info.pti_resident_size);
-            let n = libc::proc_listchildpids(
-                p,
-                children.as_mut_ptr().cast(),
-                mem::size_of_val(&children) as i32,
-            );
-            partial |= n < 0 || n >= children.len() as i32;
-            next.extend_from_slice(&children[..n.clamp(0, children.len() as i32) as usize]);
+            // SAFETY: the flavor matches this rusage buffer. The child API
+            // takes bytes and returns a PID count, bounded before slicing.
+            unsafe {
+                let mut info: libc::rusage_info_v1 = mem::zeroed();
+                if libc::proc_pid_rusage(p, libc::RUSAGE_INFO_V1, ptr::addr_of_mut!(info).cast())
+                    != 0
+                {
+                    issue = Some(ScanIssue::Unreadable);
+                    continue;
+                }
+                ticks += info.ri_user_time
+                    + info.ri_system_time
+                    + info.ri_child_user_time
+                    + info.ri_child_system_time;
+                rss += info.ri_resident_size;
+                let n = libc::proc_listchildpids(
+                    p,
+                    children.as_mut_ptr().cast(),
+                    mem::size_of_val(&children) as i32,
+                );
+                if n < 0 {
+                    issue = Some(ScanIssue::Unreadable);
+                    continue;
+                }
+                let count = n as usize;
+                if count >= children.len() || count + self.next.len() + self.seen.len() > MAX {
+                    issue = Some(ScanIssue::Capacity);
+                    break;
+                }
+                self.next.extend_from_slice(&children[..count]);
+            }
+        }
+        Reading {
+            seconds: ticks as f64 * scale,
+            rss,
+            issue,
+            processes: self.seen.len(),
+            micros: start.elapsed().as_micros() as u64,
         }
     }
-    (total, partial || !next.is_empty())
 }
 
 #[cfg(test)]
@@ -300,7 +393,24 @@ mod tests {
         assert_eq!(cpu_percent(Some([1; 4]), Some([1; 4])), None);
     }
     #[test]
+    fn tree_reads_cpu_and_resident_bytes() {
+        let mut tree = ProcessTree::default();
+        let pid = std::process::id() as i32;
+        let read = tree.sample(pid);
+        assert!(read.seconds > 0. && read.rss > 0);
+        assert_eq!(tree.sample(i32::MAX).issue, Some(ScanIssue::Unreadable));
+        assert_eq!(
+            tree.scan(pid, std::time::Duration::ZERO).issue,
+            Some(ScanIssue::Deadline)
+        );
+        assert!(tree.sample(pid).rss > 0);
+    }
+
+    #[test]
     fn host_counters() {
+        assert_eq!(memory_mib(c"hw.devq_missing_sensor"), 0);
+        let (cores, ram) = capacity();
+        assert!(cores > 0 && ram > 0);
         assert!(vm_snapshot().is_some_and(|s| s.0 > 0));
         assert!(cpu_ticks().is_some());
         assert!(thermal_level().is_some());

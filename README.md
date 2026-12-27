@@ -7,8 +7,8 @@
 
 **One build and test queue for all your macOS projects.** Run a Swift build,
 a Rust test suite and a coding agent in different terminals. Each devq process
-checks the same per-user budget before it starts work. Short checks have their
-own slots, so they can finish while longer jobs are waiting.
+checks the same per-user budget before it starts work. New jobs share available CPU
+and memory according to current pressure and past measurements.
 
 ```sh
 brew install lazyman-ian/goku/devq
@@ -31,6 +31,14 @@ brew install lazyman-ian/goku/devq
 
 [中文指南](docs/zh-CN.md) · [Plugins](docs/plugins.md) · [Scheduling](docs/scheduling.md) · [Agent setup](docs/agents.md) · [Releases](docs/releasing.md)
 
+## Upgrading from 1.x
+
+**Wait for all 1.x jobs, including queued jobs, to finish before upgrading.**
+Version 2 uses a single resource pool with different slot locks. Update
+wrappers that pass `--light` or `--heavy` and check for an old `workers` cap.
+The [migration guide](docs/upgrading.md) covers configuration, agent
+sandboxes and status consumers.
+
 ## Try it in two terminals
 
 In a Rust checkout, run `devq -- cargo test`. While it is running, switch
@@ -51,8 +59,8 @@ publishing outside the queue. Commands started without devq use no slots.
 | --- | --- |
 | `devq` or `devq status --json` | Inspect active slots, worker ceilings and pressure |
 | `devq --explain -- cargo test` | Get a machine-readable decision without running the command |
-| `devq --heavy -- ./reset-simulator.sh` | Request exclusive access to the machine-wide shared resource |
-| `devq --light -- ./quick-check` | Request one worker for a short independent helper |
+| `devq --exclusive -- ./reset-simulator.sh` | Request exclusive access to the machine-wide shared resource |
+| `devq --single -- ./quick-check` | Request one worker for a short independent helper |
 | `devq plugins` | List enabled and disabled local plugins |
 | `devq --show-policy` | Show active settings, sensors and local paths |
 | `devq --hook` | Evaluate a PreToolUse JSON event from stdin |
@@ -71,7 +79,7 @@ devq why -- xcrun devicectl device process launch --device "$UDID" --start-stopp
 devq why -- adb -s "$SERIAL" shell am start -D -n com.example/.MainActivity
 ```
 
-Queries normally use light slots. Recognized installs, launches, screenshots
+Queued queries share the pool without a device lock. Recognized installs, launches, screenshots
 and device tests run one at a time within each of three groups. An iOS
 simulator and an iPhone can run side by side when capacity permits. Live
 console sessions, interactive LLDB and streaming logcat run directly.
@@ -111,13 +119,13 @@ ls "$(brew --prefix lazyman-ian/goku/devq)/share/devq/examples/plugins"
 
 ## How the budget works
 
-- Two light slots and two normal heavy slots are available by default. The heavy
-  target can drop to one under pressure or increase to three after sustained idle capacity.
+- A single pool tracks CPU and memory across jobs. Defaults scale with online
+  cores and physical RAM. devq sets worker limits at launch, then adjusts
+  reservations as each running process tree uses more or less CPU and memory.
 - Supported tools receive flags or environment defaults. These include Swift,
   Xcode, Go, Cargo, Jest, Vitest, Playwright and Node test runners. Programs can
   ignore environment hints. devq does not impose kernel-level limits.
-- Opt into [history and memory reservations](docs/scheduling.md) to use prior
-  measurements when scheduling repeated jobs. Local timing records stay on the Mac.
+- [Resource estimates](docs/scheduling.md) use recent successful runs by default. Local timing records stay on the Mac.
 - Add the [optional hook](docs/agents.md) to ask coding agents to retry recognized
   build and test commands through devq. No agent settings are changed on install.
 

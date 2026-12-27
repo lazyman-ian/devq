@@ -13,21 +13,16 @@ use std::{
     time::Duration,
 };
 
-pub fn slot_paths(base: &Path, lane: &str, count: usize) -> Vec<PathBuf> {
-    (1..=count).map(|n| slot_path(base, lane, n)).collect()
+pub fn slot_paths(base: &Path, count: usize) -> Vec<PathBuf> {
+    (1..=count).map(|n| slot_path(base, n)).collect()
 }
 
-fn slot_path(base: &Path, lane: &str, n: usize) -> PathBuf {
-    // The original heavy lock is shared with lockf -k and older runners.
-    if lane == "heavy" && n == 1 {
-        base.to_owned()
-    } else {
-        base.with_file_name(format!("dev-limit-{lane}-{n}.lock"))
-    }
+fn slot_path(base: &Path, n: usize) -> PathBuf {
+    base.with_file_name(format!("dev-limit-pool-{n}.lock"))
 }
 
-pub fn notify_release(base: &Path, lane: &str, slot: usize) {
-    if let Ok(path) = CString::new(slot_path(base, lane, slot).as_os_str().as_bytes()) {
+pub fn notify_release(base: &Path, slot: usize) {
+    if let Ok(path) = CString::new(slot_path(base, slot).as_os_str().as_bytes()) {
         // SAFETY: the path is NUL terminated and NULL means "use the current time".
         unsafe {
             libc::utimensat(
@@ -83,7 +78,7 @@ pub(super) fn flock(file: &File, blocking: bool) -> Result<bool> {
     acquire(file, libc::LOCK_EX, blocking)
 }
 
-fn acquire(file: &File, mode: libc::c_int, blocking: bool) -> Result<bool> {
+pub(super) fn acquire(file: &File, mode: libc::c_int, blocking: bool) -> Result<bool> {
     let op = if blocking { mode } else { mode | libc::LOCK_NB };
     loop {
         check_cancel()?;
@@ -100,6 +95,7 @@ fn acquire(file: &File, mode: libc::c_int, blocking: bool) -> Result<bool> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn try_lock(path: &Path) -> Result<Option<File>> {
     let file = open_lock(path, false).context("open worker slot")?;
     Ok(flock(&file, false)?.then_some(file))
@@ -116,8 +112,12 @@ fn resource(base: &Path, name: &str, mode: libc::c_int) -> Result<File> {
 }
 
 // Acquire a group first so same-group waiters never occupy the machine
-// gate. A previous runner or --heavy still takes that gate exclusively.
+// gate. An explicit --exclusive still takes that gate exclusively.
 pub(super) fn lock_resource(base: &Path, name: &str, held: &mut Vec<File>) -> Result<()> {
+    if name == commands::BROWSER {
+        held.push(resource(base, commands::MACHINE, libc::LOCK_SH)?);
+        return Ok(());
+    }
     let group = resource(base, name, libc::LOCK_EX);
     if commands::mobile::scope(name).is_none() {
         held.push(group?);
@@ -228,18 +228,6 @@ impl ReleaseEvents {
         Self(Watch::register(paths).ok())
     }
 
-    // The reservation budget spans both lanes. An unavailable secondary
-    // watch must never disable notifications from our own lane.
-    pub(super) fn cross_lane(primary: &[PathBuf], secondary: Vec<PathBuf>) -> Self {
-        let mut all = primary.to_vec();
-        all.extend(secondary);
-        Self(
-            Watch::register(&all)
-                .or_else(|_| Watch::register(primary))
-                .ok(),
-        )
-    }
-
     pub(super) fn wait(&mut self, timeout: f64, fallback: f64) -> Result<bool> {
         check_cancel()?;
         if let Some(watch) = &self.0 {
@@ -280,13 +268,13 @@ mod tests {
     #[test]
     fn wake_is_only_a_hint_and_lock_ownership_survives_watcher_close() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let base = dir.path().join("legacy.lock");
-        let paths = slot_paths(&base, "heavy", 3);
+        let base = dir.path().join("dev-limit-pool-1.lock");
+        let paths = slot_paths(&base, 3);
         assert_eq!(paths[0], base);
-        assert_eq!(paths[2], dir.path().join("dev-limit-heavy-3.lock"));
+        assert_eq!(paths[2], dir.path().join("dev-limit-pool-3.lock"));
         let held = try_lock(&base)?.unwrap();
         let mut observer = ReleaseEvents::new(&paths);
-        notify_release(&base, "heavy", 1);
+        notify_release(&base, 1);
         assert!(observer.wait(0.2, 0.0)?);
         drop(observer);
         assert!(try_lock(&base)?.is_none());
@@ -299,7 +287,7 @@ mod tests {
     fn mobile_lock_denied_keeps_exclusive_machine_protection() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir()?;
-        let base = dir.path().join("legacy.lock");
+        let base = dir.path().join("dev-limit-pool-1.lock");
         let machine = dir.path().join(commands::MACHINE);
         File::create(&machine)?;
         let group = commands::mobile::SCOPES[0].1;

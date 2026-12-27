@@ -5,6 +5,9 @@ Hooks are optional. An agent hook asks the caller to retry a recognized
 unwrapped check through devq. It never executes the submitted command,
 grants permission, or rewrites the input. Keep normal approvals in place.
 
+If your agent already runs devq 1.x, check the [upgrade guide](upgrading.md)
+before changing the executable. The hook command and event format are unchanged.
+
 ## Connect an agent
 
 Merge the `PreToolUse` group in [agent-hook.json](../examples/agent-hook.json)
