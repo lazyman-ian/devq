@@ -19,4 +19,6 @@ printf '%s\n' '{"tool_name":"bash","tool_input":{"command":"devq -- cargo test"}
 
 第一条应提示通过队列重试，第二条返回 `{}`。这只验证处理器，还要在客户端中确认钩子实际触发。Git 提交和发布步骤单独运行。
 
+`command -v pytest`、`command -V make` 等路径查询直接通过。钩子仍会检查 `command -v pytest && pytest` 里实际执行的测试。单独查询或停止 Gradle 守护进程、查看 Xcode 构建设置时也会放行。同一条命令中另行执行的构建仍需排队。
+
 如需接入 Git 钩子，参阅[完整示例](/agents.md#queue-a-git-hook)。

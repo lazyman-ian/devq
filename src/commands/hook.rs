@@ -8,6 +8,17 @@ use std::sync::LazyLock;
 
 type Context<'a> = Option<(&'a crate::plugins::Registry, &'a std::path::Path)>;
 
+// Even with a scheme action, -showBuildSettings only prints settings.
+const XCODE_QUERIES: &[&str] = &[
+    "-help",
+    "-version",
+    "-showsdks",
+    "-list",
+    "-showBuildSettings",
+    "-showdestinations",
+    "-showTestPlans",
+];
+
 fn package_check(name: &str, args: &[String], depth: usize, ctx: Context<'_>) -> bool {
     static WATCH: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[:_-]watch(?:All)?(?:[:_-]|$)").unwrap());
@@ -73,6 +84,19 @@ fn segment(words: &[String], depth: usize, ctx: Context<'_>) -> bool {
                 if !arg.starts_with('-') && !assignment(arg) {
                     break;
                 }
+                if arg == "--" {
+                    args = &args[1..];
+                    break;
+                }
+                // Only command's own options can turn execution into a lookup.
+                if name == "command"
+                    && arg.strip_prefix('-').is_some_and(|opts| {
+                        opts.contains(['v', 'V'])
+                            && opts.bytes().all(|b| matches!(b, b'p' | b'v' | b'V'))
+                    })
+                {
+                    return false;
+                }
                 let n = if matches!(arg.as_str(), "-u" | "--unset") {
                     2
                 } else {
@@ -82,11 +106,14 @@ fn segment(words: &[String], depth: usize, ctx: Context<'_>) -> bool {
             }
             return segment(args, depth + 1, ctx);
         }
-        "xcodebuild" if has(args, &["-help", "-version", "-showsdks", "-list"]) => return false,
+        "xcodebuild" if has(args, XCODE_QUERIES) => return false,
         "xcrun" if first(super::mobile::xcrun_tool(args)) == "xcodebuild" => {
             return segment(super::mobile::xcrun_tool(args), depth + 1, ctx);
         }
         "gradle" | "gradlew" if has(args, &["--continuous", "-t"]) => return false,
+        "gradle" | "gradlew" if args.len() == 1 && has(args, &["--status", "--stop"]) => {
+            return false
+        }
         _ => {}
     }
     if let Some(kind) = super::mobile::classify(name, args) {

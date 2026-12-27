@@ -101,16 +101,110 @@ fn cap_jobs(args: &mut Vec<String>, flags: &[&str], workers: usize, insert: bool
             } else if i + 1 < end && positive(&args[i + 1]).is_some_and(|n| n > workers) {
                 args[i + 1] = workers.to_string();
             }
-        } else if flags.contains(&"-j") {
-            if let Some(n) = arg.strip_prefix("-j").and_then(positive) {
+        } else if let Some((short, count)) = arg.split_at_checked(2) {
+            if let Some(n) = positive(count).filter(|_| flags.contains(&short)) {
                 found = true;
-                args[i] = format!("-j{}", workers.min(n));
+                args[i] = format!("{short}{}", n.min(workers));
             }
         }
     }
     if !found && insert {
         args.splice(..0, [flags[0].into(), workers.to_string()]);
     }
+}
+
+fn cargo_jobs(args: &mut Vec<String>, workers: usize) {
+    // Only Cargo's own build commands accept this option. Leave external
+    // subcommands, aliases we don't recognize and arguments after -- alone.
+    let mut rest = args.as_slice();
+    if first(rest).starts_with('+') {
+        rest = &rest[1..];
+    }
+    loop {
+        match first(rest) {
+            "-q" | "-v" | "-vv" | "--quiet" | "--verbose" | "--offline" | "--locked"
+            | "--frozen" => rest = &rest[1..],
+            "-C" | "-Z" | "--config" | "--color" => rest = rest.get(2..).unwrap_or_default(),
+            s if s.starts_with("--config=")
+                || s.starts_with("--color=")
+                || s.starts_with("-C")
+                || s.starts_with("-Z") =>
+            {
+                rest = &rest[1..]
+            }
+            "build" | "b" | "test" | "t" | "check" | "c" | "bench" | "clippy" | "run" | "r"
+            | "doc" | "d" | "rustc" | "rustdoc" | "install" | "fix" => break,
+            _ => return,
+        }
+    }
+    cap_jobs(args, &["--jobs", "-j"], workers, false);
+}
+
+fn playwright_jobs(prefix: &[String], args: &mut Vec<String>, workers: usize) {
+    let mut end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    if args[..end]
+        .iter()
+        .any(|a| a == "--debug" || a.starts_with("--debug="))
+    {
+        return;
+    }
+    let mut explicit = false;
+    // SAFETY: sysconf reads the online CPU count without pointers.
+    let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
+    let mut i = 1;
+    while i < end {
+        let arg = args[i].as_str();
+        let (raw, separate) = if matches!(arg, "-j" | "--workers") {
+            let Some(next) = args[..end].get(i + 1) else {
+                return;
+            };
+            (next.as_str(), true)
+        } else if let Some(value) = arg
+            .strip_prefix("--workers=")
+            .or_else(|| arg.strip_prefix("-j"))
+        {
+            (value, false)
+        } else {
+            i += 1;
+            continue;
+        };
+        explicit = true;
+        let n = if let Some(pct) = raw.strip_suffix('%') {
+            positive(pct).map(|n| (cores.saturating_mul(n) / 100).max(1))
+        } else {
+            positive(raw)
+        };
+        if let Some(n) = n {
+            args[i] = format!("--workers={}", n.min(workers));
+            if separate {
+                args.remove(i + 1);
+                end -= 1;
+            }
+        }
+        i += 1;
+    }
+    if explicit {
+        return;
+    }
+    // A CLI value wins over executable JS/TS config. Without evaluating
+    // that code, only one worker is safe if the project can set a limit.
+    let configured = prefix
+        .iter()
+        .any(|s| s.starts_with('-') && !matches!(s.as_str(), "-y" | "--yes" | "--"))
+        || args[..end]
+            .iter()
+            .any(|s| s.starts_with("-c") || s == "--config" || s.starts_with("--config="))
+        || ["ts", "js", "mts", "mjs", "cts", "cjs"].iter().any(|ext| {
+            std::path::Path::new(&format!("playwright.config.{ext}"))
+                .try_exists()
+                .unwrap_or(true)
+        });
+    let cap = if configured {
+        1
+    } else {
+        workers.min((cores / 2).max(1))
+    };
+    args.insert(end, format!("--workers={cap}"));
 }
 
 fn go_jobs(args: &mut Vec<String>, mut workers: usize, env: &Env) {
@@ -175,6 +269,13 @@ pub(super) fn cap_command(argv: &[String], mut workers: usize, env: &Env) -> Vec
         let name = executable(program);
         match name {
             "env" => inner = skip_assignments(args),
+            name if name.starts_with("python") => {
+                let rest = super::python_args(args);
+                if !matches!(rest, [flag, module, ..] if flag == "-m" && module == "pytest") {
+                    return argv.to_vec();
+                }
+                inner = &rest[1..];
+            }
             "pnpm" | "npm" | "yarn" | "bun" => {
                 let Some(index) = args.iter().position(|s| s == "exec") else {
                     return argv.to_vec();
@@ -248,11 +349,25 @@ pub(super) fn cap_command(argv: &[String], mut workers: usize, env: &Env) -> Vec
             args.extend(rest);
         }
         "go" => go_jobs(&mut args, workers, env),
+        "cargo" => cargo_jobs(&mut args, workers),
+        "gradle" | "gradlew" => cap_jobs(&mut args, &["--max-workers"], workers, false),
+        "pytest" => cap_jobs(
+            &mut args,
+            &["-n", "--numprocesses", "--maxprocesses"],
+            workers,
+            false,
+        ),
+        "make" => cap_jobs(&mut args, &["-j", "--jobs"], workers, false),
+        "ninja" => cap_jobs(&mut args, &["-j"], workers, false),
+        "cmake" if first(&args) == "--build" => {
+            cap_jobs(&mut args, &["-j", "--parallel"], workers, false)
+        }
+        "ctest" => cap_jobs(&mut args, &["-j", "--parallel"], workers, false),
         "turbo" if finite_segment(inner, 0) => {
             args = bound_flag(&args, &["--concurrency"], workers, false)
         }
-        "playwright" if has(&args, &["test"]) => {
-            args = bound_flag(&args, &["--workers"], workers, false)
+        "playwright" if first(&args) == "test" => {
+            playwright_jobs(&argv[..argv.len() - inner.len()], &mut args, workers);
         }
         "vitest" if finite_segment(inner, 0) => {
             args = bound_flag(&args, &["--maxWorkers", "--max-workers"], workers, false)
@@ -294,8 +409,8 @@ pub fn prepare(args: &[String], env: &mut Env, workers: usize, kind: &str) -> Ve
     ] {
         env.insert(key.into(), configured(env, key, workers).to_string());
     }
-    // Let a parent jobserver coordinate recursive builds. Explicit -j and
-    // special Cargo job values (for example -1) retain their usual meaning.
+    // Do not set a competing default under a parent jobserver. Direct
+    // positive CLI counts are bounded separately, preserving special values.
     let jobserver = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"]
         .iter()
         .any(|key| env.get(*key).is_some_and(|s| s.contains("--jobserver-")));
