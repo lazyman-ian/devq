@@ -1,16 +1,7 @@
 import { defineConfig } from 'vitepress'
 
-const repo = 'https://github.com/lazyman-ian/devq'
-const sections = [
-  ['guide', 'Getting started', '快速上手'],
-  ['scheduling', 'Scheduling', '调度原理'],
-  ['architecture', 'Architecture', '架构设计'],
-  ['agents', 'Agent hooks', '编程助手'],
-  ['plugins', 'Plugins', '插件开发'],
-  ['upgrading', 'Upgrading', '升级指南'],
-  ['releasing', 'Releases', '发布与验证'],
-  ['changelog', 'Changelog', '更新日志']
-]
+import { homepage, repo, sections } from '../pages.mjs'
+
 function locale(zh) {
   const prefix = zh ? '/zh/' : '/'
   const items = sections.map(([path, en, cn]) => ({ text: zh ? cn : en, link: prefix + path }))
@@ -21,19 +12,43 @@ function locale(zh) {
     themeConfig: {
       nav: [
         { text: zh ? '文档' : 'Docs', link: prefix + 'guide' },
-        items[3], items[7],
+        ...items.filter(item => ['agents', 'changelog'].includes(item.link.slice(prefix.length))),
         { text: zh ? '讨论区' : 'Discussions', link: repo + '/discussions' }
       ],
       sidebar: [{text: zh ? '使用指南' : 'Guide', items}],
       outline: { label: zh ? '本页目录' : 'On this page' },
       docFooter: zh ? {prev: '上一页', next: '下一页'} : {},
-      footer: {message: 'devq · MIT', copyright: '© devq contributors'}
+      footer: {
+        message: (zh ? '文档跟随 main 分支' : 'Docs follow main') +
+          ' · <a href="' + repo + '/releases/latest">' + (zh ? '最新稳定版' : 'Latest stable release') + '</a>',
+        copyright: 'MIT · © devq contributors'
+      }
     }
   }
 }
 export default defineConfig({
   title: 'devq',
   base: '/devq/',
+  sitemap: { hostname: homepage },
+  transformHead({ page, title, description }) {
+    page = page.replace(/[.]md$/, '.html')
+    if (page === '404.html') return [['meta', { name: 'robots', content: 'noindex' }]]
+    const route = page.replace(/(^|\/)index\.html$/, '$1')
+    const slug = route.replace(/^zh\//, '')
+    const url = homepage + route
+    return [
+      ['meta', { name: 'devq-commit', content: process.env.GITHUB_SHA || 'local' }],
+      ['link', { rel: 'canonical', href: url }],
+      ['link', { rel: 'alternate', hreflang: 'en-US', href: homepage + slug }],
+      ['link', { rel: 'alternate', hreflang: 'zh-CN', href: homepage + 'zh/' + slug }],
+      ['meta', { property: 'og:type', content: 'website' }],
+      ['meta', { property: 'og:title', content: title }],
+      ['meta', { property: 'og:description', content: description }],
+      ['meta', { property: 'og:url', content: url }],
+      ['meta', { property: 'og:image', content: homepage + 'share.png' }],
+      ['meta', { name: 'twitter:card', content: 'summary_large_image' }]
+    ]
+  },
   srcDir: 'content',
   head: [['link', {rel: 'icon', href: '/devq/mark.svg'}]],
   locales: {root: locale(false), zh: locale(true)},

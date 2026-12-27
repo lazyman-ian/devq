@@ -1,9 +1,10 @@
 // Copy only public documentation. Source links stay on GitHub.
 import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import assert from 'node:assert/strict'
+import { pages, repo } from './pages.mjs'
 
 const source = file => readFileSync('../' + file, 'utf8')
-const github = 'https://github.com/lazyman-ian/devq/blob/main/'
-const pages = ['agents', 'architecture', 'plugins', 'releasing', 'scheduling', 'upgrading']
+const github = repo + '/blob/main/'
 rmSync('content', { recursive: true, force: true })
 mkdirSync('content/zh', { recursive: true })
 function write(path, markdown) {
@@ -14,16 +15,28 @@ function write(path, markdown) {
 for (const prefix of ['', 'zh/']) {
   write(prefix + 'index', '---\nlayout: page\nsidebar: false\ntitle: devq\n---\n\n<Landing />\n')
 }
-const guide = source('README.md').match(/\*\*One build[^]*?(?=\n## Project\n)/)
-if (!guide) throw new Error('Check the README sections used by the getting started guide')
-write('guide', '# Getting started\n\n' + guide[0]
-  .replaceAll('](docs/zh-CN.md)', '](/zh/guide.md)')
-  .replaceAll('](docs/', '](')
-  .replaceAll('](examples/', '](' + github + 'examples/'))
-write('zh/guide', source('docs/zh-CN.md'))
-for (const page of pages) {
-  write(page, source('docs/' + page + '.md'))
-  write('zh/' + page, source('site/zh/' + page + '.md'))
+
+const versions = text => [...text.matchAll(/^## (\d+\.\d+\.\d+)\b/gm)].map(m => m[1])
+for (const { slug, source: file, translation } of pages) {
+  let en = source(file)
+  let zh = source(translation)
+  if (slug === 'guide') {
+    const guide = en.match(/<!-- devq-guide:start -->([^]*?)<!-- devq-guide:end -->/)
+    assert(guide, 'Restore the README guide markers')
+    en = '# Getting started\n\n' + guide[1].trim()
+      .replaceAll('](docs/zh-CN.md)', '](/zh/guide.md)')
+      .replaceAll('](docs/', '](')
+      .replaceAll('](examples/', '](' + github + 'examples/')
+  }
+  if (slug === 'changelog') {
+    assert(versions(en).length, 'Missing version headings')
+    assert.deepEqual(versions(zh), versions(en), 'Update the Chinese changelog for each release')
+  }
+  if (slug === 'releasing') {
+    const command = en.match(/```sh\nfile=devq-[^]*?```/)
+    assert(command && zh.includes('<!-- verify-download -->'), 'Missing shared download example')
+    zh = zh.replace('<!-- verify-download -->', () => command[0])
+  }
+  write(slug, en)
+  write('zh/' + slug, zh)
 }
-write('changelog', source('CHANGELOG.md'))
-write('zh/changelog', source('site/zh/changelog.md'))

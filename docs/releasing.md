@@ -13,7 +13,7 @@
    environment, restricted to version tags. Upload all assets before publishing.
    Published assets are immutable for releases made after enforcement began.
 4. Check the [Homebrew Tap](https://github.com/lazyman-ian/homebrew-goku).
-   Its own workflow verifies published archives before updating the formula.
+   Its workflow checks every six hours and verifies published archives before updating the formula.
    Run the Tap workflow manually to pick up a release ahead of its schedule.
    Confirm both installation tests pass and the published formula pins the
    release version and the two digests in `SHA256SUMS`.

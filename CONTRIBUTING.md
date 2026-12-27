@@ -4,7 +4,9 @@ Branch from current `main`. Submit every change through a pull request,
 including documentation, automation and release preparation. Push only
 the topic branch. Keep it up to date, resolve review threads and wait for
 the required checks on the final commit. Maintainers can enable auto-merge
-on individual PRs once they have reviewed the change.
+on individual PRs once they have reviewed the change. Use a descriptive PR
+title since it becomes the squash commit title. Use `Closes #123` only when
+merging will fully resolve the linked issue.
 
 For a small fix, open a pull request directly. For a new scheduling rule or
 a change to a default, describe the workload in an issue first so others can
@@ -16,6 +18,25 @@ Use Node.js 24. In `site/`, run `npm ci --ignore-scripts` followed by
 `npm run build` and `npm run preview`. Check both languages under `/devq/`.
 Edit README.md, CHANGELOG.md, docs/ or site/zh/ at the source. The build
 regenerates site/content/. Only main deploys to GitHub Pages.
+
+Register paired pages in `site/pages.mjs`. Preserve the guide markers in
+README.md and the shared verification example in docs/releasing.md. Keep
+the version headings in both changelogs aligned. In site/, install the
+browser with `./node_modules/.bin/playwright install chromium --only-shell`
+and run `npm run test:browser` after building.
+
+The Documentation run summary lists changed source pairs and links a
+seven-day preview. For a trusted PR, unzip it and run
+`python3 -m http.server --bind 127.0.0.1 8080` from the extracted directory.
+Visit `http://127.0.0.1:8080/devq/` for the site and `/review.html` for
+the translation worksheet. Review the English diff, edit the Chinese
+Markdown, save it to the indicated source path and commit it through the PR.
+Explain any translation that can stay unchanged. The worksheet stays out
+of the published website.
+
+The manual CI workflow offers a macOS 26 trial for both architectures.
+Check the runner wait, cache, test and package timings in the job summary.
+The default PR and release jobs continue to use macOS 15 during the trial.
 
 ## Set up a checkout
 
