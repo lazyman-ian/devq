@@ -78,6 +78,17 @@ class Contention(unittest.TestCase):
             self.assertTrue(chunk, (text, data))
             data.extend(chunk)
 
+    def waiting_snapshot(self):
+        # Status is nonblocking. A concurrent admission can make the snapshot
+        # unavailable. Never retry a real count or a different queue order.
+        deadline = time.monotonic() + 2
+        while True:
+            waiting = self.inspect("--status", "--json")["waiting"]
+            if waiting is not None:
+                return waiting
+            self.assertLess(time.monotonic(), deadline, "waiting snapshot stayed unavailable")
+            time.sleep(.02)
+
     def cancel(self, child):
         child.send_signal(signal.SIGTERM)
         out, err = child.communicate(timeout=1)
@@ -394,7 +405,7 @@ class Contention(unittest.TestCase):
         jobs = [self.launch([sys.executable, "burst.py", f"job-{i}"]) for i in range(32)]
         for job in jobs:
             self.until(job, "busy", timeout=7)
-        self.assertEqual(self.inspect("--status", "--json")["waiting"]["count"], 32)
+        self.assertEqual(self.waiting_snapshot()["count"], 32)
         self.set_sensor(0, ram_mib=65536, available_mib=61500)
         deadline = time.monotonic() + 15
         for job in jobs:
@@ -453,7 +464,7 @@ class Contention(unittest.TestCase):
         time.sleep(2.1)
         tail = self.launch(["pytest", "test_local.py"])
         self.until(tail, "fairness")
-        waiting = self.inspect("--status", "--json")["waiting"]
+        waiting = self.waiting_snapshot()
         self.assertEqual(waiting["count"], 2)
         self.assertGreaterEqual(waiting["oldest_ms"], 2000)
         self.assertEqual([j["reason"] for j in waiting["jobs"]], ["cpu-wait", "fairness"])
