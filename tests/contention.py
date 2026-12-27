@@ -317,6 +317,21 @@ class Contention(unittest.TestCase):
         self.assertEqual(out, "pool 1 build -p=1")
         self.assertEqual((row["request_cores"], row["decision"]), (1, "scaled-history"))
 
+    def test_smaller_pool_bounds_a_scaled_claim_from_old_history(self):
+        args = ["go", "build"]
+        key = queue.profile_key(self.root, args, self.explain(args)["kind"])
+        for offset, workers in enumerate((5, 8, 8)):
+            self.add_runs(key, count=1, workers=workers, cpu_cores=workers-.1,
+                          queued_at=time.time()-100+offset)
+        self.set_sensor(95, cores=4)
+        self.assertEqual(self.explain(args)["settled_cores"], 5)
+        child = self.launch(args)
+        self.until(child, "waiting (busy)")
+        time.sleep(2.1)
+        self.set_sensor(0, cores=4)
+        _, row = self.finished(child, timeout=4)
+        self.assertEqual((row["workers"], row["request_cores"]), (1, 3))
+
     def test_second_lock_wait_does_not_pin_first(self):
         repo = queue.QueueTests.worktree(self, "repo")
         args = ["/bin/bash", "-c", "echo ok"]
@@ -350,7 +365,9 @@ class Contention(unittest.TestCase):
         p.write_text("if false; then\nwhile false; do yes > /dev/null & done\nfi\n"
                      f"exec '{sys.executable}' hold.py pressure\n")
         args = ["/bin/sh", str(p)]
-        self.assertTrue(self.explain(args)["pressure_test"])
+        info = self.explain(args)
+        self.assertTrue(info["pressure_test"])
+        self.assertEqual((info["required_cores"], info["settled_cores"]), (10, 10))
         first = self.holder("first")
         load = self.launch(args)
         self.until(load, "cpu-wait")
@@ -547,6 +564,16 @@ class Contention(unittest.TestCase):
         child = self.launch(["go", "build"])
         self.until(child, "recent-swapout")
         self.cancel(child)
+
+    def test_recovered_sensor_replaces_the_previous_memory_source(self):
+        self.set_sensor(95, memory=None)
+        child = self.launch(["go", "build"])
+        self.until(child, "waiting (busy)")
+        self.set_sensor(5, memory="normal")
+        _, row = self.finished(child, timeout=3)
+        self.assertEqual(row["memory"], "normal")
+        self.assertNotIn("memory_source", row)
+        self.assertGreaterEqual(row["blocked"]["busy"], 1)
 
     def test_related_command_without_exact_history(self):
         for arg in ("a", "b", "c"):

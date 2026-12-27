@@ -71,6 +71,8 @@ deliberate CPU load such as background `yes > /dev/null` loops. It reads
 only regular `.sh`, `.bash` and `.zsh` files up to 32 KiB, without executing
 them. Run a recognized pressure test through an outer `devq --` invocation.
 It waits for an empty pool and retains the full CPU budget until exit.
+For these jobs both `required_cores` and `settled_cores` in `--explain`
+show the full budget, even if the worker ceiling is lower.
 It does not stop existing work or rewrite the script. Use `devq why` to
 check detection. Dynamic shell code, detached children and external
 processes can escape cooperative scheduling.
@@ -82,9 +84,10 @@ has priority over a conflicting lock request even in the first two seconds.
 After two seconds, the oldest eligible waiter gets priority for one slot,
 its CPU threshold and its memory request. Other jobs can use the surplus.
 If the oldest still cannot fit after six seconds, one smaller job may start
-using the reserved capacity. Each such start increases the time before the
-next opportunity to 12, 18, then 24 seconds. Host pressure and resource
-locks still apply.
+using the reserved capacity. The earliest registered waiter that fits
+gets that opportunity even during its first two seconds. Each such start
+increases the time before the next opportunity to 12, 18, then 24 seconds.
+Host pressure and resource locks still apply.
 
 The [waiting list](../src/scheduler/waiters.rs) uses the existing admission
 lock after the tick cache. It tracks up to 128 pool waiters. Existing retries
@@ -201,7 +204,9 @@ adds one quarter of the difference. This margin fades linearly over four
 seconds of waiting. Both thresholds round up to whole cores. For example,
 a 4.3-core estimate and a 14-core burst initially need seven cores, then
 five. `--explain` exposes `required_cores` and `settled_cores`. The initial
-claim covers the burst up to available room. Below burst capacity, devq
+claim covers the burst up to available room. An oversized job that starts
+alone can reserve at most the current CPU pool, even when its historical
+worker settings came from a larger pool. Below burst capacity, devq
 scales the previous worker count by the fraction of burst capacity available,
 rounded up, while respecting all other limits.
 
@@ -221,7 +226,8 @@ Use `--single` to cap supported tools at one worker. Use `--exclusive` to
 take the machine lock. Jobs without a conflicting lock can still run.
 [Tool flags and environment variables](../src/commands/limits.rs) apply
 cooperatively. Opaque wrappers can start more processes. See the
-[admission code](../src/scheduler/pool.rs).
+[admission rules](../src/scheduler/admission.rs) and the
+[architecture overview](architecture.md).
 
 For independently isolated Playwright worktrees, see
 [browser locks](plugins.md#browser-locks). A shared machine lock still

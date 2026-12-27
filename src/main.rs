@@ -338,7 +338,8 @@ impl Job {
             }
             info["daily_samples"] = json!(self.daily);
             info["prediction"] = self.plan["forecast"].clone();
-            let (initial, settled) = scheduler::pool::startup_range(&self.plan["forecast"]);
+            let (initial, settled) =
+                scheduler::Forecast::from_plan(&self.plan, &policy.adaptive).startup_range();
             info["required_cores"] = json!(initial);
             info["settled_cores"] = json!(settled);
             info["request_mib"] = self.plan["need"].clone();

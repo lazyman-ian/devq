@@ -1,19 +1,13 @@
 //! One CPU and memory budget. The admission lock serializes sampling and
 //! publication. The kernel releases each claim when its owner exits.
 use super::{
+    admission::{Capacity, Decision, Grant, Sample, Usage},
     locks::{acquire, open_lock, read_existing},
-    resources::{memory_budget, swap_hold, Point},
+    resources::{swap_hold, Point},
+    waiters::Reason,
     *,
 };
 use std::{io, os::unix::fs::FileExt, path::PathBuf};
-
-#[derive(Default, Debug, PartialEq)]
-pub struct Usage {
-    pub active: usize,
-    pub quarters: usize,
-    pub mib: u64,
-    starting: usize,
-}
 
 impl Usage {
     pub fn reserved_cores(&self) -> V {
@@ -87,112 +81,40 @@ pub fn snapshot(base: &Path, cores: usize) -> Option<(Usage, V)> {
     ))
 }
 
-// Count running reservations against the machine ceiling and live CPU
-// against the headroom for the next job. Host CPU already includes our jobs.
-fn cpu_room(policy: &V, metrics: &V, used: &Usage) -> usize {
-    let cores = policy["cores"].as_u64().unwrap() as usize;
-    let busy = policy["busy_at"].as_f64().unwrap();
-    let cpu = metrics["cpu_pct"].as_f64();
-    if metrics["thermal"] == "critical" || cpu.is_some_and(|x| x >= busy) {
-        return 0;
-    }
-    let limit = policy["pool_cores"].as_u64().unwrap() as usize;
-    let live = ((busy - cpu.unwrap_or(0.)) * cores as f64 / 100.).floor() as usize;
-    limit.saturating_sub(used.quarters.div_ceil(4)).min(
-        live.saturating_sub(used.starting)
-            .max(usize::from(used.active == 0)),
-    )
+enum Attempt {
+    Wait(Reason),
+    Started(Slot),
 }
 
-// A pair of hot samples is not a whole-job minimum. Charge some burst
-// headroom initially, fading to the measured mean over two baselines.
-// Failed retries (no success estimate) still reserve their observed CPU.
-#[derive(Clone, Copy)]
-struct Demand {
-    required: usize,
-    peak: usize,
-    burst_workers: Option<usize>,
-}
-impl Demand {
-    fn new(forecast: &V, age: f64) -> Self {
-        let extra = forecast["demand_cores"].as_f64().unwrap_or_default();
-        let mean = forecast["cpu_cores"]
-            .as_f64()
-            .unwrap_or(extra)
-            .max(forecast["retry_cores"].as_f64().unwrap_or_default())
-            .max(1.);
-        let peak = mean.max(extra);
-        let weight = (1. - age / (2. * RECHECK)).clamp(0., 1.) * 0.25;
-        let initial = (mean + (peak - mean) * weight).ceil() as usize;
-        let required = if age >= RECHECK {
-            forecast["scaled_workers"]
-                .as_u64()
-                .map_or(initial, |w| initial.min(w.max(1) as usize))
-        } else {
-            initial
-        };
-        Self {
-            required,
-            peak: peak.ceil() as usize,
-            burst_workers: forecast["burst_workers"].as_u64().map(|w| w as usize),
+// The queue stores the capped claim. Keep the original demand in
+// diagnostics so an oversized forecast remains visible.
+fn record_wait(details: &mut V, entry: &waiters::Entry, required: usize, active: usize) {
+    let reason = entry.reason;
+    let serialized = json!(reason);
+    let label = serialized.as_str().unwrap();
+    details["decision"] = json!(if reason == Reason::Slots {
+        "cpu-wait"
+    } else {
+        label
+    });
+    let deficits = [
+        ("max_cpu_gap", required.saturating_sub(entry.room) as u64),
+        (
+            "max_memory_gap_mib",
+            entry.memory_room.map_or(0, |m| entry.mib.saturating_sub(m)),
+        ),
+    ];
+    for (key, gap) in deficits {
+        if gap > details[key].as_u64().unwrap_or(0) {
+            details[key] = json!(gap)
         }
     }
-}
-
-pub fn startup_range(forecast: &V) -> (usize, usize) {
-    (
-        Demand::new(forecast, 0.).required,
-        Demand::new(forecast, 2. * RECHECK).required,
-    )
-}
-
-fn cpu_budget(
-    policy: &V,
-    metrics: &V,
-    active: bool,
-    workers: usize,
-    demand: Demand,
-    room: usize,
-) -> (usize, usize, &'static str) {
-    let heat = metrics["thermal"].as_str();
-    let cpu = metrics["cpu_pct"].as_f64();
-    if heat == Some("critical") || cpu.is_some_and(|x| x >= policy["busy_at"].as_f64().unwrap()) {
-        return (0, 0, "busy");
+    if reason == Reason::Busy && active == 0 {
+        let empty = details["busy_empty_checks"].as_u64().unwrap_or_default();
+        details["busy_empty_checks"] = json!(empty + 1);
     }
-    if room == 0 || demand.required > room && active {
-        return (0, 0, "cpu-wait");
-    }
-    let (cap, why) = if heat == Some("serious") || heat.is_none() || cpu.is_none() {
-        (usize::from(!active), "pressure")
-    } else if demand.required > room {
-        (1, "predicted-cpu")
-    } else if heat == Some("fair")
-        || cpu.is_some_and(|x| x >= policy["reduce_at"].as_f64().unwrap())
-    {
-        (2, "warm")
-    } else {
-        (workers, "balanced")
-    };
-    // When using a gap smaller than a known burst, scale cooperative
-    // workers from the observed run. Remove this limit at full headroom.
-    let (cap, why) = match demand.burst_workers {
-        Some(previous) if room < demand.peak && cap > 1 => {
-            let share = previous.saturating_mul(room).div_ceil(demand.peak).max(1);
-            if share < cap.min(workers).min(room) {
-                (share, "burst-share")
-            } else {
-                (cap, why)
-            }
-        }
-        _ => (cap, why),
-    };
-    // Keep the empty-pool safeguard for oversized jobs until live feedback.
-    let ceiling = if demand.required > room {
-        policy["pool_cores"].as_u64().unwrap() as usize
-    } else {
-        room
-    };
-    (workers.min(cap).min(room), demand.peak.min(ceiling), why)
+    let count = details["blocked"][label].as_u64().unwrap_or_default();
+    details["blocked"][label] = json!(count + 1);
 }
 
 fn attempt(
@@ -200,7 +122,7 @@ fn attempt(
     paths: &[PathBuf],
     previous: &mut Option<Point>,
     scopes: locks::Scopes,
-) -> Result<Option<Slot>> {
+) -> Result<Attempt> {
     let start = monotonic();
     let gate = admission_gate(job.base)?;
     if !flock(&gate, false)? {
@@ -214,16 +136,13 @@ fn attempt(
     elapsed_ms(job.details, "sample_ms", start);
     let (used, free) = scan(paths)?;
     let cfg = &job.plan["cfg"];
-    let need = job.plan["need"].as_u64().unwrap();
+    let need = job.budget.need;
     let vm = host::vm_snapshot();
     let available = vm.map(|s| s.0);
     if metrics["memory"].is_null() && vm.is_some() {
         metrics["memory_source"] = json!("vm-swap");
     }
-    let room = available.map(|mib| {
-        mib.saturating_sub(cfg["reserve_mib"].as_u64().unwrap())
-            .saturating_sub(used.mib)
-    });
+    let room = available.map(|mib| used.room_mib(mib, cfg["reserve_mib"].as_u64().unwrap()));
     let swap = if let Some((_, total)) = vm {
         let mem = open_lock(&job.base.with_file_name("dev-limit-memory.lock"), true)?;
         flock(&mem, true)?;
@@ -233,82 +152,30 @@ fn attempt(
     };
     let now = monotonic();
     let mut queue = waiters::Queue::read(&gate, now);
-    let raw = cpu_room(job.policy, &metrics, &used);
-    let mut demand = Demand::new(&job.plan["forecast"], now - job.since);
+    let pid = std::process::id();
+    let sample = Sample::new(&metrics, swap);
+    let raw = sample.cpu_room(&job.budget.limits, &used);
+    let turn = queue.turn(pid, job.since, now, raw, room, scopes);
+    let capacity = Capacity {
+        active: used.active,
+        free,
+        cpu: raw,
+        mib: room,
+    };
+    let Decision { required, outcome } =
+        job.budget
+            .decide(now - job.since, &sample, &capacity, &turn);
     let pressure_test = job.plan["pressure_test"] == true;
     if pressure_test {
         job.details["pressure_test"] = json!(true);
-        demand.required = job.policy["pool_cores"].as_u64().unwrap() as usize;
-        demand.peak = demand.required;
     }
-    let turn = queue.turn(job.since, now, raw, room, scopes);
-    let held = turn.reserve;
-    let passes = queue.passes();
+    let passes = queue.passes(pid);
     if passes > 0 {
         job.details["backfills"] = json!(passes)
     }
-    let spare = raw.saturating_sub(held.map_or(0, |e| e.cpu));
-    let available_room = room.map(|m| m.saturating_sub(held.map_or(0, |e| e.mib)));
-    let active = used.active > 0 || held.is_some();
-    // Bound a new launch's elastic share while others can also run.
-    // Keep the measured floor for tools that ignore a worker limit.
-    let share = if turn.backfill.is_some() {
-        1
-    } else {
-        spare.div_ceil(1 + turn.peers)
-    };
-    let ceiling = job.workers.min(share.max(demand.required));
-    let reduced = !pressure_test
-        && job.plan["forecast"]["scaled_workers"].is_number()
-        && now - job.since >= RECHECK
-        && spare < Demand::new(&job.plan["forecast"], 0.).required;
-    let ceiling = if reduced {
-        ceiling.min(demand.required)
-    } else {
-        ceiling
-    };
-    let (cap, claim_cores, why) = cpu_budget(job.policy, &metrics, active, ceiling, demand, spare);
-    let claim_cores = if reduced {
-        demand.required
-    } else if turn.peers > 0 || turn.backfill.is_some() {
-        claim_cores.min(share.max(demand.required))
-    } else {
-        claim_cores
-    };
-    let why = if reduced && cap > 0 {
-        "scaled-history"
-    } else if why == "balanced" && cap > 0 && cap < job.workers.min(spare) {
-        "fair-share"
-    } else {
-        why
-    };
-    let (workers, reason) = if swap {
-        (0, "recent-swapout")
-    } else {
-        memory_budget(
-            available_room,
-            job.policy["ram_mib"].as_u64().unwrap(),
-            job.policy["pool_cores"].as_u64().unwrap() as usize,
-            metrics["memory"].as_str(),
-            active,
-            need,
-            cap,
-        )
-    };
-    let (workers, reason) = if reason == "memory-share"
-        && !pressure_test
-        && available_room.is_some_and(|room| room >= need.saturating_mul(3))
-    {
-        let observed = job.plan["forecast"]["memory_workers"].as_u64().unwrap_or(0) as usize;
-        if observed > workers {
-            (observed.min(cap), "measured-memory")
-        } else {
-            (workers, reason)
-        }
-    } else {
-        (workers, reason)
-    };
     let details = &mut job.details;
+    // Replace per-sample fields, retaining cumulative wait counters.
+    details.as_object_mut().unwrap().remove("memory_source");
     details
         .as_object_mut()
         .unwrap()
@@ -321,100 +188,52 @@ fn attempt(
     if let Some(rate) = job.plan["forecast"].get("demand_cores") {
         details["demand_cores"] = rate.clone();
     }
-    details["required_cores"] = json!(demand.required);
+    details["required_cores"] = json!(required);
     details["admission_checks"] =
         json!(details["admission_checks"].as_u64().unwrap_or_default() + 1);
     details["room_cores"] = json!(raw);
     details["room_mib"] = json!(room);
-    // A protected job needs a physical slot as well as resource headroom.
-    let last_slot = held.is_some() && paths.len().saturating_sub(used.active) <= 1;
-    let decision = if cap == 0 || reason == "fit" {
-        why
-    } else {
-        reason
-    };
-    if cap == 0 || workers == 0 || free.is_none() || last_slot || turn.lock_conflict {
-        let fairness = (held.is_some() || turn.lock_conflict)
-            && free.is_some()
-            && !swap
-            && raw >= demand.required
-            && room.is_some_and(|m| m >= need)
-            && !matches!(
-                decision,
-                "busy" | "pressure" | "memory-critical" | "memory-warning"
-            );
-        let reason = if fairness {
-            "fairness"
-        } else if cap > 0 && workers > 0 {
-            "slots"
-        } else {
-            decision
-        };
-        details["decision"] = json!(if reason == "slots" {
-            "cpu-wait"
-        } else {
-            reason
-        });
-        let deficits = [
-            ("max_cpu_gap", demand.required.saturating_sub(raw) as u64),
-            (
-                "max_memory_gap_mib",
-                room.map_or(0, |m| need.saturating_sub(m)),
-            ),
-        ];
-        for (key, gap) in deficits {
-            if gap > details[key].as_u64().unwrap_or(0) {
-                details[key] = json!(gap)
-            }
-        }
-        if reason == "busy" && used.active == 0 {
-            let empty = details["busy_empty_checks"].as_u64().unwrap_or_default();
-            details["busy_empty_checks"] = json!(empty + 1);
-        }
-        let count = details["blocked"][reason].as_u64().unwrap_or_default();
-        details["blocked"][reason] = json!(count + 1);
-        queue.refresh(
-            &gate,
-            waiters::Entry {
-                pid: std::process::id(),
+    let Grant {
+        number,
+        workers,
+        cores,
+        why,
+    } = match outcome {
+        Ok(grant) => grant,
+        Err(reason) => {
+            let entry = waiters::Entry {
+                pid,
                 passes: 0,
                 last_pass: 0.,
                 scopes,
                 since: job.since,
                 seen: now,
-                cpu: demand
-                    .required
-                    .min(job.policy["pool_cores"].as_u64().unwrap() as usize),
+                cpu: required.min(job.budget.limits.pool),
                 room: raw,
                 mib: need,
                 memory_room: room,
-                reason: serde_json::from_value(json!(reason)).unwrap_or(waiters::Reason::CpuWait),
-            },
-        );
-        return Ok(None);
-    }
-    details["decision"] = json!(decision);
+                reason,
+            };
+            record_wait(details, &entry, required, used.active);
+            queue.refresh(&gate, entry);
+            return Ok(Attempt::Wait(reason));
+        }
+    };
+    details["decision"] = json!(why);
     if let Some(phases) = job.plan["forecast"]["phases"].as_array() {
         details["phase_count"] = json!(phases.len())
     }
-    let number = free.unwrap();
     let file = open_lock(&paths[number - 1], true)?;
     flock(&file, true)?;
-    // Pressure fixtures start only in an empty pool and retain the entire
-    // CPU budget. Keep ordinary slot records readable by older clients.
-    let claim = if pressure_test {
-        demand.required
-    } else {
-        claim_cores.max(workers)
-    } * 4;
+    let claim = cores * 4;
     let start = monotonic();
     publish(&file, (claim, need), start)?;
-    queue.admitted(&gate, &turn, start);
+    queue.admitted(&gate, pid, &turn, start);
     if turn.backfill.is_some() {
         details["backfill"] = json!(true)
     }
-    details["request_cores"] = json!(claim / 4);
-    Ok(Some(Slot {
+    details["request_cores"] = json!(cores);
+    Ok(Attempt::Started(Slot {
         owner: file,
         base: job.base.to_owned(),
         start,
@@ -508,7 +327,7 @@ pub(super) fn admit(
     mut previous: Option<Point>,
     resources: &mut locks::Resources,
 ) -> Result<(Slot, Vec<File>)> {
-    let paths = slot_paths(job.base, job.policy["cores"].as_u64().unwrap() as usize);
+    let paths = slot_paths(job.base, job.budget.limits.cores);
     let mut events: Option<ReleaseEvents> = None;
     let mut registration = waiters::Registration {
         base: job.base,
@@ -517,10 +336,13 @@ pub(super) fn admit(
     let mut last = String::new();
     loop {
         let held = resources.take(job.details, &mut registration)?;
-        if let Some(slot) = attempt(job, &paths, &mut previous, resources.scopes())? {
-            registration.waiting = false;
-            return Ok((slot, held));
-        }
+        let reason = match attempt(job, &paths, &mut previous, resources.scopes())? {
+            Attempt::Started(slot) => {
+                registration.waiting = false;
+                return Ok((slot, held));
+            }
+            Attempt::Wait(reason) => reason,
+        };
         // A pool waiter must not monopolize an idle worktree or device.
         drop(held);
         registration.waiting = true;
@@ -532,11 +354,14 @@ pub(super) fn admit(
             );
             last = why.to_owned();
         }
-        let field = match why {
-            "recent-swapout" | "memory-wait" | "memory-critical" | "memory-warning"
-            | "memory-unknown" => "memory_ms",
-            "fairness" => "fairness_ms",
-            _ => "pressure_ms",
+        let field = match reason {
+            Reason::RecentSwapout
+            | Reason::MemoryWait
+            | Reason::MemoryCritical
+            | Reason::MemoryWarning
+            | Reason::MemoryUnknown => "memory_ms",
+            Reason::Fairness => "fairness_ms",
+            Reason::Busy | Reason::CpuWait | Reason::Pressure | Reason::Slots => "pressure_ms",
         };
         let Some(watch) = &mut events else {
             // Arm only on contention, then retry to close the release race.
@@ -554,84 +379,6 @@ pub(super) fn admit(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn burst_margin_decays_without_discounting_the_mean_or_a_retry() {
-        let mut f = json!({"cpu_cores":4.313,"demand_cores":13.9375});
-        let p = json!({"cores":18,"pool_cores":15,"busy_at":85,"reduce_at":70});
-        let m = json!({"cpu_pct":40,"thermal":"nominal"});
-        let calc = |age, room| cpu_budget(&p, &m, true, 2, Demand::new(&f, age), room);
-        assert_eq!(calc(0., 7), (2, 7, "balanced"));
-        assert_eq!(calc(0., 5), (0, 0, "cpu-wait"));
-        assert_eq!(calc(4., 5), (2, 5, "balanced"));
-        assert_eq!(calc(60., 4), (0, 0, "cpu-wait"));
-        f["burst_workers"] = json!(2);
-        let burst = Demand::new(&f, 5.);
-        assert_eq!(
-            cpu_budget(&p, &m, true, 12, burst, 5),
-            (1, 5, "burst-share")
-        );
-        assert_eq!(
-            cpu_budget(&p, &m, true, 12, burst, 8),
-            (2, 8, "burst-share")
-        );
-        assert_eq!(
-            cpu_budget(&p, &m, true, 12, burst, 14),
-            (12, 14, "balanced")
-        );
-        f["retry_cores"] = json!(13.9375);
-        assert_eq!(Demand::new(&f, 60.).required, 14);
-    }
-
-    #[test]
-    fn caps_track_load_forecast_and_unobserved_starts() {
-        let p = json!({"cores":16,"pool_cores":13,"busy_at":85,"reduce_at":70});
-        let mut metrics = json!({"cpu_pct":10,"thermal":"nominal","memory":"normal"});
-        let empty = Usage::default();
-        let mut used = Usage {
-            active: 2,
-            quarters: 32,
-            starting: 8,
-            mib: 0,
-        };
-        let budget = |m: &V, u: &Usage, w: usize, f: &V| {
-            cpu_budget(
-                &p,
-                m,
-                u.active > 0,
-                w,
-                Demand::new(f, 0.),
-                cpu_room(&p, m, u),
-            )
-        };
-        let calc = |m: &V, u: &Usage, d: f64| budget(m, u, 6, &json!({"cpu_cores":d}));
-        assert_eq!(calc(&metrics, &empty, 0.), (6, 1, "balanced"));
-        let retry = json!({"demand_cores":3.95});
-        assert_eq!(budget(&metrics, &used, 1, &retry), (1, 4, "balanced"));
-        used.starting += 1;
-        assert_eq!(budget(&metrics, &used, 1, &retry), (0, 0, "cpu-wait"));
-        used.starting -= 1;
-        assert_eq!(calc(&metrics, &used, 1.1), (4, 2, "balanced"));
-        assert_eq!(calc(&metrics, &used, 4.1), (0, 0, "cpu-wait"));
-        used.starting = 0;
-        assert_eq!(calc(&metrics, &used, 4.1), (5, 5, "balanced"));
-        assert_eq!(calc(&metrics, &empty, 40.), (1, 13, "predicted-cpu"));
-        metrics["cpu_pct"] = json!(70);
-        assert_eq!(calc(&metrics, &empty, 1.), (2, 1, "warm"));
-        metrics["cpu_pct"] = json!(84);
-        assert_eq!(calc(&metrics, &empty, 1.).0, 1);
-        assert_eq!(calc(&metrics, &used, 1.).0, 0);
-        metrics["cpu_pct"] = json!(85);
-        assert_eq!(calc(&metrics, &empty, 0.), (0, 0, "busy"));
-        metrics["cpu_pct"] = V::Null;
-        assert_eq!(calc(&metrics, &empty, 0.), (1, 1, "pressure"));
-        assert_eq!(calc(&metrics, &used, 0.).0, 0);
-        metrics["cpu_pct"] = json!(5);
-        for (heat, cap) in [("fair", 2), ("serious", 1), ("critical", 0)] {
-            metrics["thermal"] = json!(heat);
-            assert_eq!(calc(&metrics, &empty, 0.).0, cap);
-        }
-    }
 
     #[test]
     fn adjustment_keeps_original_lock_and_skips_a_busy_gate() -> Result<()> {

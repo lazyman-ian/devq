@@ -127,43 +127,6 @@ pub(super) fn swap_hold(gate: &File, total: u64, now: f64, cfg: &V) -> io::Resul
     Ok(until > now)
 }
 
-pub(super) fn memory_budget(
-    room: Option<u64>,
-    ram: u64,
-    pool: usize,
-    level: Option<&str>,
-    active: bool,
-    need: u64,
-    cap: usize,
-) -> (usize, &'static str) {
-    if level == Some("critical") {
-        return (0, "memory-critical");
-    }
-    if level == Some("warning") && active {
-        return (0, "memory-warning");
-    }
-    let Some(room) = room.filter(|_| ram > 0) else {
-        return (usize::from(!active), "memory-unknown");
-    };
-    if room < need {
-        (0, "memory-wait")
-    } else if level == Some("warning")
-        || room < need.saturating_mul(2)
-        || level.is_none() && room < ram / 8
-    {
-        (1, "memory-tight")
-    } else {
-        // The RSS estimate is for the entire job. Scale parallelism by the
-        // share of physical RAM still free after reserves, not RSS per worker.
-        let slots = (room / ram.div_ceil(pool as u64)).max(1) as usize;
-        if slots < cap {
-            (slots, "memory-share")
-        } else {
-            (cap, "fit")
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,24 +163,5 @@ mod tests {
         assert_eq!(baselines(&gate, monotonic()), points);
         assert!(baselines(&gate, now + 2.1).is_empty());
         Ok(())
-    }
-
-    #[test]
-    fn memory_and_pressure_limit_new_work() {
-        let budget = |level, room, active| memory_budget(room, 8192, 8, level, active, 1024, 8);
-        assert_eq!(budget(Some("critical"), Some(8192), false).0, 0);
-        assert_eq!(budget(Some("warning"), Some(8192), true).0, 0);
-        assert_eq!(budget(Some("warning"), Some(8192), false).0, 1);
-        assert_eq!(
-            memory_budget(Some(3072), 32768, 32, None, true, 1024, 12),
-            (1, "memory-tight")
-        );
-        assert_eq!(budget(None, None, false).0, 1);
-        assert_eq!(budget(None, None, true).0, 0);
-        assert_eq!(budget(None, Some(1023), true).0, 0);
-        assert_eq!(budget(None, Some(1024), true).0, 1);
-        assert_eq!(budget(None, Some(3072), true), (3, "memory-share"));
-        assert_eq!(budget(None, Some(8192), true), (8, "fit"));
-        assert_eq!(memory_budget(Some(8192), 0, 8, None, false, 1024, 8).0, 1);
     }
 }

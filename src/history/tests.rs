@@ -662,10 +662,16 @@ fn worker_response_distinguishes_scaling_and_native_threads() {
     };
     let flat = plan([12.2, 12.54, 11.56]);
     assert_eq!(flat["observed_worker_limit"], 1);
-    assert_eq!(crate::scheduler::pool::startup_range(&flat), (13, 13));
+    assert_eq!(
+        crate::scheduler::Forecast::new(&flat, None).startup_range(),
+        (13, 13)
+    );
     let elastic = plan([0.9, 4.7, 4.8]);
     assert_eq!(elastic["scaled_workers"], 1);
-    assert_eq!(crate::scheduler::pool::startup_range(&elastic), (5, 1));
+    assert_eq!(
+        crate::scheduler::Forecast::new(&elastic, None).startup_range(),
+        (5, 1)
+    );
 }
 
 #[test]

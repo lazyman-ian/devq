@@ -32,7 +32,7 @@ pub(super) struct Entry {
     #[serde(default, rename = "l")]
     pub scopes: super::locks::Scopes,
 }
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum Reason {
     CpuWait,
@@ -131,13 +131,13 @@ impl Queue {
     // burst of arrivals. Increase protection after each actual bypass.
     pub fn turn(
         &self,
+        pid: u32,
         since: f64,
         now: f64,
         cpu: usize,
         mem: Option<u64>,
         scopes: super::locks::Scopes,
     ) -> Turn {
-        let pid = std::process::id();
         let mut turn = Turn::default();
         let mut older = None;
         for e in &self.0 {
@@ -154,7 +154,9 @@ impl Queue {
             if fits && scopes.conflicts(e.scopes) {
                 turn.lock_conflict = true
             }
-            if now - e.since < RECHECK {
+            // The two-second delay starts a new reservation. It must
+            // not let a later arrival steal an existing backfill.
+            if older.is_none() && now - e.since < RECHECK {
                 continue;
             }
             if older.is_none() {
@@ -179,15 +181,12 @@ impl Queue {
         turn
     }
 
-    pub fn passes(&self) -> u32 {
-        self.0
-            .iter()
-            .find(|e| e.pid == std::process::id())
-            .map_or(0, |e| e.passes)
+    pub fn passes(&self, pid: u32) -> u32 {
+        self.0.iter().find(|e| e.pid == pid).map_or(0, |e| e.passes)
     }
-    pub fn admitted(&mut self, file: &File, turn: &Turn, now: f64) {
+    pub fn admitted(&mut self, file: &File, pid: u32, turn: &Turn, now: f64) {
         let len = self.0.len();
-        self.0.retain(|e| e.pid != std::process::id());
+        self.0.retain(|e| e.pid != pid);
         if let Some(head) = self.0.iter_mut().find(|e| Some(e.pid) == turn.backfill) {
             head.passes = head.passes.saturating_add(1);
             head.last_pass = now;
@@ -253,6 +252,35 @@ impl Registration<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn first_runnable_peer_gets_the_single_backfill_even_before_two_seconds() {
+        let head = Entry {
+            since: 1.,
+            seen: 8.,
+            pid: 31,
+            cpu: 4,
+            room: 1,
+            mib: 1024,
+            memory_room: Some(4096),
+            reason: Reason::CpuWait,
+            passes: 0,
+            last_pass: 0.,
+            scopes: Default::default(),
+        };
+        let peer = Entry {
+            since: 7.,
+            pid: 32,
+            cpu: 1,
+            ..head
+        };
+        let q = Queue(vec![head, peer]);
+        let turn = q.turn(99, 7.5, 8., 1, Some(4096), Default::default());
+        assert_eq!(turn.backfill, None);
+        assert_eq!(turn.reserve.unwrap().pid, head.pid);
+        let earlier = q.turn(99, 6.5, 8., 1, Some(4096), Default::default());
+        assert_eq!(earlier.backfill, Some(head.pid));
+    }
+
+    #[test]
     fn bounded_turns_expire_and_keep_the_tick_cache() -> anyhow::Result<()> {
         let file = tempfile::tempfile()?;
         let mut q = Queue::default();
@@ -277,29 +305,29 @@ mod tests {
         file.write_all_at(&[2; 1024], 0)?;
         let mut q = Queue::read(&file, 5.);
         assert!(q
-            .turn(0., 5., 8, Some(3000), Default::default())
+            .turn(99, 0., 5., 8, Some(3000), Default::default())
             .reserve
             .is_none());
         assert_eq!(
-            q.turn(3., 5., 8, Some(3000), Default::default())
+            q.turn(99, 3., 5., 8, Some(3000), Default::default())
                 .reserve
                 .unwrap()
                 .pid,
             25
         );
         assert_eq!(
-            q.turn(3., 7.5, 5, Some(4096), Default::default())
+            q.turn(99, 3., 7.5, 5, Some(4096), Default::default())
                 .reserve
                 .unwrap()
                 .pid,
             25
         );
-        let turn = q.turn(3., 7.5, 1, Some(512), Default::default());
+        let turn = q.turn(99, 3., 7.5, 1, Some(512), Default::default());
         assert_eq!(turn.backfill, Some(25));
-        q.admitted(&file, &turn, 7.5);
+        q.admitted(&file, 99, &turn, 7.5);
         let mut q = Queue::read(&file, 7.6);
         assert_eq!(
-            q.turn(3., 7.6, 1, Some(512), Default::default())
+            q.turn(99, 3., 7.6, 1, Some(512), Default::default())
                 .reserve
                 .unwrap()
                 .pid,
@@ -312,11 +340,12 @@ mod tests {
         q.refresh(&file, head);
         assert_eq!(q.status(8.)["jobs"][0]["backfills"], 1);
         assert!(q
-            .turn(3., 14., 1, Some(512), Default::default())
+            .turn(99, 3., 14., 1, Some(512), Default::default())
             .backfill
             .is_none());
         assert_eq!(
-            q.turn(3., 20., 1, Some(512), Default::default()).backfill,
+            q.turn(99, 3., 20., 1, Some(512), Default::default())
+                .backfill,
             Some(25)
         );
         q.leave(&file, 25);

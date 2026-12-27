@@ -1,5 +1,7 @@
 //! Each job first acquires its resource locks. A short admission lock
 //! serializes the host sample and claim. No capacity is held while waiting.
+mod admission;
+pub(crate) use admission::Forecast;
 pub(crate) mod controller;
 mod locks;
 pub mod pool;
@@ -39,8 +41,7 @@ pub struct Admission {
 struct Request<'a> {
     since: f64,
     base: &'a Path,
-    workers: usize,
-    policy: &'a V,
+    budget: admission::Plan,
     plan: &'a V,
     details: &'a mut V,
 }
@@ -71,8 +72,12 @@ pub fn admit(
     let mut job = Request {
         since: queued,
         base,
-        workers,
-        policy,
+        budget: admission::Plan {
+            limits: admission::Limits::from_policy(policy),
+            forecast: Forecast::from_plan(plan, policy),
+            need: plan["need"].as_u64().unwrap(),
+            workers,
+        },
         plan,
         details,
     };

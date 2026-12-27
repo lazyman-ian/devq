@@ -29,7 +29,7 @@ brew trust --formula lazyman-ian/goku/devq
 brew install lazyman-ian/goku/devq
 ```
 
-[中文指南](docs/zh-CN.md) · [Plugins](docs/plugins.md) · [Scheduling](docs/scheduling.md) · [Agent setup](docs/agents.md) · [Releases](docs/releasing.md)
+[中文指南](docs/zh-CN.md) · [Plugins](docs/plugins.md) · [Scheduling](docs/scheduling.md) · [Architecture](docs/architecture.md) · [Agent setup](docs/agents.md) · [Releases](docs/releasing.md)
 
 ## Upgrading from 1.x
 

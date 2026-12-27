@@ -55,12 +55,12 @@ fn view(base: &Path, policy: &Policy, report: &V) -> V {
     });
     v["pool"] = json!({"busy":usage.as_ref().map(|u|u.active),"cores":cores,"ram_mib":policy.adaptive["ram_mib"],
             "reserved_cores":usage.as_ref().map(|u|u.reserved_cores())});
-    let claimed = usage.map(|u| u.mib);
+    let claimed = usage.as_ref().map(|u| u.mib);
     v["reserved_mib"] = json!(claimed);
     if let Some(reserve) = policy.cfg["reserve_mib"].as_u64() {
         v["reserve_mib"] = json!(reserve);
-        if let (Some(r), Some((available, _))) = (claimed, snap) {
-            v["room_mib"] = json!(available.saturating_sub(reserve).saturating_sub(r));
+        if let (Some(used), Some((available, _))) = (usage, snap) {
+            v["room_mib"] = json!(used.room_mib(available, reserve));
         }
     }
     v
