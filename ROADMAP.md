@@ -30,9 +30,12 @@ fixtures. After an interrupted wait, the next eligible job must still start.
 - Add a read-only setup check for conflicting installations, policy sources,
   plugins and the Jest helper. Distinguish a working [hook](docs/agents.md)
   from evidence that the client actually invoked it.
+- Keep tool lookups such as `command -v pytest` out of the queue. Still
+  recognize the test in `command -v pytest && pytest`.
 - Extend `devq why` to explain how a tool receives a limit. Show native flags,
   environment hints, explicit overrides and inherited jobservers without
-  printing the full command or environment.
+  printing the full command or environment. For example, make it clear
+  when Cargo's explicit `-j` takes precedence over an environment hint.
 - Test the two-terminal walkthrough on smaller Macs and with multiple agents.
   A new user should be able to spot a mismatched binary and confirm which
   checks join the queue without changing client trust settings.
