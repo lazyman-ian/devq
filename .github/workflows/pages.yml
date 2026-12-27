@@ -29,6 +29,11 @@ jobs:
           cache-dependency-path: site/package-lock.json
       - run: npm ci --ignore-scripts && npm run build
         working-directory: site
+      - name: Check the bilingual site in Chromium
+        working-directory: site
+        run: |
+          ./node_modules/.bin/playwright install --with-deps chromium --only-shell
+          npm run test:browser
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:

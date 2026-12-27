@@ -6,10 +6,12 @@
     "prepare-docs": "node prepare.mjs",
     "dev": "npm run prepare-docs && vitepress dev",
     "build": "npm run prepare-docs && vitepress build && node check.mjs",
-    "preview": "vitepress preview"
+    "preview": "vitepress preview",
+    "test:browser": "node browser.mjs"
   },
   "devDependencies": {
-    "vitepress": "1.6.4",
+    "playwright": "1.66.1",
+    "vitepress": "2.0.0-alpha.21",
     "vue": "3.5.48"
   }
 }
