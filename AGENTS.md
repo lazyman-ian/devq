@@ -11,5 +11,5 @@
 
 Run `./scripts/check.sh` on macOS for the Rust gate. Preserve the command's exit status when capturing logs. Check the staged diff and committed paths against the intended edits. Report observed results separately from skipped or blocked checks.
 
-Before merging, verify the PR still targets main, check the current head, resolve review threads and wait for required checks. After merge, confirm the commit on main and inspect any affected deployment.
+Before merging, verify the PR still targets main and resolve review threads. Use the GitHub ruleset on the current head as the merge gate. It requires both macOS jobs, both CodeQL jobs, dependency review and the documentation build. Do not request or wait for a Codex bot review. After merge, confirm the commit on main and inspect any affected deployment.
 <!-- end-agent-discipline -->
