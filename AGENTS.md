@@ -11,5 +11,5 @@
 
 Run `./scripts/check.sh` on macOS for the Rust gate. Preserve the command's exit status when capturing logs. Check the staged diff and committed paths against the intended edits. Report observed results separately from skipped or blocked checks.
 
-Before squash merging, verify the PR title, current head and main target, and resolve review threads. The GitHub ruleset requires both macOS jobs, both CodeQL jobs, dependency review and the documentation build. CodeQL results must also meet the ruleset thresholds. Do not request or wait for a Codex bot review. After merge, confirm the commit on main and inspect any affected deployment.
+Before squash merging, verify the PR title, current head and main target, and resolve review threads. The GitHub ruleset requires both macOS jobs, both CodeQL jobs, dependency review and the documentation build. CodeQL results must also meet the ruleset thresholds. The PR review workflow posts advisory feedback via the OpenAI Responses API. Check any findings before merging. No separate Codex bot request or approval is required. After merge, confirm the commit on main and inspect any affected deployment.
 <!-- end-agent-discipline -->
