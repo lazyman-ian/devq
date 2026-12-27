@@ -102,6 +102,134 @@ class Contention(unittest.TestCase):
         self.assertEqual(child.returncode, 0, err)
         return out.strip(), self.records()[-1]
 
+    def deadline_job(self, *options, command=("/usr/bin/touch", "unexpected")):
+        child = subprocess.Popen(
+            [queue.SCRIPT, *options, "--", *command], cwd=self.root,
+            env=self.environment(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True)
+        self.children.append(child)
+        return child
+
+    def assert_expired(self, child, limit=250):
+        out, err = child.communicate(timeout=2)
+        self.assertEqual((child.returncode, out), (124, ""), err)
+        self.assertIn("queue timeout", err)
+        self.assertIn("not started", err)
+        self.assertFalse((self.root / "unexpected").exists())
+        row = self.records()[-1]
+        self.assertEqual((row["queue_timeout"], row["slot"], row["run_ms"]), (True, None, None))
+        self.assertIsNone(row.get("queue_signal"))
+        self.assertEqual(row["max_wait_ms"], limit)
+        self.assertGreaterEqual(row["wait_ms"], limit)
+        return err, row
+
+    def test_max_wait_locks(self):
+        for name, notice in (("dev-limit-shared.lock", "waiting for machine lock"),
+                             ("dev-limit-memory.lock", "waiting for memory lock"),
+                             ("dev-limit-admission.lock", "waiting behind another admission")):
+            with self.subTest(lock=name):
+                fd = self.hold(name)
+                child = self.deadline_job("--exclusive", "--max-wait", "250ms")
+                err, _ = self.assert_expired(child)
+                self.assertIn(notice, err)
+                self.assertRegex(err, r"waited=\d+ms")
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                self.finished(self.launch(["go", "build"], mode="--exclusive"))
+                self.assertFalse((self.root / "unexpected").exists())
+
+    def test_max_wait_busy(self):
+        self.set_sensor(95, available_mib=None)
+        err, row = self.assert_expired(self.deadline_job("--max-wait=250ms", "--single"))
+        self.assertIn("waiting (busy)", err)
+        self.assertRegex(err, r"waited=\d+ms")
+        self.assertIn("need / room", err)
+        self.assertRegex(err, r"2048\s*/\s*\?")
+        self.assertGreater(row["pressure_ms"], 0)
+        # A short deadline must wake the waiter before the usual 1.75s recheck.
+        self.assertLess(row["wait_ms"], 1500)
+        self.assertEqual(self.waiting_snapshot()["count"], 0)
+        self.set_sensor(2)
+        self.finished(self.launch(["go", "build"]))
+        self.assertFalse((self.root / "unexpected").exists())
+
+    def test_max_wait_spans_machine_lock_and_memory(self):
+        self.set_sensor(2, available_mib=4200)
+        fd = self.hold("dev-limit-shared.lock")
+        job = self.deadline_job("--exclusive", "--max-wait=800ms")
+        self.until(job, "waiting for machine lock")
+        time.sleep(.35)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        err, row = self.assert_expired(job, limit=800)
+        self.assertIn("waiting (memory-wait)", err)
+        self.assertEqual(row["lock_wait_ms"]["machine"], row["exclusive_ms"])
+        self.assertGreater(row["memory_ms"], 0)
+        # A fresh deadline on entry to the pool would add a full lock wait.
+        self.assertLess(row["wait_ms"] - row["max_wait_ms"], .75 * row["exclusive_ms"])
+        recent = self.inspect("--status", "--json")["recent_hour"]
+        daily = self.inspect("--queue-review")["last_24h"]
+        self.assertEqual(recent["waits"], daily["waits"])
+        self.assertEqual(recent["unstarted_reasons"]["timeout"], 1)
+        parts = recent["waits"]["unstarted"]
+        self.assertEqual(parts["lock_ms"], row["exclusive_ms"])
+        self.assertGreater(parts["memory_ms"], 0)
+        self.assertEqual(sum(ms for key, ms in parts.items()
+                             if key.endswith("_ms") and key != "swap_ms"), row["wait_ms"])
+
+    def test_max_wait_signal(self):
+        self.set_sensor(95)
+        job = self.launch(["/usr/bin/touch", "unexpected"], mode="--max-wait=1s")
+        self.until(job, "waiting (busy)")
+        self.cancel(job)
+        row = self.records()[-1]
+        self.assertEqual(row["queue_signal"], signal.SIGTERM)
+        self.assertFalse(row.get("queue_timeout"))
+        self.assertEqual(self.waiting_snapshot()["count"], 0)
+        self.assertFalse((self.root / "unexpected").exists())
+
+    def test_expired_waiter_loses_priority_even_when_gate_prevents_cleanup(self):
+        self.set_sensor(95)
+        child = self.deadline_job("--max-wait=500ms", "--exclusive")
+        self.until(child, "waiting (busy)")
+        self.assertEqual(self.waiting_snapshot()["count"], 1)
+        # Prevent best-effort removal at expiry. The next reader must
+        # discard the stale entry without waiting for the normal TTL.
+        gate = os.open(self.root / "dev-limit-admission.lock", os.O_RDWR)
+        try:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            self.assert_expired(child, limit=500)
+        finally:
+            os.close(gate)
+        self.assertEqual(self.waiting_snapshot()["count"], 0)
+        self.set_sensor(2)
+        self.finished(self.launch(["go", "build"], mode="--exclusive"))
+        self.assertFalse((self.root / "unexpected").exists())
+
+    def test_max_wait_running_child(self):
+        # A child can outlive the queue deadline and itself exit with 124.
+        command = ["/bin/sh", "-c", '/bin/sleep .4; echo "$DEV_LIMIT_WORKERS"; exit 124']
+        job = self.deadline_job("--max-wait", "250ms", "--single", command=command)
+        out, err = job.communicate(timeout=3)
+        self.assertEqual((job.returncode, out), (124, "1\n"), err)
+        self.assertNotIn("queue timeout", err)
+        row = self.records()[-1]
+        self.assertFalse(row.get("queue_timeout"))
+        self.assertGreater(row["run_ms"], 250)
+
+    def test_max_wait_late_unlock(self):
+        # The resource is ready on the first retry after the deadline. A
+        # successful lock acquisition must not override an expired wait.
+        fd = self.hold("dev-limit-shared.lock")
+        job = self.deadline_job("--max-wait=250ms", "--exclusive")
+        self.until(job, "waiting for machine lock")
+        job.send_signal(signal.SIGSTOP)
+        try:
+            time.sleep(.3)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            job.send_signal(signal.SIGCONT)
+        self.assert_expired(job)
+        self.finished(self.launch(["go", "build"], mode="--exclusive"))
+
     def test_mobile_groups_share_capacity_but_respect_machine_exclusion(self):
         for tool in ("simctl", "devicectl", "adb"):
             stub = self.root / tool
@@ -210,7 +338,13 @@ class Contention(unittest.TestCase):
         state = self.inspect("--status", "--json")
         self.assertEqual(state["pool"]["reserved_cores"], 1)
         job = self.launch(["go", "build"])
-        self.until(job, "cpu-wait")
+        self.until(job, "waiting (slots)")
+        self.cancel(job)
+        cancelled = self.records()[-1]
+        self.assertEqual(cancelled["decision"], "cpu-wait")
+        self.assertGreater(cancelled["blocked"]["slots"], 0)
+        job = self.launch(["go", "build"])
+        self.until(job, "waiting (slots)")
         fcntl.flock(slots[0], fcntl.LOCK_UN)
         (self.root/"dev-limit-pool-1.lock").touch()
         _, row = self.finished(job, timeout=4)
@@ -240,6 +374,18 @@ class Contention(unittest.TestCase):
         self.assertEqual(report["last_24h"]["pool"]["count"], 3)
         self.assertNotIn("votes", report)
 
+    def test_unknown_cpu_room_is_not_an_idle_host(self):
+        self.set_sensor(None, available_mib=4200)
+        job = self.launch(["go", "build"])
+        self.until(job, "/ ? cores")
+        head = self.waiting_snapshot()["jobs"][0]
+        self.assertIsNone(head["room_cores"])
+        status = subprocess.check_output([queue.SCRIPT, "--status"], env=self.environment(),
+                                         cwd=self.root, text=True, timeout=3)
+        self.assertIn("/ ? cores", status)
+        self.cancel(job)
+        self.assertIsNone(self.records()[-1]["room_cores"])
+
     def test_memory_wait_allows_fitting_job_and_wakes(self):
         self.set_sensor(2, available_mib=7200)
         holder = self.holder("busy")
@@ -263,6 +409,21 @@ class Contention(unittest.TestCase):
         self.assertEqual((job.returncode, out), (127, ""), err)
         row = self.records()[-1]
         self.assertEqual((row["slot"], row["run_ms"], row["preflight"]), (None, None, 127))
+
+    def test_failed_spawn_and_child_exit_126_are_distinct(self):
+        program = self.root / "not-executable"
+        program.write_text("#!/bin/sh\nexit 0\n")
+        program.chmod(0o600)
+        for cmd in ([str(program)], ["/bin/sh", "-c", "exit 126"]):
+            job = self.launch(cmd)
+            out, err = job.communicate(timeout=3)
+            self.assertEqual((job.returncode, out), (126, ""), err)
+        failed, ran = self.records()[-2:]
+        self.assertIsNone(failed["run_ms"])
+        self.assertIsNotNone(ran["run_ms"])
+        recent = self.inspect("--status", "--json")["recent_hour"]
+        self.assertEqual(recent["started"]["count"], 1)
+        self.assertEqual(recent["unstarted_reasons"]["other"], 1)
 
     def test_pool_wait_does_not_pin_worktree_and_retry_rechecks_owner(self):
         repo = queue.QueueTests.worktree(self, "repo")
@@ -574,7 +735,18 @@ class Contention(unittest.TestCase):
         self.set_sensor(5, memory=None, swapouts=150)
         child = self.launch(["go", "build"])
         self.until(child, "recent-swapout")
+        time.sleep(.08)  # Interrupt the first timed wait before a normal recheck.
         self.cancel(child)
+        row = self.records()[-1]
+        self.assertGreater(row["swap_ms"], 0)
+        self.assertEqual(row["swap_ms"], row["memory_ms"])
+        recent = self.inspect("--status", "--json")["recent_hour"]
+        daily = self.inspect("--queue-review")["last_24h"]
+        for summary in (recent, daily):
+            self.assertEqual(summary["unstarted_reasons"]["interrupted"], 1)
+            parts = summary["waits"]["unstarted"]
+            self.assertGreater(parts["swap_ms"], 0)
+            self.assertEqual(parts["swap_ms"], parts["memory_ms"])
 
     def test_recovered_sensor_replaces_the_previous_memory_source(self):
         self.set_sensor(95, memory=None)

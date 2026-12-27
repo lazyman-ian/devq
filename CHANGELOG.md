@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Limit queue time with `--max-wait 30s`. A timeout before admission
+  exits 124 and leaves no pending command. Running jobs keep their own
+  exit status. Waiting messages report lock scope or resource headroom.
+- Compare memory, swap and other waits across live and daily summaries.
+  Distinguish interrupted waits, queue timeouts and failed preflight checks.
+- Cap explicit worker counts on more build and test commands. Configured
+  Playwright runs default to one worker to preserve serial suites. Pass an
+  explicit count to request parallelism within the allocation.
+- Skip tool lookups, Gradle daemon controls and Xcode settings queries in
+  the agent hook while still checking other commands on the same line.
+
 ## 2.1.0 — 2026-12-27
 
 ### Scheduling and resource estimates

@@ -1,6 +1,6 @@
 //! Darwin measurements. Keep OS handles local to a sample, including in watch mode.
 use serde_json::{json, Value};
-use std::{collections::HashSet, mem, ptr, sync::OnceLock, time::Duration};
+use std::{collections::HashSet, mem, ptr, sync::OnceLock};
 
 extern "C" {
     fn mach_timebase_info(rate: *mut [u32; 2]) -> i32;
@@ -246,35 +246,34 @@ pub fn thermal_level() -> Option<&'static str> {
     }
 }
 
-pub fn sample(before: Option<Ticks>) -> (Option<Ticks>, Value) {
+pub fn sample(
+    before: Option<Ticks>,
+    retry: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<(Option<Ticks>, Value)> {
     #[cfg(feature = "fixtures")]
     if let Some(v) = fixture() {
-        return (
+        return Ok((
             cpu_ticks(),
             json!({"cpu_pct":v["cpu_pct"],"memory":v["memory"],"thermal":v["thermal"]}),
-        );
+        ));
     }
 
-    let pause = || std::thread::sleep(Duration::from_millis(250));
-    let first = before.or_else(|| {
-        let t = cpu_ticks();
-        if t.is_some() {
-            pause()
-        }
-        t
-    });
+    let first = before.or_else(cpu_ticks);
+    if before.is_none() && first.is_some() {
+        retry()?;
+    }
     let mut end = cpu_ticks();
     for _ in 0..4 {
         if first.is_none() || first != end || crate::check_cancel().is_err() {
             break;
         }
-        pause();
+        retry()?;
         end = cpu_ticks();
     }
-    (
+    Ok((
         end,
         json!({"cpu_pct":cpu_percent(first,end),"memory":memory_level(),"thermal":thermal_level()}),
-    )
+    ))
 }
 
 // Reuse the traversal buffers across samples. Each rusage call includes

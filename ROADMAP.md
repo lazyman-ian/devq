@@ -7,39 +7,38 @@ commands in the foreground, preserve their streams, signals and exit status,
 and coordinate without a daemon. The versions below are planning targets.
 See the [changelog](CHANGELOG.md) for shipped features.
 
-## Next · 2.2 · Explain and bound queue waits
+## Implemented · 2.2 · Explain and bound queue waits (unreleased)
 
 A pre-push check can look stuck while another terminal builds an app.
-The submitting terminal should tell you whether your command has started
-and what it is waiting for.
+The submitting terminal now reports the lock or the CPU and memory
+needed versus available. Missing readings appear as `?` on stderr.
 
-- Show the relevant lock or the CPU and memory needed versus available.
-  Report unknown readings explicitly. Keep diagnostics on stderr.
-- Reconcile [live and daily summaries](docs/scheduling.md). Include memory
-  and swap waits, distinguish failed preflight checks from interrupted waits,
-  and flag incomplete coverage.
-- Offer an optional deadline for starting a job. Include resource locks and
-  pool admission. If the deadline expires before admission, the command must
-  never start later. Leave running jobs and the default unlimited wait alone.
+- Use `devq --max-wait 30s -- cargo test` to bound the wait for resource
+  locks and pool admission. Expiry before admission returns 124 and the
+  command never starts. Running jobs and unlimited waits keep their defaults.
+- [Live and daily summaries](docs/scheduling.md) show memory time including
+  swap waits. They distinguish failed preflight checks, interruptions and
+  timeouts and flag incomplete coverage.
+- The hook lets `command -v pytest` through and still recognizes the test
+  in `command -v pytest && pytest`. Explicit worker counts such as Cargo's
+  `-j8` are capped at the allocation. Configured Playwright runs default to
+  one worker. Pass `--workers=2` to request up to two.
 
-Check cancellation, deadline races and old timing records with isolated
-fixtures. After an interrupted wait, the next eligible job must still start.
+Keep isolated regression tests for cancellation, deadline races and old
+timing records. After an interrupted wait the next eligible job must start.
 
-## Then · 2.3 · Verify setup and worker limits
+## Next · 2.3 · Verify setup and worker limits
 
 - Add a read-only setup check for conflicting installations, policy sources,
   plugins and the Jest helper. Distinguish a working [hook](docs/agents.md)
   from evidence that the client actually invoked it.
-- Keep tool lookups such as `command -v pytest` out of the queue. Still
-  recognize the test in `command -v pytest && pytest`.
 - Extend `devq why` to explain how a tool receives a limit. Show native flags,
   environment hints, explicit overrides and inherited jobservers without
-  printing the full command or environment. For example, make it clear
-  when Cargo's explicit `-j` takes precedence over an environment hint.
-- Preserve lower limits set by the project. For example, when devq grants
-  two workers, a Playwright suite configured with `workers: 1` should
-  still run serially. Check both the project setting and `--workers=1`
-  by measuring whether test bodies overlap.
+  printing the full command or environment. For example, show both the
+  requested and effective Cargo worker count.
+- Explore preserving parallel Playwright settings without overriding
+  serial projects or evaluating project code during a preview. Measure
+  overlapping test bodies with configuration and CLI overrides.
 - Test the two-terminal walkthrough on smaller Macs and with multiple agents.
   A new user should be able to spot a mismatched binary and confirm which
   checks join the queue without changing client trust settings.
@@ -59,8 +58,8 @@ weakening resource protection or materially slowing the batch.
 
 ## Open questions
 
-- Which commands need native worker limits beyond the existing
-  [plugin rules](docs/plugins.md)? Compare Gradle, pytest-xdist and CMake.
+- Where should devq set a native limit when a command supplies no count?
+  Compare Gradle, pytest-xdist and CMake with the [plugin rules](docs/plugins.md).
   Distinguish hook recognition from worker control, preserve lower limits
   and test interactive or watch modes separately.
 - Can a user set up a VS Code or Zed task without installing an extension?

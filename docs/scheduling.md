@@ -19,12 +19,64 @@ command waits for admission and runs the tests. In another terminal, use
 `devq --explain -- swift test` and `devq status --json` give machine-readable
 snapshots. Actual admission can change as other jobs finish.
 
+## Limit queue time
+
+Check `devq --help` for `--max-wait` first. The 2.1.0 release predates it.
+
+```sh
+devq why --max-wait 30s -- cargo test
+devq --max-wait 30s -- cargo test
+```
+
+Use a positive whole duration in milliseconds, seconds or minutes, such as
+`250ms`, `30s` or `2m`. Place it before the command, on either side of
+`--single` or `--exclusive`. The default wait is unlimited. The preview
+shows the requested limit in milliseconds. Direct and nested invocations
+do not wait for a new slot.
+
+One monotonic deadline covers preflight, resource locks, the admission
+gate, sampling and all pool retries. The deadline starts when the job
+joins the queue, after classification. Time asleep on macOS does not
+count against this limit. A grant succeeds only if the final
+check under the gate precedes that deadline. Once granted, the job keeps
+its full runtime and exit status. The deadline does not limit startup
+overhead or the time it takes to report the outcome.
+
+The submitting terminal reports lock scope or the reason for waiting,
+elapsed milliseconds and CPU and memory needs versus room on stderr.
+`?` indicates a missing reading. Ctrl-C still interrupts a wait.
+On expiry, devq prints `queue timeout, command not started`, exits 124
+and leaves no command scheduled for later execution. The timing record
+has `queue_timeout: true` and a null `run_ms`. A child can itself exit 124.
+Use the diagnostic and timing record before deciding to retry.
+
+## Read wait totals
+
 The `recent_hour` summary covers jobs that finished in the last hour. It
 reports wait percentiles for starts, exits before admission, lock and pressure
 time, fairness delays, backfills and jobs blocked by host load in an empty
 pool. Status reads at most 256 KiB per timing log and refreshes this summary
 every ten seconds in watch mode. Check `limited` for incomplete tail coverage.
 The dated daily review remains available separately.
+
+Both `recent_hour` and the daily `last_24h` group completed records by
+finish time. New records use `finished_at` so a job that spans system
+sleep appears when it finishes. Older records use the enqueue time plus
+wait and run durations. The live view covers pool jobs. Daily reports also include
+old light and heavy jobs. Each window has the following fields.
+
+- `waits.started` and `waits.unstarted` split queue time into resource locks
+  (`lock_ms`), admission gates (`gate_ms`), sampling (`sample_ms`),
+  pressure, memory, fairness and `unattributed_ms`. **Swap wait
+  (`swap_ms`) is included in `memory_ms`.** Count it only once.
+- `unstarted_reasons` counts preflight failures, interruptions, timeouts
+  and other exits. A failed spawn counts as other. A child that ran and
+  failed counts as started, even with the same exit code. The live
+  `unstarted` count is unchanged. See `unstarted_wait` for live percentiles.
+- `limited` flags incomplete coverage such as damaged records or a short
+  log tail. A group's `partial` flag indicates incomplete attribution,
+  including records predating `wait_version: 1`. Existing daily snapshots
+  gain the extra fields on the next daily refresh.
 
 ## Worker limits
 

@@ -95,6 +95,21 @@ pub(super) fn acquire(file: &File, mode: libc::c_int, blocking: bool) -> Result<
     }
 }
 
+// Keep blocking flock for the default path. macOS flock has no timed mode.
+// A timed waiter retries the very same lock without holding any worker slot.
+pub(super) fn wait_lock(file: &File, mode: i32, wait: super::Wait) -> Result<()> {
+    wait.check()?;
+    if wait.deadline.is_none() {
+        acquire(file, mode, true)?;
+    } else {
+        while !acquire(file, mode, false)? {
+            pause(wait.bound(0.02))?;
+            wait.check()?;
+        }
+    }
+    wait.check()
+}
+
 #[cfg(test)]
 pub(super) fn try_lock(path: &Path) -> Result<Option<File>> {
     let file = open_lock(path, false).context("open worker slot")?;
@@ -172,10 +187,12 @@ impl<'a> Resources<'a> {
         &mut self,
         details: &mut serde_json::Value,
         registration: &mut super::waiters::Registration,
+        wait: super::Wait,
     ) -> Result<Vec<File>> {
         let mut held = Vec::with_capacity(self.locks.len());
         let mut first = None;
         'retry: loop {
+            wait.check()?;
             for (index, item) in self.locks.iter().enumerate() {
                 if Some(index) == first {
                     continue;
@@ -199,9 +216,12 @@ impl<'a> Resources<'a> {
                     held.clear();
                     registration.withdraw();
                     let scope = commands::lock_scope(item.name);
-                    eprintln!("devq: waiting for {scope} lock, no worker slot held");
+                    eprintln!(
+                        "devq: waiting for {scope} lock, waited={}ms, no worker slot held",
+                        wait.elapsed_ms()
+                    );
                     let start = super::monotonic();
-                    let result = acquire(&file, item.mode, true);
+                    let result = wait_lock(&file, item.mode, wait);
                     let dt = ((super::monotonic() - start) * 1000.).round() as u64;
                     let total = details["exclusive_ms"].as_u64().unwrap_or_default();
                     details["exclusive_ms"] = serde_json::json!(total.saturating_add(dt));
@@ -393,6 +413,7 @@ mod tests {
                 base: &base,
                 waiting: false,
             },
+            super::super::Wait::new(super::super::monotonic(), None),
         )?;
         let reader = read_existing(&machine)?;
         assert!(!acquire(&reader, libc::LOCK_SH, false)?);

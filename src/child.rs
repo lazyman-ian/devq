@@ -175,9 +175,10 @@ pub fn run(
     env: &HashMap<String, String>,
     admission: &mut Admission,
     measured: bool,
-    started: f64,
+    started: &mut Option<f64>,
     details: &mut Value,
 ) -> Result<i32> {
+    let start = crate::monotonic();
     let before = measured.then(usage);
     crate::check_cancel()?;
     let mut child = match command(args, env).spawn() {
@@ -191,7 +192,9 @@ pub fn run(
             libc::kill(child.id() as i32, sig);
         }
     }
-    let status = measured_wait(&mut child, started, before, admission, details);
+    // Include spawn overhead only for commands that actually launched.
+    *started = Some(start);
+    let status = measured_wait(&mut child, start, before, admission, details);
     PID.store(0, SeqCst);
     let status = status?;
     Ok(status

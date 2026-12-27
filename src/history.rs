@@ -16,6 +16,7 @@ pub use startup::{cold_start, scope_key};
 mod review;
 #[cfg(test)]
 mod tests;
+mod waits;
 
 pub use logs::{log_paths, record};
 pub use review::{latest_review, review_queue};

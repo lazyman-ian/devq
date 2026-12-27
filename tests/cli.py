@@ -124,6 +124,26 @@ class CliTests(unittest.TestCase):
         self.assertEqual((report["lane"], report["worker_ceiling"]), ("pool", min(2, self.pool_budget())))
         self.assertFalse((self.home / "not-created").exists())
 
+    def test_max_wait_is_an_optional_queue_setting_only(self):
+        for args, ms in [
+            (["--single", "--max-wait", "150ms"], 150),
+            (["--max-wait=2s", "--single"], 2000),
+            (["--max-wait", "1m"], 60000),
+        ]:
+            with self.subTest(args=args):
+                info = json.loads(self.call("--explain", *args, "--", "cargo", "test"))
+                self.assertEqual(info.get("max_wait_ms"), ms)
+                if "--single" in args:
+                    self.assertEqual(info["worker_ceiling"], 1)
+                self.assertIn(f"max wait {ms}ms".encode(), self.call("why", *args, "--", "cargo", "test"))
+        self.assertNotIn("max_wait_ms", json.loads(self.call("--explain", "--", "cargo", "test")))
+        self.assertEqual(self.call("--max-wait=1ms", "--", "/bin/echo", "--max-wait", "2s",
+                                   DEV_LIMIT_ACTIVE="1"), b"--max-wait 2s\n")
+        for invalid in ([], ["0s"], ["10"], ["-1s"], ["1.5m"], ["+5ms"], ["2days"],
+                        ["18446744073709551615m"], ["1s", "--max-wait=2s"]):
+            with self.subTest(invalid=invalid):
+                self.call("--explain", "--max-wait", *invalid, "--", "cargo", "test", code=64)
+
     def test_hooks_only_deny_unwrapped_finite_jobs(self):
         for name, field in (("Bash", "command"), ("bash", "command"), ("exec_command", "cmd")):
             for command, deny in (
