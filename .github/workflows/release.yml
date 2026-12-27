@@ -45,6 +45,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
   publish:
     needs: [version, test]
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

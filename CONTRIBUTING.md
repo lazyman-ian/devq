@@ -1,8 +1,21 @@
 # Contributing to devq
 
+Branch from current `main`. Submit every change through a pull request,
+including documentation, automation and release preparation. Push only
+the topic branch. Keep it up to date, resolve review threads and wait for
+the required checks on the final commit. Maintainers can enable auto-merge
+on individual PRs once they have reviewed the change.
+
 For a small fix, open a pull request directly. For a new scheduling rule or
 a change to a default, describe the workload in an issue first so others can
 check how the change would affect their projects.
+
+## Documentation
+
+Use Node.js 24. In `site/`, run `npm ci --ignore-scripts` followed by
+`npm run build` and `npm run preview`. Check both languages under `/devq/`.
+Edit README.md, CHANGELOG.md, docs/ or site/zh/ at the source. The build
+regenerates site/content/. Only main deploys to GitHub Pages.
 
 ## Set up a checkout
 

@@ -2,12 +2,16 @@
 
 1. Update the package version in Cargo.toml and Cargo.lock. Add release notes
    under a `## X.Y.Z` heading in the changelog. Use absolute links for
-   GitHub release notes. Merge the tested change into main.
-2. Confirm the release commit is on the remote main branch. Create an
-   annotated tag such as `v2.1.0` at the reviewed commit. Push the tag.
+   GitHub release notes. Submit a release PR and merge it into main after
+   required checks pass. Never push a release commit directly to main.
+2. Confirm the release commit is on the remote main branch. Create a
+   new annotated tag such as `v2.1.0` at the merged commit. Push only the tag.
+   Version tags cannot be moved or removed. Fix mistakes in a new version.
 3. The release workflow checks the version and ancestry, runs the CI suite on
    both Mac architectures, verifies the archives and publishes GitHub build
-   provenance with the SHA-256 checksums. The publish job does not rebuild code.
+   provenance with the SHA-256 checksums. The publish job uses the release
+   environment, restricted to version tags. Upload all assets before publishing.
+   Published assets are immutable for releases made after enforcement began.
 4. Check the [Homebrew Tap](https://github.com/lazyman-ian/homebrew-goku).
    Its own workflow verifies published archives before updating the formula.
    Run the Tap workflow manually to pick up a release ahead of its schedule.

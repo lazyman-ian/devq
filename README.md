@@ -1,5 +1,7 @@
 # devq
 
+[Website](https://lazyman-ian.github.io/devq/) · [中文网站](https://lazyman-ian.github.io/devq/zh/) · [Discussions](https://github.com/lazyman-ian/devq/discussions) · [Roadmap](ROADMAP.md)
+
 [![CI](https://github.com/lazyman-ian/devq/actions/workflows/ci.yml/badge.svg)](https://github.com/lazyman-ian/devq/actions/workflows/ci.yml)
 [![Code quality](https://github.com/lazyman-ian/devq/actions/workflows/quality.yml/badge.svg)](https://github.com/lazyman-ian/devq/actions/workflows/quality.yml)
 [![Release](https://img.shields.io/github/v/release/lazyman-ian/devq)](https://github.com/lazyman-ian/devq/releases/latest)
