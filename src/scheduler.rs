@@ -39,15 +39,60 @@ pub struct Admission {
     _exclusive: Vec<File>,
 }
 struct Request<'a> {
-    since: f64,
+    wait: Wait,
     base: &'a Path,
     budget: admission::Plan,
     plan: &'a V,
     details: &'a mut V,
 }
-fn elapsed_ms(details: &mut V, field: &str, start: f64) {
+
+/// The deadline only applies until the slot is granted. Every queue phase
+/// uses this same monotonic clock, including retries after a notification.
+#[derive(Clone, Copy)]
+pub struct Wait {
+    since: f64,
+    deadline: Option<f64>,
+}
+
+#[derive(Debug)]
+pub struct QueueTimeout;
+
+impl std::fmt::Display for QueueTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("queue timeout")
+    }
+}
+
+impl Wait {
+    pub fn new(since: f64, limit_ms: Option<u64>) -> Self {
+        Self {
+            since,
+            deadline: limit_ms.map(|ms| since + ms as f64 / 1000.),
+        }
+    }
+
+    pub fn elapsed_ms(self) -> u64 {
+        ((monotonic() - self.since) * 1000.).round_ties_even() as u64
+    }
+
+    fn check(self) -> Result<()> {
+        check_cancel()?;
+        if self.deadline.is_some_and(|end| monotonic() >= end) {
+            return Err(anyhow::Error::msg(QueueTimeout));
+        }
+        Ok(())
+    }
+
+    fn bound(self, seconds: f64) -> f64 {
+        self.deadline
+            .map_or(seconds, |end| (end - monotonic()).clamp(0., seconds))
+    }
+}
+
+fn elapsed_ms(details: &mut V, field: &str, start: f64) -> u64 {
     let dt = ((monotonic() - start) * 1000.).round_ties_even() as u64;
     details[field] = json!(details[field].as_u64().unwrap_or(0).saturating_add(dt));
+    dt
 }
 
 pub fn admit(
@@ -57,9 +102,9 @@ pub fn admit(
     policy: &V,
     plan: &V,
     details: &mut V,
-    queued: f64,
+    wait: Wait,
 ) -> Result<Admission> {
-    check_cancel()?;
+    wait.check()?;
     let arrival = host::cpu_ticks().map(|ticks| (monotonic(), ticks));
     let mut resources = locks::Resources::new(base, exclusive_names);
     if !exclusive_names.is_empty() {
@@ -70,7 +115,7 @@ pub fn admit(
             .collect::<Vec<_>>());
     }
     let mut job = Request {
-        since: queued,
+        wait,
         base,
         budget: admission::Plan {
             limits: admission::Limits::from_policy(policy),

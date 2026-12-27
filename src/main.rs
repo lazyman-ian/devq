@@ -367,6 +367,7 @@ impl Job {
         base: &Path,
         args: &[String],
         mut env: HashMap<String, String>,
+        max_wait_ms: Option<u64>,
     ) -> Result<i32> {
         if env.get("DEV_LIMIT_ACTIVE").is_some_and(|v| v == "1") {
             if let Some(cap) = env
@@ -420,6 +421,11 @@ impl Job {
         );
         let paths = history::log_paths(base);
         let (queued_at, queued) = (wall(), monotonic());
+        let wait = scheduler::Wait::new(queued, max_wait_ms);
+        details["wait_version"] = json!(1);
+        if let Some(ms) = max_wait_ms {
+            details["max_wait_ms"] = json!(ms);
+        }
         let mut slot = None;
         let mut started = None;
         let result = (|| -> Result<i32> {
@@ -434,7 +440,7 @@ impl Job {
                 &policy.adaptive,
                 &self.plan,
                 &mut details,
-                queued,
+                wait,
             );
             let mut guard = admitted?;
             self.workers = guard.workers;
@@ -449,22 +455,28 @@ impl Job {
                 self.workers,
                 details["decision"].as_str().unwrap()
             );
-            started = Some(monotonic());
-            let result = child::run(
-                &cmd,
-                &env,
-                &mut guard,
-                measured,
-                started.unwrap(),
-                &mut details,
-            );
+            let result = child::run(&cmd, &env, &mut guard, measured, &mut started, &mut details);
             drop(guard);
             result
         })();
         let ended = monotonic();
+        let finished_at = wall();
         let signal = child::received();
         let code = if let Some(sig) = signal {
+            if started.is_none() {
+                details["queue_signal"] = json!(sig);
+            }
             128 + sig
+        } else if result
+            .as_ref()
+            .is_err_and(|e| e.is::<scheduler::QueueTimeout>())
+        {
+            details["queue_timeout"] = json!(true);
+            eprintln!(
+                "devq: queue timeout, command not started, waited={}ms",
+                wait.elapsed_ms()
+            );
+            124
         } else {
             result.unwrap_or_else(|e| {
                 eprintln!("devq: {e:#}");
@@ -473,7 +485,8 @@ impl Job {
         };
         let ms = |secs: f64| (secs * 1000.).round_ties_even() as u64;
         let run = started.map(|t| ms(ended - t));
-        let mut row = json!({"queued_at":ms(queued_at) as f64/1000.,"lane":"pool","slot":slot,"kind":self.kind,
+        let mut row = json!({"queued_at":ms(queued_at) as f64/1000.,"finished_at":ms(finished_at) as f64/1000.,
+        "lane":"pool","slot":slot,"kind":self.kind,
         "tool":self.tool,"workers":self.workers,"wait_ms":ms(started.unwrap_or(ended)-queued),"run_ms":run,"exit_code":code,"signal":signal});
         row.as_object_mut()
             .unwrap()
@@ -500,6 +513,20 @@ impl Job {
 fn emit(value: &V) -> Result<i32> {
     writeln!(io::stdout().lock(), "{value}")?;
     Ok(0)
+}
+
+fn parse_max_wait(value: &str) -> Result<u64> {
+    let error = "--max-wait expects a positive whole duration, for example 250ms, 30s or 2m";
+    let (n, scale) = [("ms", 1), ("s", 1000), ("m", 60_000)]
+        .into_iter()
+        .find_map(|(unit, scale)| value.strip_suffix(unit).map(|s| (s, scale)))
+        .context(error)?;
+    ensure!(n.bytes().all(|b| b.is_ascii_digit()), "{error}");
+    n.parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .filter(|&ms| ms > 0)
+        .context(error)
 }
 
 fn cli() -> Result<i32> {
@@ -571,9 +598,13 @@ fn cli() -> Result<i32> {
         });
     }
     if a == ["--show-policy"] {
+        let (_, sample) = host::sample(None, || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            Ok(())
+        })?;
         return emit(
             &json!({"scheduler":"balanced","workers":policy.workers,"adaptive":policy.adaptive,
-            "sample":host::sample(None).1,"available_mib":host::vm_snapshot().map(|s|s.0),
+            "sample":sample,"available_mib":host::vm_snapshot().map(|s|s.0),
             "lock_file":base,"timing_logs":history::log_paths(&base)}),
         );
     }
@@ -586,11 +617,25 @@ fn cli() -> Result<i32> {
     if adapter {
         a = &a[1..];
     }
-    let mut mode = a
-        .first()
-        .map(String::as_str)
-        .filter(|v| matches!(*v, "--exclusive" | "--single"));
-    if mode.is_some() {
+    let mut mode = None;
+    let mut max_wait_ms = None;
+    while let Some(arg) = a.first().map(String::as_str) {
+        if matches!(arg, "--exclusive" | "--single") {
+            ensure!(mode.is_none(), "choose either --single or --exclusive");
+            mode = Some(arg);
+        } else if arg == "--max-wait" || arg.starts_with("--max-wait=") {
+            ensure!(max_wait_ms.is_none(), "use --max-wait only once");
+            let raw = match arg.strip_prefix("--max-wait=") {
+                Some(raw) => raw,
+                None => {
+                    a = &a[1..];
+                    a.first().context("missing duration for --max-wait")?
+                }
+            };
+            max_wait_ms = Some(parse_max_wait(raw)?);
+        } else {
+            break;
+        }
         a = &a[1..];
     }
     if first(a, "--") {
@@ -598,7 +643,7 @@ fn cli() -> Result<i32> {
     }
     ensure!(
         !a.is_empty(),
-        "Usage: devq [--explain] [--single|--exclusive] -- command [arguments...]"
+        "Usage: devq [--explain] [--single|--exclusive] [--max-wait 30s] -- command [arguments...]"
     );
     let env = env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
@@ -640,9 +685,13 @@ fn cli() -> Result<i32> {
     }
     let job = Job::classify(&policy, &base, a, kind, mode, explain || !nested, &registry)?;
     if explain {
-        return status::decision(&job.explain(a, &policy), human);
+        let mut info = job.explain(a, &policy);
+        if let Some(ms) = max_wait_ms {
+            info["max_wait_ms"] = json!(ms);
+        }
+        return status::decision(&info, human);
     }
-    job.run(&policy, &base, a, env)
+    job.run(&policy, &base, a, env, max_wait_ms)
 }
 
 fn main() {

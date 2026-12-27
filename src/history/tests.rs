@@ -280,6 +280,9 @@ fn pool_keeps_old_measurements_and_combines_waits() {
     }
     let report = review::review_at(&paths, &cfg, now).unwrap();
     assert_eq!(report["last_24h"]["pool"]["count"], 3);
+    let hour = recent(&paths, now);
+    assert_eq!(hour["started"]["count"], 1);
+    assert_eq!(hour["limited"], false);
     assert_eq!(report["samples"], 3);
     assert!(report.get("votes").is_none());
     let Recent { rows, daily: n, .. } =
@@ -756,6 +759,142 @@ fn recent_view_counts_only_finished_starts_and_separates_busy_time() -> Result<(
     assert_eq!(view["busy_empty_jobs"], 1);
     assert_eq!(view["backfills"], 1);
     assert_eq!(view["quiet_jobs"], 1);
+    Ok(())
+}
+
+#[test]
+fn wait_windows_share_accounting_without_changing_legacy_fields() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("primary"), dir.path().join("fallback")];
+    let now = crate::wall();
+    let started = json!({"lane":"pool", "queued_at":now-10., "run_ms":0, "wait_ms":100,
+        "wait_version":1, "exit_code":124, "exclusive_ms":11, "gate_ms":7,
+        "sample_ms":13, "pressure_ms":19, "memory_ms":33, "swap_ms":22, "fairness_ms":10});
+    record(&paths, &started);
+    for fields in [
+        json!({"preflight":127}),
+        json!({"queue_signal":2}),
+        json!({"signal":15}),
+        json!({"queue_timeout":true}),
+        json!({"exit_code":124}),
+    ] {
+        let mut r = json!({"lane":"pool","queued_at":now-5.,"run_ms":null,"wait_ms":50,
+            "wait_version":1, "memory_ms":40, "gate_ms":10});
+        r.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        record(&paths[1..], &r);
+    }
+    let recent = recent(&paths, now);
+    let report = review::review_at(&paths, &policy(), now)?;
+    let daily = &report["last_24h"];
+    assert_eq!(recent["started"], daily["started"]);
+    assert_eq!(recent["started"]["count"], 1);
+    assert_eq!(recent["unstarted"], 5);
+    assert_eq!(recent["unstarted_wait"], daily["unstarted"]);
+    assert_eq!(daily["unstarted"]["total_ms"], 250);
+    assert_eq!(daily["started_after_locks"]["total_ms"], 89);
+    assert_eq!(daily["started_lock_ms"], recent["lock_ms"]);
+    assert_eq!(daily["started_fairness_ms"], recent["fairness_ms"]);
+    for window in [&recent, daily] {
+        assert_eq!(window["limited"], false);
+        assert_eq!(
+            window["unstarted_reasons"],
+            json!({"preflight":1,"interrupted":2,"timeout":1,"other":1})
+        );
+        assert_eq!(
+            window["waits"]["started"],
+            json!({"lock_ms":11,"gate_ms":7,
+            "sample_ms":13,"pressure_ms":19,"memory_ms":33,"swap_ms":22,
+            "fairness_ms":10,"unattributed_ms":7,"partial":false})
+        );
+        assert_eq!(window["waits"]["unstarted"]["memory_ms"], 200);
+        assert_eq!(window["waits"]["unstarted"]["swap_ms"], 0);
+        assert_eq!(window["waits"]["unstarted"]["partial"], false);
+    }
+    Ok(())
+}
+
+#[test]
+fn wait_windows_use_wall_completion_across_sleep() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("primary"), dir.path().join("fallback")];
+    let now = crate::wall();
+    // Uptime measures active time only. This job resumed and finished
+    // recently, despite having entered the queue over a day ago.
+    let mut r = json!({"lane":"pool","queued_at":now-90000.,"wait_ms":120,"run_ms":300});
+    record(&paths, &r);
+    r["finished_at"] = json!(now - 2.);
+    record(&paths, &r);
+    let report = review::review_at(&paths, &policy(), now)?;
+    for window in [&recent(&paths, now), &report["last_24h"]] {
+        assert_eq!(window["started"]["count"], 1);
+        assert_eq!(window["started"]["total_ms"], 120);
+    }
+    Ok(())
+}
+
+#[test]
+fn wait_windows_keep_legacy_totals_and_distinguish_incomplete_coverage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("primary"), dir.path().join("fallback")];
+    let now = crate::wall();
+    let old = json!({"lane":"pool","queued_at":now-5.,"run_ms":1,"wait_ms":600,"memory_ms":400});
+    fs::write(
+        &paths[0],
+        format!("{{\"cpu_cores\":Infinity,{}\n", &old.to_string()[1..]),
+    )?;
+    let initial = recent(&paths, now);
+    assert_eq!(initial["limited"], false);
+    assert_eq!(initial["waits"]["started"]["partial"], true);
+    record(
+        &paths,
+        &json!({"lane":"direct","queued_at":now-5.,"run_ms":1,"wait_ms":60}),
+    );
+    record(&paths, &json!({"queued_at":now-5.,"run_ms":1,"wait_ms":60}));
+    record(
+        &paths,
+        &json!({"lane":"pool","queued_at":now-5.,"wait_ms":60}),
+    );
+    fs::write(&paths[1], b"bad json\n\n")?;
+    record(
+        &paths,
+        &json!({"lane":"pool","queued_at":now-5.,"run_ms":null,"wait_ms":4,
+        "wait_version":1,"exclusive_ms":50,"memory_ms":10,"swap_ms":20}),
+    );
+    let recent = recent(&paths, now);
+    let report = review::review_at(&paths, &policy(), now)?;
+    for window in [&recent, &report["last_24h"]] {
+        assert_eq!(window["limited"], true);
+        assert_eq!(window["started"]["total_ms"], 600);
+        let started = &window["waits"]["started"];
+        assert_eq!(started["memory_ms"], 400);
+        assert_eq!(started["unattributed_ms"], 200);
+        assert_eq!(started["partial"], true);
+        let left = &window["waits"]["unstarted"];
+        assert_eq!(left["partial"], true);
+        assert_eq!(left["lock_ms"], 4);
+        assert_eq!(left["memory_ms"], 0);
+        assert_eq!(left["swap_ms"], 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn truncated_tail_does_not_limit_the_daily_window() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("primary"), dir.path().join("fallback")];
+    let now = crate::wall();
+    let mut long = run(now);
+    long["padding"] = json!("x".repeat(256 * 1024));
+    record(&paths, &long);
+    record(&paths, &run(now - 1.));
+    let hour = recent(&paths, now);
+    assert_eq!(hour["limited"], true);
+    assert_eq!(hour["started"]["count"], 1);
+    let report = review::review_at(&paths, &policy(), now)?;
+    assert_eq!(report["last_24h"]["limited"], false);
+    assert_eq!(report["last_24h"]["started"]["count"], 2);
     Ok(())
 }
 

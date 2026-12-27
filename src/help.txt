@@ -1,8 +1,8 @@
 devq   Share a build and test budget across projects on macOS
 
 Usage
-  devq [--single|--exclusive] [--] command [args...]   Run a job
-  devq why [--single|--exclusive] [--] command [...]   Explain a decision without running
+  devq [--single|--exclusive] [--max-wait DURATION] [--] command [args...]
+  devq why [--single|--exclusive] [--max-wait DURATION] [--] command [...]
   devq status [--watch] [--json]                  Show the pool and pressure, optionally every 2s
   devq --explain -- command [...]                 Print the decision as JSON
   devq --show-policy                              Print effective settings and paths
@@ -13,6 +13,7 @@ Usage
 
 Examples
   devq -- cargo test
+  devq --max-wait 30s -- cargo test
   devq why -- pnpm test
   devq status --watch
 
@@ -26,6 +27,11 @@ and live logs run directly without a slot or lock unless explicitly queued.
 
 Use -- before a command named why, plugins or status. Keep Git and publishing separate.
 --single caps workers at one. --exclusive requests the machine lock. Both use the same pool.
+--max-wait limits queue time across locks and pool admission. Use a positive whole
+duration such as 250ms, 30s or 2m. Default unlimited. On expiry devq reports
+"queue timeout, command not started" on stderr and exits 124. Running commands
+keep their own exit status, which may also be 124.
+
 For a configured Playwright suite, pass --workers N to request bounded parallelism.
 Without an explicit count devq preserves serial execution when a config may apply.
 Optional settings live at ~/.config/devq/config.json.

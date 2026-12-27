@@ -1,7 +1,12 @@
-use super::{logs, measured, number, truthy, window};
+use super::{
+    logs, measured,
+    waits::{Counts, Observation, Timing},
+    window,
+};
 use anyhow::{ensure, Result};
 use chrono::{Local, TimeZone};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
+use serde::Deserialize;
 use serde_json::{json, Value as V};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -102,67 +107,6 @@ fn valid_key(row: &V) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
-}
-
-pub(super) fn wait_summary(mut waits: Vec<V>) -> V {
-    waits.sort_by(|a, b| number(a).total_cmp(&number(b)));
-    let n = waits.len();
-    json!({
-        "count":n,
-        "total_ms":waits.iter().map(number).sum::<f64>() as u64,
-        "over_60s":waits.iter().filter(|w| number(w)>60000.).count(),
-        "over_300s":waits.iter().filter(|w| number(w)>300000.).count(),
-        "p50_ms":waits.get(n.saturating_sub(1)/2),
-        "p95_ms":waits.get((95*n).div_ceil(100).saturating_sub(1))
-    })
-}
-
-#[derive(Default)]
-struct Counts {
-    pool: Vec<V>,
-    started: Vec<V>,
-    after_locks: Vec<V>,
-    locks: u64,
-    fairness: u64,
-    backfills: usize,
-    unstarted: Vec<V>,
-    excluded: usize,
-}
-
-impl Counts {
-    fn observe(&mut self, r: &V, valid: bool, now: f64) {
-        let queued = number(&r["queued_at"]);
-        let wait = number(&r["wait_ms"]);
-        let run = if truthy(&r["run_ms"]) {
-            number(&r["run_ms"])
-        } else {
-            0.
-        };
-        if !(0.0..=now).contains(&queued)
-            || !(0.0..1e12).contains(&wait)
-            || !(0.0..1e13).contains(&run)
-        {
-            return;
-        }
-        let end = queued + (run + wait) / 1000.;
-        if end <= now - 86400. || end > now + 1. {
-            return;
-        }
-        self.pool.push(r["wait_ms"].clone());
-        if r["run_ms"].is_null() {
-            self.unstarted.push(r["wait_ms"].clone())
-        } else {
-            self.started.push(r["wait_ms"].clone());
-            let lock = r["exclusive_ms"].as_u64().unwrap_or(0).min(wait as u64);
-            self.after_locks.push(json!(wait as u64 - lock));
-            self.locks = self.locks.saturating_add(lock);
-            self.fairness = self
-                .fairness
-                .saturating_add(r["fairness_ms"].as_u64().unwrap_or(0));
-            self.backfills += usize::from(r["backfill"] == true);
-        }
-        self.excluded += (!valid) as usize;
-    }
 }
 
 type Groups = HashMap<String, Vec<V>>;
@@ -284,15 +228,21 @@ pub(super) fn review_at(paths: &[PathBuf], cfg: &V, now: f64) -> Result<V> {
         }
     }
     let mut groups = Groups::new();
-    let mut counts = Counts::default();
+    let mut counts = Counts::daily(now);
     for sample in saved {
         if valid_key(&sample) && measured(&sample, cfg, now) {
             save_sample(&mut groups, sample);
         }
     }
-    logs::visit_rows(paths, &[], |row| {
+    let mut excluded = 0;
+    let complete = logs::visit_rows(paths, &[], |row| {
         let valid = valid_key(&row) && measured(&row, cfg, now);
-        counts.observe(&row, valid, now);
+        if matches!(
+            counts.observe(Timing::deserialize(&row).ok()),
+            Observation::Counted
+        ) {
+            excluded += usize::from(!valid);
+        }
         if valid {
             save_sample(&mut groups, row);
         }
@@ -302,10 +252,9 @@ pub(super) fn review_at(paths: &[PathBuf], cfg: &V, now: f64) -> Result<V> {
         *group = window(std::mem::take(group), cfg);
         total += group.len();
     }
-    let summary = json!({"date":day,"last_24h":{"pool":wait_summary(counts.pool),"started":wait_summary(counts.started),"unstarted":wait_summary(counts.unstarted),
-        "started_after_locks":wait_summary(counts.after_locks),"started_lock_ms":counts.locks,
-        "started_fairness_ms":counts.fairness,"started_backfills":counts.backfills},
-               "excluded_24h":counts.excluded,"profiles":groups.len(),"samples":total});
+    counts.limited |= !complete;
+    let summary = json!({"date":day,"last_24h":counts.finish(),
+        "excluded_24h":excluded,"profiles":groups.len(),"samples":total});
     // Index one bounded family window for cold starts. The next daily
     // pass rebuilds this index from exact profiles only.
     let mut families = Groups::new();

@@ -20,8 +20,14 @@ pub(super) struct Entry {
     pub since: f64,
     pub pid: u32,
     pub seen: f64,
+    // Optional in DQW1. Old readers retain their normal stale-entry TTL.
+    #[serde(default, rename = "d", skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<f64>,
     pub cpu: usize,
     pub room: usize,
+    // Keep the numeric fallback for older DQW1 readers.
+    #[serde(default, rename = "u", skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_unknown: bool,
     pub mib: u64,
     pub memory_room: Option<u64>,
     pub reason: Reason,
@@ -55,6 +61,7 @@ impl Entry {
         self.since >= 0.
             && self.since <= self.seen
             && (0.0..=TTL).contains(&(now - self.seen))
+            && self.deadline.is_none_or(|end| now < end)
             && self.cpu > 0
             && self.mib > 0
             && self.pid > 0
@@ -119,11 +126,10 @@ impl Queue {
     }
 
     pub fn leave(&mut self, file: &File, pid: u32) {
-        let n = self.0.len();
         self.0.retain(|e| e.pid != pid);
-        if n != self.0.len() {
-            self.save(file)
-        }
+        // The deadline filter may already have removed this entry on read.
+        // Persist the withdrawal for clients that only understand the TTL.
+        self.save(file)
     }
 
     // Reserve the oldest request that can run. If it cannot fit, grant
@@ -203,7 +209,8 @@ impl Queue {
             .map(|e| {
                 json!({
                     "wait_ms":((now-e.since)*1000.).round() as u64,
-                    "backfills":e.passes,"reason":e.reason,"required_cores":e.cpu,"room_cores":e.room,
+                    "backfills":e.passes,"reason":e.reason,"required_cores":e.cpu,
+                    "room_cores":(!e.cpu_unknown).then_some(e.room),
                     "request_mib":e.mib,"room_mib":e.memory_room,
                     "sample_age_ms":((now-e.seen)*1000.).round() as u64
                 })
@@ -252,13 +259,38 @@ impl Registration<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn a_deadline_releases_priority_even_when_withdrawal_could_not_lock_the_gate(
+    ) -> anyhow::Result<()> {
+        let file = tempfile::tempfile()?;
+        // The previous format has no deadline. A timed owner can exit while
+        // another process holds the gate, leaving its last record in place.
+        let mut old = json!({"since":1.,"seen":5.,"pid":25,"cpu":4,"room":1,
+            "mib":1024,"memory_room":null,"reason":"cpu-wait"});
+        let legacy = old.clone();
+        old["pid"] = json!(26);
+        old["d"] = json!(5.5);
+        let rows = serde_json::to_vec(&[legacy, old])?;
+        file.write_all_at(b"DQW1", OFFSET)?;
+        file.write_all_at(&(rows.len() as u32).to_le_bytes(), OFFSET + 4)?;
+        file.write_all_at(&rows, OFFSET + 8)?;
+        assert_eq!(Queue::read(&file, 5.49).0.len(), 2);
+        let now = Queue::read(&file, 5.5);
+        assert_eq!(now.0.len(), 1);
+        assert_eq!(now.0[0].pid, 25);
+        assert_eq!(now.status(5.5)["jobs"][0]["room_cores"], 1);
+        Ok(())
+    }
+
+    #[test]
     fn first_runnable_peer_gets_the_single_backfill_even_before_two_seconds() {
         let head = Entry {
             since: 1.,
             seen: 8.,
+            deadline: None,
             pid: 31,
             cpu: 4,
             room: 1,
+            cpu_unknown: false,
             mib: 1024,
             memory_room: Some(4096),
             reason: Reason::CpuWait,
@@ -287,9 +319,11 @@ mod tests {
         let mut w = Entry {
             since: 1.,
             seen: 5.,
+            deadline: None,
             pid: 25,
             cpu: 4,
             room: 3,
+            cpu_unknown: false,
             mib: 1024,
             memory_room: Some(1200),
             reason: Reason::CpuWait,

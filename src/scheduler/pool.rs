@@ -98,7 +98,14 @@ fn record_wait(details: &mut V, entry: &waiters::Entry, required: usize, active:
         label
     });
     let deficits = [
-        ("max_cpu_gap", required.saturating_sub(entry.room) as u64),
+        (
+            "max_cpu_gap",
+            if entry.cpu_unknown {
+                0
+            } else {
+                required.saturating_sub(entry.room) as u64
+            },
+        ),
         (
             "max_memory_gap_mib",
             entry.memory_room.map_or(0, |m| entry.mib.saturating_sub(m)),
@@ -123,17 +130,27 @@ fn attempt(
     previous: &mut Option<Point>,
     scopes: locks::Scopes,
 ) -> Result<Attempt> {
+    job.wait.check()?;
     let start = monotonic();
     let gate = admission_gate(job.base)?;
-    if !flock(&gate, false)? {
-        eprintln!("devq: waiting behind another admission");
-        flock(&gate, true)?;
-    }
+    let gate_result = if flock(&gate, false)? {
+        Ok(())
+    } else {
+        eprintln!(
+            "devq: waiting behind another admission, waited={}ms",
+            job.wait.elapsed_ms()
+        );
+        locks::wait_lock(&gate, libc::LOCK_EX, job.wait)
+    };
     elapsed_ms(job.details, "gate_ms", start);
+    gate_result?;
+    job.wait.check()?;
     let start = monotonic();
-    let (ticks, mut metrics) = admission_sample(&gate, *previous, paths.len())?;
-    *previous = ticks.map(|t| (monotonic(), t));
+    let sample = admission_sample(&gate, *previous, paths.len(), job.wait);
     elapsed_ms(job.details, "sample_ms", start);
+    let (ticks, mut metrics) = sample?;
+    *previous = ticks.map(|t| (monotonic(), t));
+    job.wait.check()?;
     let (used, free) = scan(paths)?;
     let cfg = &job.plan["cfg"];
     let need = job.budget.need;
@@ -145,7 +162,16 @@ fn attempt(
     let room = available.map(|mib| used.room_mib(mib, cfg["reserve_mib"].as_u64().unwrap()));
     let swap = if let Some((_, total)) = vm {
         let mem = open_lock(&job.base.with_file_name("dev-limit-memory.lock"), true)?;
-        flock(&mem, true)?;
+        if !flock(&mem, false)? {
+            eprintln!(
+                "devq: waiting for memory lock, waited={}ms",
+                job.wait.elapsed_ms()
+            );
+            let start = monotonic();
+            let result = locks::wait_lock(&mem, libc::LOCK_EX, job.wait);
+            elapsed_ms(job.details, "gate_ms", start);
+            result?;
+        }
         swap_hold(&mem, total, monotonic(), cfg)?
     } else {
         false
@@ -155,7 +181,7 @@ fn attempt(
     let pid = std::process::id();
     let sample = Sample::new(&metrics, swap);
     let raw = sample.cpu_room(&job.budget.limits, &used);
-    let turn = queue.turn(pid, job.since, now, raw, room, scopes);
+    let turn = queue.turn(pid, job.wait.since, now, raw, room, scopes);
     let capacity = Capacity {
         active: used.active,
         free,
@@ -164,7 +190,7 @@ fn attempt(
     };
     let Decision { required, outcome } =
         job.budget
-            .decide(now - job.since, &sample, &capacity, &turn);
+            .decide(now - job.wait.since, &sample, &capacity, &turn);
     let pressure_test = job.plan["pressure_test"] == true;
     if pressure_test {
         job.details["pressure_test"] = json!(true);
@@ -191,7 +217,8 @@ fn attempt(
     details["required_cores"] = json!(required);
     details["admission_checks"] =
         json!(details["admission_checks"].as_u64().unwrap_or_default() + 1);
-    details["room_cores"] = json!(raw);
+    let cpu_unknown = details["cpu_pct"].is_null();
+    details["room_cores"] = json!((!cpu_unknown).then_some(raw));
     details["room_mib"] = json!(room);
     let Grant {
         number,
@@ -206,10 +233,12 @@ fn attempt(
                 passes: 0,
                 last_pass: 0.,
                 scopes,
-                since: job.since,
+                since: job.wait.since,
                 seen: now,
+                deadline: job.wait.deadline,
                 cpu: required.min(job.budget.limits.pool),
                 room: raw,
+                cpu_unknown,
                 mib: need,
                 memory_room: room,
                 reason,
@@ -224,10 +253,13 @@ fn attempt(
         details["phase_count"] = json!(phases.len())
     }
     let file = open_lock(&paths[number - 1], true)?;
-    flock(&file, true)?;
+    locks::wait_lock(&file, libc::LOCK_EX, job.wait)?;
     let claim = cores * 4;
     let start = monotonic();
     publish(&file, (claim, need), start)?;
+    // This check commits the grant under the gate. An expired claim is
+    // dropped before any other scheduler can observe a live owner.
+    job.wait.check()?;
     queue.admitted(&gate, pid, &turn, start);
     if turn.backfill.is_some() {
         details["backfill"] = json!(true)
@@ -335,7 +367,7 @@ pub(super) fn admit(
     };
     let mut last = String::new();
     loop {
-        let held = resources.take(job.details, &mut registration)?;
+        let held = resources.take(job.details, &mut registration, job.wait)?;
         let reason = match attempt(job, &paths, &mut previous, resources.scopes())? {
             Attempt::Started(slot) => {
                 registration.waiting = false;
@@ -346,11 +378,24 @@ pub(super) fn admit(
         // A pool waiter must not monopolize an idle worktree or device.
         drop(held);
         registration.waiting = true;
-        let why = job.details["decision"].as_str().unwrap();
+        let why = if reason == Reason::Slots {
+            "slots"
+        } else {
+            job.details["decision"].as_str().unwrap()
+        };
         if why != last {
+            let d = &job.details;
+            let value = |key: &str| {
+                if d[key].is_null() {
+                    "?".to_owned()
+                } else {
+                    d[key].to_string()
+                }
+            };
             eprintln!(
-                "devq: waiting ({why}), active={} reserved={} cores / {} MiB",
-                job.details["active"], job.details["reserved_cores"], job.details["reserved_mib"]
+                "devq: waiting ({why}), waited={}ms, need / room {} / {} cores, {} / {} MiB, active={} reserved={} cores / {} MiB",
+                job.wait.elapsed_ms(), d["required_cores"], value("room_cores"),
+                d["request_mib"], value("room_mib"), d["active"], d["reserved_cores"], d["reserved_mib"]
             );
             last = why.to_owned();
         }
@@ -371,8 +416,14 @@ pub(super) fn admit(
         let start = monotonic();
         // Retry inside the two-second CPU baseline lifetime. Leave
         // scheduling slack so a timeout doesn't force a cold gate sample.
-        watch.wait(RECHECK - 0.25, RECHECK - 0.25)?;
-        elapsed_ms(job.details, field, start);
+        let delay = job.wait.bound(RECHECK - 0.25);
+        let wake = watch.wait(delay, delay);
+        let dt = elapsed_ms(job.details, field, start);
+        if reason == Reason::RecentSwapout {
+            let total = job.details["swap_ms"].as_u64().unwrap_or_default();
+            job.details["swap_ms"] = json!(total.saturating_add(dt));
+        }
+        wake?;
     }
 }
 
