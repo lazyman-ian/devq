@@ -49,6 +49,10 @@ class PluginTests(unittest.TestCase):
     def explain(self, *args, cwd=None):
         return json.loads(self.call("--explain", "--", *args, cwd=cwd))
 
+    def budget(self, limit=4):
+        # The production binary sees the runner's real CPU budget.
+        return min(limit, json.loads(self.call("--show-policy"))["adaptive"]["pool_cores"])
+
     def listed(self):
         return [(p["name"], p["enabled"]) for p in json.loads(self.call("plugins", "--json"))]
 
@@ -66,29 +70,34 @@ class PluginTests(unittest.TestCase):
 
     def test_matching_requires_all_specified_fields(self):
         self.install("demo", dict(command="worker", args_prefix=["test", "unit"],
-                                  marker="package.json", max_workers=2))
+                                  marker="package.json", max_workers=1))
+        ceiling = self.budget()
         report = self.explain("/tools/worker", "test", "unit", "--verbose")
         self.assertEqual(report["plugins"], ["demo"])
-        self.assertEqual(report["worker_ceiling"], 2)
+        self.assertEqual(report["worker_ceiling"], 1)
         for args in (("worker2", "test", "unit"), ("worker", "test"),
                      ("worker", "test", "units"), ("worker", "run", "test", "unit")):
             with self.subTest(args=args):
-                self.assertEqual(self.explain(*args)["worker_ceiling"], 4)
+                other = self.explain(*args)
+                self.assertEqual((other["plugins"], other["worker_ceiling"]), ([], ceiling))
         self.marker.unlink()
         (self.app / "package.json").touch()
-        self.assertEqual(self.explain("worker", "test", "unit")["worker_ceiling"], 4)
+        other = self.explain("worker", "test", "unit")
+        self.assertEqual((other["plugins"], other["worker_ceiling"]), ([], ceiling))
 
     def test_conflicting_limits_and_reload(self):
-        self.install("strict", dict(command="worker", max_workers=2))
+        self.install("strict", dict(command="worker", max_workers=1))
         loose = dict(args_prefix=["test"], max_workers=3)
         path = self.install("loose", loose)
         report = self.explain("worker", "test")
         self.assertCountEqual(report["plugins"], ["strict", "loose"])
-        self.assertEqual(report["worker_ceiling"], 2)
-        self.install("strict", dict(command="worker", max_workers=2), enabled=False)
-        self.assertEqual(self.explain("worker", "test")["worker_ceiling"], 3)
+        self.assertEqual(report["worker_ceiling"], 1)
+        self.install("strict", dict(command="worker", max_workers=1), enabled=False)
+        report = self.explain("worker", "test")
+        self.assertEqual((report["plugins"], report["worker_ceiling"]), (["loose"], self.budget(3)))
         path.rename(self.home / "loose.json")
-        self.assertEqual(self.explain("worker", "test")["worker_ceiling"], 4)
+        report = self.explain("worker", "test")
+        self.assertEqual((report["plugins"], report["worker_ceiling"]), ([], self.budget()))
 
     def test_nested_worker_env_respects_parent_and_smaller_user_limit(self):
         worker = self.app / "worker"
@@ -99,7 +108,8 @@ class PluginTests(unittest.TestCase):
         self.install("demo", dict(command="worker", max_workers=2,
                                   worker_env=["TEST_WORKERS_OVERRIDE"]))
         nested = dict(DEV_LIMIT_ACTIVE="1", DEV_LIMIT_LANE="pool", DEV_LIMIT_WORKERS="4")
-        self.assertEqual(self.call("--", worker, **nested), b"2 2")
+        limit = self.budget(2)
+        self.assertEqual(self.call("--", worker, **nested), f"{limit} {limit}".encode())
         nested["TEST_WORKERS_OVERRIDE"] = "1"
         self.assertEqual(self.call("--", worker, **nested).split()[-1], b"1")
         nested.update(DEV_LIMIT_WORKERS="1", TEST_WORKERS_OVERRIDE="8")

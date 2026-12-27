@@ -71,12 +71,17 @@ class CliTests(unittest.TestCase):
             policy["lock_file"],
         )
 
+    def pool_budget(self):
+        return json.loads(self.call("--show-policy"))["adaptive"]["pool_cores"]
+
     def test_config_precedence_and_errors(self):
-        self.configure(self.legacy_config, workers=2)
-        self.assertEqual(json.loads(self.call("--show-policy"))["workers"], 2)
+        self.configure(self.legacy_config, workers=1)
+        self.assertEqual(json.loads(self.call("--show-policy"))["workers"], 1)
         self.configure(self.config, workers=4)
         status = json.loads(self.call("status", "--json"))
-        self.assertEqual(status["workers"],min(4,status["pool"]["cores"]))
+        budget = max(1, status["pool"]["cores"] * 85 // 100)
+        self.assertEqual(self.pool_budget(), budget)
+        self.assertEqual(status["workers"], min(4, budget))
         self.assertNotIn("light",status)
         self.assertNotIn("heavy",status)
         for bad in ("{", '{"workers":0}', '{"workers":false}'):
@@ -90,7 +95,7 @@ class CliTests(unittest.TestCase):
         self.configure(self.config, workers=2)
         self.assertIn(b"pool", self.call("why", "--", "touch", "not-created"))
         report = json.loads(self.call("--explain", "--", "touch", "not-created"))
-        self.assertEqual((report["lane"], report["worker_ceiling"]), ("pool", 2))
+        self.assertEqual((report["lane"], report["worker_ceiling"]), ("pool", min(2, self.pool_budget())))
         self.assertFalse((self.home / "not-created").exists())
 
     def test_hooks_only_deny_unwrapped_finite_jobs(self):
@@ -129,7 +134,7 @@ class CliTests(unittest.TestCase):
         script = 'printf "%s %s\\n" "$DEV_LIMIT_LANE" "$DEV_LIMIT_WORKERS"; /bin/cat; exit 37'
         raw = b"line one\n\x00\xff\n"
         output = self.call("--", "/bin/sh", "-c", script, data=raw, code=37, **nested)
-        self.assertEqual(output, b"pool 2\n" + raw)
+        self.assertEqual(output, f"pool {min(2, self.pool_budget())}\n".encode() + raw)
         arg = b"spaces \xff\xe8\xa1\x8c"
         self.assertEqual(self.call("--", "/usr/bin/printf", "%s", arg, **nested), arg)
         self.assertFalse((self.home / ".local/state").exists())

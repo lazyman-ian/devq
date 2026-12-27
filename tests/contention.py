@@ -158,7 +158,8 @@ class Contention(unittest.TestCase):
         queue.atomic_json(self.host, {"cpu_pct": 10})
         self.assertGreater(self.inspect("--show-policy")["adaptive"]["cores"], 0)
         for cores, ram, workers, reserve, cold in [
-            (1, 4096, 1, 512, 512), (4, 8192, 3, 1024, 512),
+            (1, 4096, 1, 512, 512), (2, 8192, 1, 1024, 512),
+            (3, 8192, 2, 1024, 512), (4, 8192, 3, 1024, 512),
             (12, 32768, 10, 4096, 2048), (18, 131072, 15, 8192, 4096)
         ]:
             self.set_sensor(2, cores=cores, ram_mib=ram)

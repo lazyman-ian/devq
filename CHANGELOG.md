@@ -1,13 +1,13 @@
 # Changelog
 
-## 2.0.0 — 2026-12-27
+## 2.0.1 — 2026-12-27
 
 ### Upgrading from 1.x
 
 **Let all running and waiting 1.x jobs finish before upgrading.** The two
 versions use different slot locks. Upgrade all entry points together and
 leave existing lock files in place. See the
-[migration guide](https://github.com/lazyman-ian/devq/blob/v2.0.0/docs/upgrading.md).
+[migration guide](https://github.com/lazyman-ian/devq/blob/v2.0.1/docs/upgrading.md).
 
 - Remove `--light` and `--heavy` from ordinary commands. Use `--single` to
   limit supported tools to one worker, or `--exclusive` to request the
