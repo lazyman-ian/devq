@@ -7,6 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/lazyman-ian/devq)](https://github.com/lazyman-ian/devq/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
+<!-- devq-guide:start -->
 **One build and test queue for all your macOS projects.** Run a Swift build,
 a Rust test suite and a coding agent in different terminals. Each devq process
 checks the same per-user budget before it starts work. New jobs share available CPU
@@ -147,6 +148,8 @@ cargo build --locked --release
 cp assets/dev_limit_jest.cjs target/release/
 ./target/release/devq --version
 ```
+
+<!-- devq-guide:end -->
 
 ## Project
 

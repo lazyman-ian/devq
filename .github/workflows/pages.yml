@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -34,6 +35,31 @@ jobs:
         run: |
           ./node_modules/.bin/playwright install --with-deps chromium --only-shell
           npm run test:browser
+      - name: Prepare the PR preview and review changed translations
+        if: github.event_name == 'pull_request'
+        working-directory: site
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir -p preview
+          cp -R .vitepress/dist preview/devq
+          node review.mjs "$BASE"
+      - name: Upload the PR preview
+        if: github.event_name == 'pull_request'
+        id: preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-pr-${{ github.event.number }}
+          path: site/preview/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Link preview in the run summary
+        if: github.event_name == 'pull_request'
+        env:
+          URL: ${{ steps.preview.outputs.artifact-url }}
+        run: |
+          echo "[Download the preview and translation worksheet]($URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Unzip, run \`python3 -m http.server --bind 127.0.0.1 8080\` there and open http://127.0.0.1:8080/devq/ or review.html." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
@@ -52,3 +78,20 @@ jobs:
     steps:
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         id: publish
+      - name: Verify the deployed revision and public assets
+        env:
+          BASE: ${{ steps.publish.outputs.page_url }}
+        run: |
+          for path in '' zh/ guide.html zh/guide.html mark.svg share.png sitemap.xml; do
+            for attempt in {1..10}; do
+              url="${BASE%/}/$path?revision=$GITHUB_SHA"
+              if curl -fsSL --max-time 12 "$url" -o page && test -s page; then
+                case "$path" in
+                  *.png|*.svg|*.xml) break ;;
+                  *) if grep -Fq "name=\"devq-commit\" content=\"$GITHUB_SHA\"" page; then break; fi ;;
+                esac
+              fi
+              if [[ $attempt == 10 ]]; then echo "::error::Stale or missing $url"; exit 1; fi
+              sleep 5
+            done
+          done

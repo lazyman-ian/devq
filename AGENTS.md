@@ -3,7 +3,7 @@
 - Start from current `origin/main` on a topic branch. Send every update through a pull request, including docs, workflows and release preparation. Never push to `main` or bypass its rules.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for checks and [the release procedure](docs/releasing.md) for tags. Keep local configuration, logs and machine-specific adapters out of Git.
 - For scheduling changes, preserve foreground ownership, signal forwarding, exit codes, lock lifetimes and queue compatibility. Use isolated fixtures. Test the competing and interrupted cases.
-- For the website, edit the original Markdown or `site/` sources. Keep English and Chinese routes paired. Check the production build, mobile layout, language switching, search and terminal demo.
+- For the website, edit the original Markdown or `site/` sources. Register new routes in `site/pages.mjs`, preserve the README guide markers, and review the paired Chinese sources. Follow the production and browser checks in CONTRIBUTING.md. After deployment, verify the published revision.
 - Pin external Actions to full commit SHAs. Coordinate changes to required job names with the main ruleset so every PR can report the required checks.
 
 <!-- agent-discipline-v1 -->
@@ -11,5 +11,5 @@
 
 Run `./scripts/check.sh` on macOS for the Rust gate. Preserve the command's exit status when capturing logs. Check the staged diff and committed paths against the intended edits. Report observed results separately from skipped or blocked checks.
 
-Before merging, verify the PR still targets main and resolve review threads. Use the GitHub ruleset on the current head as the merge gate. It requires both macOS jobs, both CodeQL jobs, dependency review and the documentation build. Do not request or wait for a Codex bot review. After merge, confirm the commit on main and inspect any affected deployment.
+Before squash merging, verify the PR title, current head and main target, and resolve review threads. The GitHub ruleset requires both macOS jobs, both CodeQL jobs, dependency review and the documentation build. CodeQL results must also meet the ruleset thresholds. Do not request or wait for a Codex bot review. After merge, confirm the commit on main and inspect any affected deployment.
 <!-- end-agent-discipline -->
