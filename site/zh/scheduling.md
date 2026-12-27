@@ -4,7 +4,7 @@
 
 ## 限制排队时间 {#limit-queue-time}
 
-发布版 2.1.0 尚未提供 `--max-wait`。请先运行 `devq --help` 确认支持这个选项。
+从 2.2 起，可用 `why` 预览等待时限，也可以在提交任务时直接设置。
 
 ```sh
 devq why --max-wait 30s -- cargo test
