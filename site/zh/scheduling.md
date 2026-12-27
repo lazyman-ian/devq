@@ -4,6 +4,8 @@
 
 ## 限制排队时间 {#limit-queue-time}
 
+发布版 2.1.0 尚未提供 `--max-wait`。请先运行 `devq --help` 确认支持这个选项。
+
 ```sh
 devq why --max-wait 30s -- cargo test
 devq --max-wait 30s -- cargo test

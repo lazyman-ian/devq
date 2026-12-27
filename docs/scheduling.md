@@ -21,6 +21,8 @@ snapshots. Actual admission can change as other jobs finish.
 
 ## Limit queue time
 
+Check `devq --help` for `--max-wait` first. The 2.1.0 release predates it.
+
 ```sh
 devq why --max-wait 30s -- cargo test
 devq --max-wait 30s -- cargo test
