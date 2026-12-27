@@ -81,7 +81,8 @@ pub(super) fn read_review(paths: &[PathBuf], keys: &[&str]) -> (Vec<V>, Vec<V>) 
             0 => "SELECT samples FROM profiles WHERE length(digest)=64",
             1 => "SELECT samples FROM profiles WHERE digest=?",
             2 => "SELECT samples FROM profiles WHERE digest IN (?,?)",
-            _ => "SELECT samples FROM profiles WHERE digest IN (?,?,?)",
+            3 => "SELECT samples FROM profiles WHERE digest IN (?,?,?)",
+            _ => "SELECT samples FROM profiles WHERE digest IN (?,?,?,?)",
         };
         let mut statement = db.prepare(sql)?;
         let mut result = statement.query(params_from_iter(keys))?;
@@ -103,11 +104,12 @@ fn valid_key(row: &V) -> bool {
     })
 }
 
-fn wait_summary(mut waits: Vec<V>) -> V {
+pub(super) fn wait_summary(mut waits: Vec<V>) -> V {
     waits.sort_by(|a, b| number(a).total_cmp(&number(b)));
     let n = waits.len();
     json!({
         "count":n,
+        "total_ms":waits.iter().map(number).sum::<f64>() as u64,
         "over_60s":waits.iter().filter(|w| number(w)>60000.).count(),
         "over_300s":waits.iter().filter(|w| number(w)>300000.).count(),
         "p50_ms":waits.get(n.saturating_sub(1)/2),
@@ -118,6 +120,12 @@ fn wait_summary(mut waits: Vec<V>) -> V {
 #[derive(Default)]
 struct Counts {
     pool: Vec<V>,
+    started: Vec<V>,
+    after_locks: Vec<V>,
+    locks: u64,
+    fairness: u64,
+    backfills: usize,
+    unstarted: Vec<V>,
     excluded: usize,
 }
 
@@ -141,6 +149,18 @@ impl Counts {
             return;
         }
         self.pool.push(r["wait_ms"].clone());
+        if r["run_ms"].is_null() {
+            self.unstarted.push(r["wait_ms"].clone())
+        } else {
+            self.started.push(r["wait_ms"].clone());
+            let lock = r["exclusive_ms"].as_u64().unwrap_or(0).min(wait as u64);
+            self.after_locks.push(json!(wait as u64 - lock));
+            self.locks = self.locks.saturating_add(lock);
+            self.fairness = self
+                .fairness
+                .saturating_add(r["fairness_ms"].as_u64().unwrap_or(0));
+            self.backfills += usize::from(r["backfill"] == true);
+        }
         self.excluded += (!valid) as usize;
     }
 }
@@ -153,6 +173,9 @@ fn save_sample(groups: &mut Groups, mut r: V) {
     if let Some(floor) = super::trace_floor(&r) {
         r["trace_floor"] = json!(floor);
     }
+    if r["pressure_test"] == true {
+        return;
+    }
     let valid_family = r["family"]
         .as_str()
         .and_then(|s| s.strip_prefix("f:"))
@@ -160,6 +183,18 @@ fn save_sample(groups: &mut Groups, mut r: V) {
     r.as_object_mut().unwrap().retain(|k, v| {
         if matches!(k.as_str(), "trace_floor" | "sustained_cores") {
             return v.as_f64().is_some_and(|n| (0.0..=4096.).contains(&n));
+        }
+        if matches!(k.as_str(), "scope_key" | "repo_key" | "tool_key") {
+            return v
+                .as_str()
+                .and_then(|s| {
+                    s.strip_prefix(match k.as_str() {
+                        "repo_key" => "r:",
+                        "tool_key" => "t:",
+                        _ => "s:",
+                    })
+                })
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
         }
         if k == "family" {
             return valid_family;
@@ -267,13 +302,18 @@ pub(super) fn review_at(paths: &[PathBuf], cfg: &V, now: f64) -> Result<V> {
         *group = window(std::mem::take(group), cfg);
         total += group.len();
     }
-    let summary = json!({"date":day,"last_24h":{"pool":wait_summary(counts.pool)},
+    let summary = json!({"date":day,"last_24h":{"pool":wait_summary(counts.pool),"started":wait_summary(counts.started),"unstarted":wait_summary(counts.unstarted),
+        "started_after_locks":wait_summary(counts.after_locks),"started_lock_ms":counts.locks,
+        "started_fairness_ms":counts.fairness,"started_backfills":counts.backfills},
                "excluded_24h":counts.excluded,"profiles":groups.len(),"samples":total});
     // Index one bounded family window for cold starts. The next daily
     // pass rebuilds this index from exact profiles only.
     let mut families = Groups::new();
     for row in groups.values().flatten() {
-        if let Some(key) = row["family"].as_str() {
+        for key in ["family", "scope_key", "repo_key", "tool_key"]
+            .iter()
+            .filter_map(|&field| row[field].as_str())
+        {
             families
                 .entry(key.to_owned())
                 .or_default()

@@ -107,6 +107,9 @@ fn segment(words: &[String], depth: usize, ctx: Context<'_>) -> bool {
     ) {
         return false;
     }
+    if ctx.is_some_and(|(_, cwd)| super::scripts::inspect(cwd, words).is_some()) {
+        return true;
+    }
     match name {
         "bash" | "sh" | "zsh" => {
             let mut flags = args.iter();

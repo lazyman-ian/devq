@@ -244,6 +244,233 @@ class Contention(unittest.TestCase):
         self.assertEqual(out, "pool 1 build -p=1")
         self.assertEqual(row["decision"], "memory-tight")
 
+    def test_missing_program_skips_contended_locks_and_keeps_exit_status(self):
+        self.hold("dev-limit-shared.lock")
+        self.set_sensor(98)
+        job = self.launch(["missing-executable"], mode="--exclusive")
+        out, err = job.communicate(timeout=2)
+        self.assertEqual((job.returncode, out), (127, ""), err)
+        row = self.records()[-1]
+        self.assertEqual((row["slot"], row["run_ms"], row["preflight"]), (None, None, 127))
+
+    def test_pool_wait_does_not_pin_worktree_and_retry_rechecks_owner(self):
+        repo = queue.QueueTests.worktree(self, "repo")
+        script = repo / "push-gate.sh"
+        script.write_text("echo done\n")
+        args = ["/bin/bash", "push-gate.sh"]
+        names = self.explain(args, cwd=repo)["fixture_locks"]
+        self.assertEqual(len(names), 1)
+        self.assertIn("worktree", names[0])
+        self.set_sensor(0, available_mib=4200)
+        first = self.launch(args, cwd=repo)
+        self.until(first, "memory-wait")
+        # Wait for the recheck after the release watcher was armed.
+        time.sleep(.1)
+        owner = self.hold(names[0])
+        self.set_sensor(0)
+        self.until(first, "waiting for worktree lock", timeout=4)
+        self.assertIsNone(first.poll())
+        self.assertEqual(self.inspect("--status", "--json")["pool"]["busy"], 0)
+        time.sleep(.08)
+        fcntl.flock(owner, fcntl.LOCK_UN)
+        out, row = self.finished(first)
+        self.assertEqual(out, "done")
+        self.assertEqual(row["lock_scopes"], ["worktree"])
+        self.assertGreaterEqual(row["lock_wait_ms"]["worktree"], 60)
+        self.assertGreaterEqual(row["blocked"]["memory-wait"], 1)
+        self.assertGreater(row["max_memory_gap_mib"], 0)
+        report = self.inspect("--queue-review")["last_24h"]
+        self.assertEqual(report["started_lock_ms"], row["exclusive_ms"])
+        self.assertEqual(report["started_after_locks"]["total_ms"],
+                         row["wait_ms"]-row["exclusive_ms"])
+
+    def test_released_machine_prefers_earlier_runnable_job_on_retry(self):
+        self.set_sensor(95)
+        head = self.launch([sys.executable, "hold.py", "first"], mode="--exclusive")
+        self.until(head, "busy")
+        time.sleep(.12)
+        # The younger job gets to the gate before the old timer fires.
+        self.set_sensor(0)
+        tail = self.launch([sys.executable, "hold.py", "second"], mode="--exclusive")
+        self.until(tail, "fairness")
+        self.ready(self.root / "first")
+        self.assertFalse((self.root / "second").exists())
+        self.release((head, "first"))
+        self.ready(self.root / "second")
+        self.release((tail, "second"))
+        self.assertGreater(self.records()[-1]["fairness_ms"], 0)
+
+    def test_lower_worker_point_can_fit_after_wait_without_weakening_pressure(self):
+        args = ["go", "build"]
+        key = queue.profile_key(self.root, args, self.explain(args)["kind"])
+        for offset, workers in enumerate((1, 5, 5)):
+            self.add_runs(key, count=1, workers=workers, cpu_cores=workers-.1,
+                          queued_at=time.time()-100+offset)
+        os.write(self.hold("dev-limit-pool-1.lock"), b"[8,1024,1]")
+        self.set_sensor(95)
+        job = self.launch(args)
+        self.until(job, "busy")
+        time.sleep(2.1)
+        self.assertIsNone(job.poll())
+        self.set_sensor(0)
+        out, row = self.finished(job, timeout=4)
+        self.assertEqual(out, "pool 1 build -p=1")
+        self.assertEqual((row["request_cores"], row["decision"]), (1, "scaled-history"))
+
+    def test_second_lock_wait_does_not_pin_first(self):
+        repo = queue.QueueTests.worktree(self, "repo")
+        args = ["/bin/bash", "-c", "echo ok"]
+        names = self.explain(args, cwd=repo, mode="--exclusive")["fixture_locks"]
+        self.assertEqual(len(names), 2)
+        machine = self.hold(names[-1])
+        job = self.launch(args, cwd=repo, mode="--exclusive")
+        self.until(job, "waiting for machine lock")
+        worktree = self.hold(names[0])
+        fcntl.flock(machine, fcntl.LOCK_UN)
+        self.until(job, "waiting for worktree lock")
+        fcntl.flock(machine, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(machine, fcntl.LOCK_UN)
+        fcntl.flock(worktree, fcntl.LOCK_UN)
+        self.assertEqual(self.finished(job)[0], "ok")
+
+    def test_proven_workers_can_exceed_only_the_proportional_memory_share(self):
+        args = ["go", "build", "./example"]
+        key = queue.profile_key(self.root, args, self.explain(args)["kind"])
+        self.add_runs(key, workers=5, cpu_cores=4.6, peak_mib=500, run_ms=2300)
+        self.set_sensor(2, available_mib=10000)
+        _, row = self.finished(self.launch(args))
+        self.assertEqual((row["workers"], row["decision"]), (5, "measured-memory"))
+        self.set_sensor(2, available_mib=5000, memory="warning")
+        _, row = self.finished(self.launch(args))
+        self.assertEqual(row["workers"], 1)
+
+    def test_pressure_script_drains_pool_then_retains_budget(self):
+        # The loop is unreachable. No actual host pressure or production locks.
+        p = self.root / "scenario.sh"
+        p.write_text("if false; then\nwhile false; do yes > /dev/null & done\nfi\n"
+                     f"exec '{sys.executable}' hold.py pressure\n")
+        args = ["/bin/sh", str(p)]
+        self.assertTrue(self.explain(args)["pressure_test"])
+        first = self.holder("first")
+        load = self.launch(args)
+        self.until(load, "cpu-wait")
+        self.assertFalse((self.root / "pressure").exists())
+        self.release(first)
+        self.ready(self.root / "pressure")
+        later = self.launch(["go", "build"])
+        self.until(later, "cpu-wait")
+        time.sleep(1.35)
+        state = self.inspect("--status", "--json")
+        self.assertEqual(state["pool"]["reserved_cores"], 10)
+        self.assertIsNone(later.poll())
+        self.release((load, "pressure"))
+        self.finished(later, timeout=3)
+        self.assertEqual(self.inspect("--status", "--json")["pool"]["busy"], 0)
+        self.assertEqual(sum(r.get("pressure_test", False) for r in self.records()), 1)
+
+    def test_busy_host_then_32_waiters_complete_once_without_starvation(self):
+        # Each child is short and its exclusive marker catches duplicate exec.
+        (self.root / "burst.py").write_text(
+            "import sys,time\nfrom pathlib import Path\n"
+            "Path(sys.argv[1]).touch(exist_ok=False)\ntime.sleep(.2)\n")
+        self.set_sensor(95, ram_mib=65536, available_mib=61500)
+        jobs = [self.launch([sys.executable, "burst.py", f"job-{i}"]) for i in range(32)]
+        for job in jobs:
+            self.until(job, "busy", timeout=7)
+        self.assertEqual(self.inspect("--status", "--json")["waiting"]["count"], 32)
+        self.set_sensor(0, ram_mib=65536, available_mib=61500)
+        deadline = time.monotonic() + 15
+        for job in jobs:
+            _, err = job.communicate(timeout=max(.1, deadline-time.monotonic()))
+            self.assertEqual(job.returncode, 0, err)
+        rows = self.records()
+        self.assertEqual(len(rows), 32)
+        self.assertEqual(len(list(self.root.glob("job-*"))), 32)
+        self.assertGreaterEqual(max(r["active"] for r in rows), 3)
+        self.assertTrue(all(r["busy_empty_checks"] >= 1 for r in rows))
+        state = self.inspect("--status", "--json")
+        self.assertEqual(state["waiting"]["count"], 0)
+        self.assertEqual(state["pool"]["reserved_cores"], 0)
+        self.assertEqual(state["recent_hour"]["busy_empty_jobs"], 32)
+
+    def test_concurrent_jobs_split_open_capacity_without_serializing(self):
+        self.set_sensor(96)
+        jobs = []
+        for i in range(4):
+            tag = "wave" + str(i)
+            job = self.launch([sys.executable, "hold.py", tag])
+            self.until(job, "busy")
+            jobs.append((job, tag))
+        self.set_sensor(0)
+        for job, tag in jobs:
+            self.ready(self.root / tag)
+        self.assertEqual(self.inspect("--status", "--json")["pool"]["busy"], 4)
+        for holder in jobs:
+            self.release(holder)
+        workers = [r["workers"] for r in self.records()]
+        self.assertEqual(sum(workers), 10)
+        self.assertLessEqual(max(workers) - min(workers), 1)
+
+    def test_compound_burst_can_start_beside_an_existing_claim(self):
+        self.set_sensor(37, cores=18, ram_mib=131072, available_mib=65000)
+        os.write(self.hold("dev-limit-pool-1.lock"), b"[6,1024,1]")
+        args = ["/bin/sh", "-c", "echo first && echo second"]
+        key = queue.profile_key(self.root, args, self.explain(args)["kind"])
+        self.add_runs(key, count=1, workers=2, run_ms=31646, cpu_cores=4.313,
+                      peak_mib=7803, sustained_cores=13.9375)
+        out, row = self.finished(self.launch(args))
+        self.assertEqual(out.splitlines(), ["first", "second"])
+        self.assertEqual((row["required_cores"], row["room_cores"]), (7, 8))
+        self.assertEqual((row["workers"], row["decision"]), (2, "burst-share"))
+        self.assertEqual((row["request_cores"], row["request_mib"]), (8, 9754))
+        self.assertEqual(row["active"], 1)
+
+    def test_aged_waiter_gets_first_turn_and_cancellation_returns_it(self):
+        self.set_sensor(0)
+        os.write(self.hold("dev-limit-pool-1.lock"), b"[9,1024,1]")
+        args = ["go", "build"]
+        key = queue.profile_key(self.root, args, self.explain(args)["kind"])
+        self.add_runs(key, count=1, workers=4, cpu_cores=3.5)
+        head = self.launch(args)
+        self.until(head, "cpu-wait")
+        time.sleep(2.1)
+        tail = self.launch(["pytest", "test_local.py"])
+        self.until(tail, "fairness")
+        waiting = self.inspect("--status", "--json")["waiting"]
+        self.assertEqual(waiting["count"], 2)
+        self.assertGreaterEqual(waiting["oldest_ms"], 2000)
+        self.assertEqual([j["reason"] for j in waiting["jobs"]], ["cpu-wait", "fairness"])
+        self.assertEqual(waiting["jobs"][0]["required_cores"], 4)
+        self.assertNotIn("pid", waiting["jobs"][0])
+        self.cancel(head)
+        out, _ = self.finished(tail, timeout=3)
+        self.assertEqual(out, "pool 1 test_local.py")
+        self.assertEqual(self.inspect("--status", "--json")["waiting"]["count"], 0)
+        report = self.inspect("--queue-review")["last_24h"]
+        self.assertEqual(report["unstarted"]["count"], 1)
+        self.assertGreaterEqual(report["unstarted"]["total_ms"], 2000)
+        self.assertEqual(report["started"]["count"], 2)
+
+    def test_aged_head_starts_first_and_leaves_surplus_for_backfill(self):
+        self.set_sensor(91)
+        args = [sys.executable, "hold.py", "oldest"]
+        key = queue.profile_key(self.root, args, self.explain(args)["kind"])
+        self.add_runs(key, count=1, workers=4, cpu_cores=3.5)
+        head = self.launch(args, mode="--single")
+        self.until(head, "busy")
+        time.sleep(2.1)
+        # Five available cores. The younger job can use just the surplus,
+        # regardless of which child observes the sensor change first.
+        self.set_sensor(40)
+        tail = self.launch([sys.executable, "hold.py", "backfill"])
+        self.ready(self.root / "backfill")
+        self.ready(self.root / "oldest")
+        state = self.inspect("--status", "--json")
+        self.assertEqual((state["pool"]["busy"], state["pool"]["reserved_cores"]), (2, 5))
+        self.release((tail, "backfill"))
+        self.assertEqual(self.records()[-1]["workers"], 1)
+        self.release((head, "oldest"))
+
     def test_retry_reserves_actual_cpu_without_learning_a_worker_cap(self):
         args = ["go", "build"]
         key = queue.profile_key(self.root, args, self.explain(args)["kind"])

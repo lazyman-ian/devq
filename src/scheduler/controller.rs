@@ -102,8 +102,23 @@ impl Controller {
             * 128;
         let mut quarters = ((self.cpu * 4.).ceil() as usize).max(1);
         if self.intervals < 3 {
-            quarters = quarters.max(original.0);
-            extra = extra.max(original.1);
+            // A quiet first full second can give some capacity back before
+            // a short command exits. Keep most of the cold budget in reserve
+            // and restore it immediately on growth or a broken baseline.
+            if self.intervals > 0
+                && elapsed >= 1.
+                && self.cpu <= 0.25
+                && seconds <= elapsed * 0.25
+                && high <= 128
+                && rise < 32
+                && self.resets == 0
+            {
+                quarters = quarters.max(original.0.div_ceil(2).max(4).min(original.0));
+                extra = extra.max(original.1 - original.1 / 3);
+            } else {
+                quarters = quarters.max(original.0);
+                extra = extra.max(original.1);
+            }
         }
         self.target = (quarters, extra);
         (self.target, Some(rate))
@@ -113,6 +128,15 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quiet_start_gives_back_only_part_and_recovers_on_growth() {
+        let mut c = Controller::default();
+        let mut step = |t, cpu, mib| c.observe(t, cpu, mib, false, (20, 4096)).0;
+        assert_eq!(step(0.15, 0., 40), (20, 4096));
+        assert_eq!(step(1.15, 0.05, 44), (10, 2731));
+        assert_eq!(step(2.15, 1., 400), (20, 4096));
+    }
+
     #[test]
     fn fast_rise_hold_then_time_based_recovery() {
         let mut c = Controller::default();

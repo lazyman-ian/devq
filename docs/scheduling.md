@@ -19,6 +19,13 @@ command waits for admission and runs the tests. In another terminal, use
 `devq --explain -- swift test` and `devq status --json` give machine-readable
 snapshots. Actual admission can change as other jobs finish.
 
+The `recent_hour` summary covers jobs that finished in the last hour. It
+reports wait percentiles for starts, exits before admission, lock and pressure
+time, fairness delays, backfills and jobs blocked by host load in an empty
+pool. Status reads at most 256 KiB per timing log and refreshes this summary
+every ten seconds in watch mode. Check `limited` for incomplete tail coverage.
+The dated daily review remains available separately.
+
 ## One resource pool
 
 The [default policy](../examples/default.json) lets a single job draw from
@@ -37,11 +44,16 @@ Memory must fit after subtracting the protected amount and running reservations
 from available memory. The fraction of physical RAM remaining also limits
 the share of the CPU budget a new job can use. For example, on an 18-core
 Mac with 128 GiB RAM, the pool has 15 cores. With 40 GiB left after reserves,
-a job can get up to four workers. Less CPU headroom can lower that further.
+the proportional limit is four workers. Less CPU headroom can lower it.
+For supported tools, at least two complete exact runs with consistent
+peaks can restore a previously demonstrated worker count when room covers
+three requests. CPU limits, pressure checks and explicit ceilings still
+apply. Repeated sustained CPU above the worker count is accounted for
+separately, including when the latest run was quiet.
 Critical memory pressure or a burst of swap-outs pauses
-admission. A waiting job holds no CPU or memory reservation. A slot release or a reduction
+admission. A waiting job holds no pool slot. A slot release or a reduction
 of at least one core or 512 MiB wakes waiters. They also retry after 1.75
-seconds so a recent tick baseline can still be used. Jobs that fit can start before earlier waiters.
+seconds so a recent tick baseline can still be used.
 If the memory pressure sensor is unavailable, `memory_source` shows
 `vm-swap` when VM counters are available. With less than one eighth of RAM
 left after reserves, that fallback allows at most one worker per new job.
@@ -52,12 +64,49 @@ baseline, the minimum sample window is 50 ms on hosts with eight or more
 logical cores and 100 ms on smaller hosts. Each launch checks current load,
 temperature and memory.
 
+### Recognized pressure tests
+
+The hook checks literal shell script paths for finite test commands and
+deliberate CPU load such as background `yes > /dev/null` loops. It reads
+only regular `.sh`, `.bash` and `.zsh` files up to 32 KiB, without executing
+them. Run a recognized pressure test through an outer `devq --` invocation.
+It waits for an empty pool and retains the full CPU budget until exit.
+It does not stop existing work or rewrite the script. Use `devq why` to
+check detection. Dynamic shell code, detached children and external
+processes can escape cooperative scheduling.
+
+### Who starts next
+
+Runnable registered peers share spare workers. An older waiter that fits
+has priority over a conflicting lock request even in the first two seconds.
+After two seconds, the oldest eligible waiter gets priority for one slot,
+its CPU threshold and its memory request. Other jobs can use the surplus.
+If the oldest still cannot fit after six seconds, one smaller job may start
+using the reserved capacity. Each such start increases the time before the
+next opportunity to 12, 18, then 24 seconds. Host pressure and resource
+locks still apply.
+
+The [waiting list](../src/scheduler/waiters.rs) uses the existing admission
+lock after the tick cache. It tracks up to 128 pool waiters. Existing retries
+refresh entries, so a crashed client's entry expires after six seconds.
+Cancellation attempts immediate removal. Older clients, clients with a
+read-only gate and jobs still acquiring resource locks may be absent.
+Priority is advisory and never suspends a running process.
+
+`devq status` shows the oldest pool wait. In `devq status --json`,
+`waiting.jobs` lists each recorded wait in arrival order with its reason,
+elapsed time, sample age and CPU and memory needs versus available room
+at the last check. A busy gate can make `waiting` temporarily unknown.
+The list omits command arguments and process IDs.
+
 ### While a job runs
 
 Worker limits, child processes and resource locks stay in place. The waiting
 parent samples its process tree after 150 ms, then normally every one to
 four seconds. A rise can increase the reservation at the next sample.
-After three complete intervals, devq can return spare capacity to the pool.
+After a quiet second below a quarter core, with peak RSS at most 128 MiB
+and growth below 32 MiB, devq can return part of the reservation early.
+Regular reclamation begins after three complete intervals.
 After the initial baseline, CPU increases take effect at the next reading.
 For decreases, the [controller](../src/scheduler/controller.rs) retains
 the preceding interval's rate and smooths the drop toward the current rate
@@ -74,8 +123,10 @@ RSS, and checks again after 500 ms.
 After warmup, one missed sample adds a quarter core and 128 MiB to the
 previous target. Further misses restore at least the initial reservation.
 A fresh baseline is required before computing another rate. Each tree scan
-has a soft five-millisecond budget checked every eight processes, with a
-limit of 512 processes. A deadline or capacity hit slows the next scan to
+has a soft five-millisecond budget checked every eight processes. The next
+scan gets eight milliseconds if the last saw at least 64 processes. The
+limit is 512 processes. A disappearing child or falling CPU counter can
+trigger one retry within the same budget. A deadline or capacity hit slows the next scan to
 four seconds. A system call can overrun the deadline.
 Updates skip a busy admission lock and retry at a later sample. Short peaks
 can fall between samples, and jobs can become busy together after capacity
@@ -87,15 +138,52 @@ By default devq examines up to 12 successful measurements of a command in
 the same working directory over 30 days. For each metric it takes the larger
 of the latest value and the 90th percentile. It adds 25% to peak memory.
 After three complete samples the memory floor falls to 128 MiB. A lower
-worker ceiling requires at least three complete runs with more workers
+worker ceiling normally requires three complete runs with more workers
 than estimated CPU demand, rounded up. If a run reached that demand while
 using its full allocation, the next job can grow with available capacity.
+
+Short jobs may finish before live adjustments begin. With the default
+threshold, two complete successes lasting at most four seconds each can
+reduce the cold memory floor if their peaks differ by at most a factor of
+two and their CPU averages differ by at most half a core. Both must have
+worker counts. Start with a quarter of the cold request for exact matches
+and half for related jobs. Raise this to at least 128 MiB and twice the
+observed peak, capped at the original cold request. Padded peak memory
+always applies. Two exact runs
+with spare workers and no sustained overload can also qualify for a lower
+worker ceiling one observation early.
+
 When exact history is sparse, devq can borrow measurements for the same
 directory, tool and operation, such as `go build` with different targets.
 Exact peaks still set a floor during this fallback. Recognized literal shell
 chains can share target lists while retaining their command order, operators
 and directory changes in the digest. Opaque scripts keep their full argument
 identity. Queue time never contributes to demand.
+
+For an unseen target without usable exact or family history, devq can
+adjust the cold memory request from the same directory, tool and operation.
+This requires at least three complete successes across at least two targets
+and respects a higher configured sample minimum. If peaks are within a
+factor of three and at most half the cold request, keep at least a quarter
+of the request, 128 MiB and twice the largest peak, capped at the request.
+If P90 exceeds the cold request, raise it up to twice the default.
+These observations never supply a worker limit. Older rows without the
+operation key cannot contribute at this level.
+
+When that evidence is unavailable, matching operations in the same relative
+directory of linked Git worktrees can inform the request. With default settings
+this needs three successes spanning two profiles. The wider tool and operation
+fallback needs five across three profiles. Both use complete successful runs.
+The repository estimate stays between half and twice the cold budget. The tool
+estimate stays between 75% and 150%. Neither sets a worker ceiling. Check
+`prediction.prior_source` and `prior_samples` in the explanation.
+
+Three complete exact successes of at least a second across different
+worker counts can establish a lower setting. If CPU usage exceeds the
+lower setting and barely changes along with runtime, devq can cap workers
+while accounting for the measured CPU demand. For supported tools that
+scale with workers, after two seconds of contention devq can use a smaller
+previously observed allocation.
 
 The timing row records CPU seconds from child exit accounting and the
 highest cumulative process-tree sample as `cpu_seconds_exit` and
@@ -108,11 +196,26 @@ Some tools use more CPU than their worker setting suggests. For the latest
 exact, complete run of at least a second, devq checks for an excess of at
 least half a core over the worker count. A success supplies the highest
 rate sustained across two consecutive intervals after the baseline.
+For a successful burst above estimated average CPU, the initial threshold
+adds one quarter of the difference. This margin fades linearly over four
+seconds of waiting. Both thresholds round up to whole cores. For example,
+a 4.3-core estimate and a 14-core burst initially need seven cores, then
+five. `--explain` exposes `required_cores` and `settled_cores`. The initial
+claim covers the burst up to available room. Below burst capacity, devq
+scales the previous worker count by the fraction of burst capacity available,
+rounded up, while respecting all other limits.
+
+For compound commands a complete exact trace can protect CPU during a
+previously busy phase. Merged intervals require cumulative CPU counters
+(`trace_cpu_ms`) to recover their mean. Each sample looks ahead two seconds.
+This protection never exceeds the initial claim and ends with the phase.
+Live demand can still raise the claim. devq runs the original command once.
+
 An ordinary failure (exit 1–125) can raise only the CPU reservation for
 15 minutes based on its average. A subsequent exact success supersedes
 the failure. This signal never contributes a successful sample, reduces
 a worker limit or sets a memory estimate. When it raises the estimate,
-`prediction.demand_cores` shows the additional floor.
+`prediction.demand_cores` shows the elevated estimate. Retry demand stays in the minimum.
 
 Use `--single` to cap supported tools at one worker. Use `--exclusive` to
 take the machine lock. Jobs without a conflicting lock can still run.
@@ -148,8 +251,10 @@ They share the machine lock in read mode, so an exclusive machine job
 (including `--exclusive`) still blocks them.
 If the sandbox denies access to a group lock, devq reports the fallback on
 stderr and takes the exclusive machine lock. Use `devq status --json` to
-inspect `mobile_locks`. A group can be busy while its owner waits for a slot.
-Waiting for a lock consumes no slot.
+inspect `mobile_locks`. A waiter releases partial lock sets before waiting
+on a busy lock and releases its locks before sleeping for pool capacity.
+Waiting for a lock consumes no slot. Once admitted, the job keeps its locks
+through execution.
 
 `xcodebuild test` and `test-without-building` use the group matching
 an explicit `-destination` platform. Mixed simulator and hardware destinations
@@ -180,7 +285,22 @@ Adjacent intervals merge in memory. The daily profile omits the trace.
 Set `adaptive.history.enabled` to false to disable learning and trace storage.
 Live adjustments and timing records remain available.
 Use `devq --queue-review` to update the daily
-summary and `devq --queue-status` to read it.
+summary and `devq --queue-status` to read it. Existing reports gain the new
+fields on the next daily refresh. Alongside `last_24h.pool`,
+`started` and `unstarted` separate jobs that reached execution from those
+that left the queue before starting. Each group includes `total_ms` and
+wait percentiles. A cancelled wait can dominate the total while launched
+jobs still have low P95.
+
+For started jobs, `last_24h.started_after_locks` subtracts lock waits.
+`started_lock_ms`, `started_fairness_ms` and `started_backfills` report
+lock time, fairness delays and starts using reserved capacity. Individual
+timing rows include wait by lock scope, admission checks and forecast errors.
+Positive errors mean actual usage exceeded the estimate.
+The longest observed quiet period of at least 30 seconds appears as
+`quiet_ms` when CPU stays at or below 0.05 core and RSS changes by less
+than 32 MiB per sample. This is diagnostic only. Waiting for I/O can be
+intentional.
 
 If the memory request exceeds available room, **even the first job can
 wait indefinitely**. Compare `request_mib` from `--explain` with `room_mib`

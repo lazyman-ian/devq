@@ -215,28 +215,73 @@ impl Job {
             let family = history::family_key(&cwd, args, &kind, &tool);
             let prev = commands::is_bounded(&kind)
                 .then(|| history::profile_key(&cwd, args, &commands::classify(args, false)));
+            let scope = history::scope_key(&cwd, args, &kind, &tool);
             let history::Recent {
+                prior,
                 rows,
                 daily: n,
                 shared,
+                retry,
                 demand,
             } = if cfg["enabled"] == false {
                 history::Recent::default()
             } else {
-                history::recent_runs(
+                history::scoped_runs(
                     &history::log_paths(base),
                     &key,
                     cfg,
                     prev.as_deref(),
                     &family,
+                    scope.as_deref(),
                 )
             };
             daily = n;
             let mut forecast = history::predict(&rows, cfg, shared.then_some(key.as_str()));
             if demand > forecast["cpu_cores"].as_f64().unwrap_or_default() {
                 forecast["demand_cores"] = json!(demand);
+                if retry {
+                    forecast["retry_cores"] = json!(demand)
+                }
             }
-            if forecast["complete"].as_u64().unwrap_or(0) >= cfg["min_samples"].as_u64().unwrap() {
+            history::refine(&mut forecast, &rows, &key, &kind, cfg);
+            // Never discount measured demand for opaque launchers.
+            if shared
+                || !matches!(
+                    tool.as_str(),
+                    "jest" | "vitest" | "go" | "swift" | "xcodebuild"
+                )
+            {
+                let map = forecast.as_object_mut().unwrap();
+                map.remove("scaled_workers");
+                map.remove("memory_workers");
+            }
+            let related = if cfg["enabled"] == true {
+                history::related_keys(&cwd, args, &kind, &tool)
+            } else {
+                json!({})
+            };
+            if rows.is_empty() && !retry && cfg["enabled"] == true {
+                if history::cold_start(&mut forecast, &prior, cfg) {
+                    forecast["prior_source"] = json!("operation");
+                    reason = "operation-history".into();
+                } else if let Some(source) = history::fallback(
+                    &history::log_paths(base),
+                    cfg,
+                    &related,
+                    &tool,
+                    &kind,
+                    &mut forecast,
+                ) {
+                    reason = source.into()
+                }
+            }
+            if let Some(limit) = forecast["observed_worker_limit"].as_u64() {
+                workers = workers.min(limit as usize);
+            }
+            if forecast["spare_workers"] == true
+                || forecast["complete"].as_u64().unwrap_or(0)
+                    >= cfg["min_samples"].as_u64().unwrap()
+            {
                 reason = "resource-history".into();
                 if let Some(cap) = history::worker_cap(&rows, &forecast, cfg) {
                     workers = workers.min(cap);
@@ -246,7 +291,12 @@ impl Job {
                 reason = "family-history".into();
             }
             let need = history::request_size(&forecast, cfg);
-            plan = json!({"key":key,"family":family,"cfg":cfg,"forecast":forecast,"need":need});
+            plan = json!({"key":key,"family":family,"scope":scope,"related":related,"cfg":cfg,"forecast":forecast,"need":need});
+        }
+        if learn
+            && commands::scripts::inspect(&cwd, args) == Some(commands::scripts::Work::Pressure)
+        {
+            plan["pressure_test"] = json!(true);
         }
         let locks = if kind != commands::mobile::QUERY || mode == Some("--exclusive") {
             commands::exclusive_locks(args, &kind, mode, &cwd, &effects)
@@ -283,8 +333,14 @@ impl Job {
             info["history_runner"] = json!(r);
         }
         if !self.plan.is_null() {
+            if self.plan["pressure_test"] == true {
+                info["pressure_test"] = json!(true)
+            }
             info["daily_samples"] = json!(self.daily);
             info["prediction"] = self.plan["forecast"].clone();
+            let (initial, settled) = scheduler::pool::startup_range(&self.plan["forecast"]);
+            info["required_cores"] = json!(initial);
+            info["settled_cores"] = json!(settled);
             info["request_mib"] = self.plan["need"].clone();
             info["reserve_mib"] = policy.cfg["reserve_mib"].clone();
             info["available_mib"] = json!(host::vm_snapshot().map(|s| s.0));
@@ -331,6 +387,25 @@ impl Job {
         let summary = if measured {
             details = json!({"profile":self.plan["key"],"family":self.plan["family"],"request_mib":self.plan["need"],"samples":self.plan["forecast"]["samples"],
             "reason":self.reason});
+            if self.plan["scope"].is_string() {
+                details["scope_key"] = self.plan["scope"].clone()
+            }
+            if let Some(keys) = self.plan["related"].as_object() {
+                for (key, value) in keys {
+                    details[key] = value.clone()
+                }
+            }
+            for field in [
+                "prior_samples",
+                "prior_source",
+                "cpu_cores",
+                "peak_mib",
+                "seconds",
+            ] {
+                if let Some(v) = self.plan["forecast"].get(field) {
+                    details[format!("forecast_{field}")] = v.clone()
+                }
+            }
             format!(
                 ", samples={} request={} MiB",
                 details["samples"], details["request_mib"]
@@ -346,16 +421,20 @@ impl Job {
         let (queued_at, queued) = (wall(), monotonic());
         let mut slot = None;
         let mut started = None;
-        let admitted = scheduler::admit(
-            base,
-            self.workers,
-            &self.locks,
-            &policy.adaptive,
-            &self.plan,
-            &mut details,
-            queued,
-        );
         let result = (|| -> Result<i32> {
+            if let Some(code) = child::preflight(&args[0]) {
+                details["preflight"] = json!(code);
+                return Ok(code);
+            }
+            let admitted = scheduler::admit(
+                base,
+                self.workers,
+                &self.locks,
+                &policy.adaptive,
+                &self.plan,
+                &mut details,
+                queued,
+            );
             let mut guard = admitted?;
             self.workers = guard.workers;
             slot = Some(guard.slot);
@@ -398,6 +477,17 @@ impl Job {
         row.as_object_mut()
             .unwrap()
             .append(details.as_object_mut().unwrap());
+        if let (Some(cpu), Some(rss)) = (row["cpu_cores"].as_f64(), row["peak_mib"].as_f64()) {
+            if let Some(pred) = row["forecast_cpu_cores"].as_f64() {
+                row["cpu_error_milli"] = json!(((cpu - pred) * 1000.).round() as i64)
+            }
+            if let Some(pred) = row["forecast_peak_mib"].as_f64() {
+                row["peak_error_mib"] = json!((rss - pred).round() as i64)
+            }
+            if let Some(need) = row["request_mib"].as_f64() {
+                row["memory_gap_mib"] = json!((rss - need).round() as i64)
+            }
+        }
         history::record(&paths, &row);
         if let Some(slot) = slot {
             scheduler::notify_release(base, slot)

@@ -101,46 +101,124 @@ pub(super) fn try_lock(path: &Path) -> Result<Option<File>> {
     Ok(flock(&file, false)?.then_some(file))
 }
 
-fn resource(base: &Path, name: &str, mode: libc::c_int) -> Result<File> {
-    let file = open_lock(&base.with_file_name(name), false).context("open resource lock")?;
-    if !acquire(&file, mode, false)? {
-        let scope = commands::lock_scope(name);
-        eprintln!("devq: waiting for {scope} lock, no worker slot held");
-        acquire(&file, mode, true)?;
-    }
-    Ok(file)
+// Never sleep on the second member of a bundle while owning the first.
+// A contended member is awaited alone, then every other member is tried
+// nonblocking. This works with older clients using the same flock files.
+struct Resource<'a> {
+    name: &'a str,
+    mode: i32,
+}
+pub(super) struct Resources<'a> {
+    base: &'a Path,
+    locks: Vec<Resource<'a>>,
 }
 
-// Acquire a group first so same-group waiters never occupy the machine
-// gate. An explicit --exclusive still takes that gate exclusively.
-pub(super) fn lock_resource(base: &Path, name: &str, held: &mut Vec<File>) -> Result<()> {
-    if name == commands::BROWSER {
-        held.push(resource(base, commands::MACHINE, libc::LOCK_SH)?);
-        return Ok(());
+// An admission hint only. Preserve a runnable waiter's place across
+// unlock/retry without putting filenames or command arguments in the gate.
+#[derive(Default, Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(super) struct Scopes(u64, u8, i32);
+impl Scopes {
+    pub fn conflicts(self, other: Self) -> bool {
+        (self.0 != 0 && self.0 == other.0)
+            || (self.1 != 0 && self.1 == other.1)
+            || (self.2 != 0
+                && other.2 != 0
+                && (self.2 == libc::LOCK_EX || other.2 == libc::LOCK_EX))
     }
-    let group = resource(base, name, libc::LOCK_EX);
-    if commands::mobile::scope(name).is_none() {
-        held.push(group?);
-        return Ok(());
+}
+impl<'a> Resources<'a> {
+    pub fn scopes(&self) -> Scopes {
+        let mut scopes = Scopes::default();
+        for item in &self.locks {
+            if item.name == commands::MACHINE {
+                scopes.2 = item.mode
+            } else if let Some(index) = commands::mobile::SCOPES
+                .iter()
+                .position(|(_, f)| *f == item.name)
+            {
+                scopes.1 = (index + 1) as u8;
+            } else if let Some(digest) = item
+                .name
+                .strip_prefix("dev-limit-worktree-")
+                .and_then(|s| s.strip_suffix(".lock"))
+            {
+                scopes.0 = u64::from_str_radix(digest, 16).unwrap_or(0);
+            }
+        }
+        scopes
     }
-    let mode = match group {
-        Ok(file) => {
-            held.push(file);
-            libc::LOCK_SH
+
+    pub fn new(base: &'a Path, names: &'a [String]) -> Self {
+        let mut locks = Vec::new();
+        for name in names {
+            let browser = name == commands::BROWSER;
+            if !browser {
+                locks.push(Resource {
+                    name,
+                    mode: libc::LOCK_EX,
+                })
+            }
+            if browser || commands::mobile::scope(name).is_some() {
+                locks.push(Resource {
+                    name: commands::MACHINE,
+                    mode: libc::LOCK_SH,
+                });
+            }
         }
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
-        {
-            // A sandbox may only allow the legacy files. Preserve exclusion.
-            eprintln!("devq: mobile lock access denied, using exclusive machine lock");
-            libc::LOCK_EX
+        Self { base, locks }
+    }
+
+    pub fn take(
+        &mut self,
+        details: &mut serde_json::Value,
+        registration: &mut super::waiters::Registration,
+    ) -> Result<Vec<File>> {
+        let mut held = Vec::with_capacity(self.locks.len());
+        let mut first = None;
+        'retry: loop {
+            for (index, item) in self.locks.iter().enumerate() {
+                if Some(index) == first {
+                    continue;
+                }
+                let file = match open_lock(&self.base.with_file_name(item.name), false) {
+                    Ok(file) => file,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::PermissionDenied
+                            && commands::mobile::scope(item.name).is_some() =>
+                    {
+                        eprintln!("devq: mobile lock access denied, using exclusive machine lock");
+                        held.clear();
+                        self.locks.remove(index);
+                        self.locks[index].mode = libc::LOCK_EX;
+                        first = None;
+                        continue 'retry;
+                    }
+                    Err(e) => return Err(e).context("open resource lock"),
+                };
+                if !acquire(&file, item.mode, false)? {
+                    held.clear();
+                    registration.withdraw();
+                    let scope = commands::lock_scope(item.name);
+                    eprintln!("devq: waiting for {scope} lock, no worker slot held");
+                    let start = super::monotonic();
+                    let result = acquire(&file, item.mode, true);
+                    let dt = ((super::monotonic() - start) * 1000.).round() as u64;
+                    let total = details["exclusive_ms"].as_u64().unwrap_or_default();
+                    details["exclusive_ms"] = serde_json::json!(total.saturating_add(dt));
+                    let entry = &mut details["lock_wait_ms"][scope];
+                    *entry =
+                        serde_json::json!(entry.as_u64().unwrap_or_default().saturating_add(dt));
+                    result?;
+                    held.push(file);
+                    first = Some(index);
+                    continue 'retry;
+                }
+                held.push(file);
+            }
+            held.reverse();
+            return Ok(held);
         }
-        Err(err) => return Err(err),
-    };
-    held.push(resource(base, commands::MACHINE, mode)?);
-    Ok(())
+    }
 }
 
 // Notifications are hints. Arm before trying the locks, then retry all of
@@ -266,6 +344,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn priorities_distinguish_shared_machine_and_project_owners() {
+        let scopes = |name: &str| Resources::new(Path::new("/tmp/q"), &[name.to_owned()]).scopes();
+        let a = scopes(commands::mobile::SCOPES[0].1);
+        assert!(a.conflicts(a));
+        assert!(!a.conflicts(scopes(commands::mobile::SCOPES[1].1)));
+        assert!(a.conflicts(scopes(commands::MACHINE)));
+        assert!(!a.conflicts(scopes(commands::BROWSER)));
+        let project = scopes("dev-limit-worktree-000000000000aaaa.lock");
+        assert!(project.conflicts(project));
+        assert!(!project.conflicts(scopes("dev-limit-worktree-000000000000aaab.lock")));
+    }
+    #[test]
     fn wake_is_only_a_hint_and_lock_ownership_survives_watcher_close() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let base = dir.path().join("dev-limit-pool-1.lock");
@@ -296,8 +386,14 @@ mod tests {
         if unsafe { libc::geteuid() } == 0 {
             return Ok(()); // root ignores file mode bits
         }
-        let mut held = Vec::new();
-        lock_resource(&base, group, &mut held)?;
+        let names = [group.to_owned()];
+        let held = Resources::new(&base, &names).take(
+            &mut serde_json::json!({}),
+            &mut super::super::waiters::Registration {
+                base: &base,
+                waiting: false,
+            },
+        )?;
         let reader = read_existing(&machine)?;
         assert!(!acquire(&reader, libc::LOCK_SH, false)?);
         drop(held);

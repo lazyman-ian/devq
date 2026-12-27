@@ -283,6 +283,8 @@ pub fn sample(before: Option<Ticks>) -> (Option<Ticks>, Value) {
 pub struct ProcessTree {
     next: Vec<i32>,
     seen: HashSet<i32>,
+    previous_cpu: f64,
+    pub retries: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +306,36 @@ impl ProcessTree {
     pub fn sample(&mut self, pid: i32) -> Reading {
         // A syscall can overrun the soft deadline. Keep the common path to
         // a clock check per eight processes.
-        self.scan(pid, std::time::Duration::from_millis(5))
+        use std::time::Duration;
+        // A large tree can exhaust the normal allowance. Spend up to
+        // three extra milliseconds only after seeing a wide tree.
+        let budget = Duration::from_millis(if self.seen.len() >= 64 { 8 } else { 5 });
+        let mut read = self.scan(pid, budget);
+        // A child can disappear between enumeration and rusage, or be
+        // reaped between reading parent and child. Retry once in the same
+        // time budget. A persistent reset still invalidates this interval.
+        let remaining = budget.saturating_sub(Duration::from_micros(read.micros));
+        if (read.issue == Some(ScanIssue::Unreadable)
+            || (read.issue.is_none() && read.seconds < self.previous_cpu))
+            && remaining.as_micros() > 2 * u128::from(read.micros.max(100))
+        {
+            self.retries += 1;
+            let mut retry = self.scan(pid, remaining);
+            retry.micros += read.micros;
+            retry.processes = retry.processes.max(read.processes);
+            retry.rss = retry.rss.max(read.rss);
+            if retry.issue.is_none() {
+                read = retry
+            } else {
+                read.micros = retry.micros
+            }
+        }
+        self.previous_cpu = if read.issue.is_none() {
+            read.seconds
+        } else {
+            0.
+        };
+        read
     }
 
     fn scan(&mut self, pid: i32, budget: std::time::Duration) -> Reading {

@@ -2,6 +2,7 @@
 mod hook;
 mod limits;
 pub mod mobile;
+pub mod scripts;
 mod targets;
 #[cfg(test)]
 mod tests;

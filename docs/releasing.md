@@ -4,7 +4,7 @@
    under a `## X.Y.Z` heading in the changelog. Use absolute links for
    GitHub release notes. Merge the tested change into main.
 2. Confirm the release commit is on the remote main branch. Create an
-   annotated tag such as `v2.0.1` at the reviewed commit. Push the tag.
+   annotated tag such as `v2.1.0` at the reviewed commit. Push the tag.
 3. The release workflow checks the version and ancestry, runs the CI suite on
    both Mac architectures, verifies the archives and publishes GitHub build
    provenance with the SHA-256 checksums. The publish job does not rebuild code.
@@ -25,11 +25,11 @@ Download the archive and SHA256SUMS from the same release. From their directory
 run these commands, replacing the filename with the one you downloaded.
 
 ```sh
-file=devq-2.0.1-aarch64-apple-darwin.tar.gz
+file=devq-2.1.0-aarch64-apple-darwin.tar.gz
 awk -v name="$file" '$2 == name' SHA256SUMS | shasum -a 256 -c -
 gh attestation verify "$file" --repo lazyman-ian/devq \
   --signer-workflow lazyman-ian/devq/.github/workflows/release.yml \
-  --source-ref refs/tags/v2.0.1
+  --source-ref refs/tags/v2.1.0
 ```
 
 GitHub provenance identifies the build workflow. It does not establish Apple

@@ -48,7 +48,11 @@ fn view(base: &Path, policy: &Policy, report: &V) -> V {
     }
 
     let cores = policy.adaptive["cores"].as_u64().unwrap() as usize;
-    let usage = scheduler::pool::usage(base, cores);
+    v["waiting"] = V::Null;
+    let usage = scheduler::pool::snapshot(base, cores).map(|(u, waiting)| {
+        v["waiting"] = waiting;
+        u
+    });
     v["pool"] = json!({"busy":usage.as_ref().map(|u|u.active),"cores":cores,"ram_mib":policy.adaptive["ram_mib"],
             "reserved_cores":usage.as_ref().map(|u|u.reserved_cores())});
     let claimed = usage.map(|u| u.mib);
@@ -103,6 +107,21 @@ fn human(v: &V) -> String {
             buf += &format!("\nMobile  {scope} busy");
         }
     }
+    let waiting = &v["waiting"];
+    if let Some(n) = waiting["count"].as_u64() {
+        buf += &format!("\nPool waiters  {n}");
+        if let Some(head) = waiting["jobs"].get(0) {
+            buf += &format!(
+                "   oldest {}ms ({})   need / room  {} / {} cores   {} / {} MiB",
+                head["wait_ms"],
+                text(&head["reason"]),
+                head["required_cores"],
+                head["room_cores"],
+                head["request_mib"],
+                text(&head["room_mib"])
+            );
+        }
+    }
     if let Some(stamp) = v["timestamp"].as_f64() {
         use chrono::TimeZone;
         let clock = chrono::Local
@@ -122,6 +141,20 @@ fn human(v: &V) -> String {
             val("swapout_mib_s", " MiB/s")
         )
     }
+    let fresh = &v["recent_hour"];
+    if let Some(n) = fresh["started"]["count"].as_u64() {
+        let qualifier = if fresh["limited"] == true {
+            " (partial)"
+        } else {
+            ""
+        };
+        let ms = |n: &V| {
+            n.as_u64()
+                .map_or_else(|| "—".to_string(), |x| format!("{x}ms"))
+        };
+        buf+=&format!("\nLast hour{qualifier}  started {n}   wait P95 {}   max {}   lock {}   pressure {}   fairness {}   quiet {}",
+          ms(&fresh["started"]["p95_ms"]),ms(&fresh["max_ms"]),ms(&fresh["lock_ms"]),ms(&fresh["pressure_ms"]),ms(&fresh["fairness_ms"]),fresh["quiet_jobs"]);
+    }
     let report = &v["latest_review"];
     let last = &report["last_24h"]["pool"];
     if let (Some(n), Some(wait)) = (last["count"].as_u64(), last["p95_ms"].as_f64()) {
@@ -130,6 +163,15 @@ fn human(v: &V) -> String {
             text(&report["date"]),
             wait / 1000.
         );
+    }
+    for category in ["started", "started_after_locks", "unstarted"] {
+        let group = &report["last_24h"][category];
+        if let Some(n) = group["count"].as_u64() {
+            let p95 = group["p95_ms"]
+                .as_u64()
+                .map_or_else(|| "—".to_owned(), |v| format!("{v}ms"));
+            buf += &format!("   {category} {p95} (n={n})");
+        }
     }
     buf
 }
@@ -171,6 +213,8 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
         && std::env::var("TERM").as_deref() != Ok("dumb");
     let mut last = None;
     let (mut deadline, mut review) = (0., V::Null);
+    let mut recent = V::Null;
+    let mut next_recent = 0.;
     let mut stdout = io::stdout().lock();
     while child::received().is_none() {
         let start = monotonic();
@@ -179,7 +223,12 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
             review = history::latest_review(&history::log_paths(base));
             deadline = start + 30.;
         }
+        if start >= next_recent || recent.is_null() {
+            recent = history::recent(&history::log_paths(base), stamp);
+            next_recent = start + 10.;
+        }
         let mut v = view(base, policy, &review);
+        v["recent_hour"] = recent.clone();
         if watch {
             let reading = Reading {
                 time: start,
@@ -235,6 +284,9 @@ pub fn decision(v: &V, human: bool) -> Result<i32> {
             locks.iter().map(text).collect::<Vec<_>>().join(" then ")
         );
     }
+    if v["pressure_test"] == true {
+        line += "\nPressure test   waits for the pool to drain and reserves its full CPU budget"
+    }
     if let Some(cores) = v.get("cores") {
         line += &format!("\nHost   {cores} cores   {} MiB RAM", v["ram_mib"]);
     }
@@ -243,11 +295,25 @@ pub fn decision(v: &V, human: bool) -> Result<i32> {
             "\nMemory {} MiB requested   {} MiB protected\nHistory {} runs",
             v["request_mib"], v["reserve_mib"], p["samples"]
         );
+        if let Some(source) = p["prior_source"].as_str() {
+            line += &format!("   {source} prior (n={})", p["prior_samples"])
+        }
         if p["samples"] != 0 {
             line += &format!(
                 "   {} MiB peak   {} cores   {}s",
                 p["peak_mib"], p["cpu_cores"], p["seconds"]
             )
+        }
+        if p["scaled_workers"].is_number() {
+            line += &format!(
+                "\nCPU    {} cores at arrival, {} for observed lower parallelism after 2s",
+                v["required_cores"], v["settled_cores"]
+            );
+        } else if v["required_cores"] != v["settled_cores"] {
+            line += &format!(
+                "\nCPU    {} cores at arrival, {} after 4s, {} observed burst",
+                v["required_cores"], v["settled_cores"], p["demand_cores"]
+            );
         }
     }
     writeln!(io::stdout().lock(), "{line}")?;

@@ -57,7 +57,8 @@ publishing outside the queue. Commands started without devq use no slots.
 
 | Command | What it does |
 | --- | --- |
-| `devq` or `devq status --json` | Inspect active slots, worker ceilings and pressure |
+| `devq` or `devq status --json` | Inspect active slots, waiters, resource pressure and last-hour wait times |
+| `devq status --watch` | Refresh queue occupancy and host pressure every two seconds |
 | `devq --explain -- cargo test` | Get a machine-readable decision without running the command |
 | `devq --exclusive -- ./reset-simulator.sh` | Request exclusive access to the machine-wide shared resource |
 | `devq --single -- ./quick-check` | Request one worker for a short independent helper |

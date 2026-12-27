@@ -91,6 +91,32 @@ class CliTests(unittest.TestCase):
                 self.call("--", "touch", "should-not-run", code=64, DEV_LIMIT_ACTIVE="1")
                 self.assertFalse((self.home / "should-not-run").exists())
 
+    def test_literal_script_and_background_load_detection(self):
+        def blocked(command):
+            body = dict(tool_name="Bash", cwd=str(self.home), tool_input=dict(command=command))
+            return bool(json.loads(self.call("--hook",data=json.dumps(body).encode())))
+        script = self.home / "scenario.sh"
+        script.write_text("echo harmless\n# jest\ncat <<'EOF'\njest foo\nEOF\n")
+        self.assertFalse(blocked("sh scenario.sh"))
+        script.write_text("TEST_LEDGER=off node_modules/.bin/jest tests/a\n")
+        self.assertTrue(blocked("sh scenario.sh"))
+        self.assertFalse(blocked("devq -- sh scenario.sh"))
+        self.assertFalse(blocked("bash -n scenario.sh"))
+        self.assertFalse(blocked("cat scenario.sh"))
+        self.assertFalse(blocked("sh scenario.sh --help"))
+        script.write_text("while [ $i -lt 36 ]; do yes > /dev/null & P=1; done\n")
+        self.assertTrue(blocked("sh scenario.sh 1 5"))
+        self.assertTrue(blocked("./scenario.sh 1 5"))
+        self.assertTrue(blocked("bash -lc 'cd . && sh scenario.sh 1 5'"))
+        self.assertTrue(json.loads(self.call("--explain", "--", "bash", "-lc", "cd . && sh scenario.sh 1 5"))["pressure_test"])
+        self.assertTrue(blocked("stress-ng --cpu 2 --timeout 10s"))
+        self.assertTrue(json.loads(self.call("--explain", "--", "sh", "scenario.sh"))["pressure_test"])
+        script.write_text("jest foo\n"+" "*32768)
+        self.assertFalse(blocked("sh scenario.sh"))
+        script.unlink()
+        os.mkfifo(script)
+        self.assertFalse(blocked("sh scenario.sh"))
+
     def test_explain_never_executes(self):
         self.configure(self.config, workers=2)
         self.assertIn(b"pool", self.call("why", "--", "touch", "not-created"))

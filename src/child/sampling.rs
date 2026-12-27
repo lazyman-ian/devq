@@ -28,6 +28,10 @@ pub(super) struct Samples {
     trace_enabled: bool,
     trace: Vec<(u64, u64, u64)>,
     stride: usize,
+    totals: Vec<u64>,
+    quiet_since: Option<f64>,
+    longest_quiet: f64,
+    last_rss: u64,
 }
 
 impl Samples {
@@ -91,6 +95,15 @@ impl Samples {
             self.cpu_high = self.cpu_high.max(seconds);
         }
         self.partial |= rate.is_none();
+        // Waiting for I/O can be intentional. Report prolonged inactivity
+        // without changing the exit status, ignoring locks or killing jobs.
+        if rate.is_some_and(|v| v <= 0.05) && mib.abs_diff(self.last_rss) < 32 {
+            let start = *self.quiet_since.get_or_insert(elapsed);
+            self.longest_quiet = self.longest_quiet.max(elapsed - start);
+        } else {
+            self.quiet_since = None
+        }
+        self.last_rss = mib;
         if let Some(cpu) = rate.filter(|_| self.trace_enabled) {
             self.record(
                 (elapsed * 1000.).round() as u64,
@@ -109,16 +122,20 @@ impl Samples {
                 let (_, a, b) = self.trace[i * 2];
                 let (t, x, y) = self.trace[i * 2 + 1];
                 self.trace[i] = (t, a.max(x), b.max(y));
+                self.totals[i] = self.totals[i * 2 + 1];
             }
             self.trace.truncate(16);
+            self.totals.truncate(16);
             self.stride *= 2;
         }
         if self.trace.is_empty() || (self.count - 1).is_multiple_of(self.stride) {
             self.trace.push((ms, cpu, mib));
+            self.totals.push(0);
         } else {
             let last = self.trace.last_mut().unwrap();
             *last = (ms, cpu.max(last.1), mib.max(last.2));
         }
+        *self.totals.last_mut().unwrap() = (self.cpu_high * 1000.).round() as u64;
     }
 
     pub fn finish(self, details: &mut Value, exit_cpu: f64, elapsed: f64) {
@@ -129,6 +146,9 @@ impl Samples {
         details["cpu_seconds"] = json!(rounded(seconds));
         details["cpu_cores"] = json!((seconds / elapsed * 1e3).round_ties_even() / 1e3);
         details["tree_samples"] = json!(self.count);
+        if self.longest_quiet >= 30. {
+            details["quiet_ms"] = json!((self.longest_quiet * 1000.).round() as u64)
+        }
         details["partial_tree"] = json!(self.partial);
         details["sustained_cores"] = json!(rounded(self.controller.sustained));
         details["claim_stats"] = json!({
@@ -140,6 +160,9 @@ impl Samples {
             "deadline":self.deadline,"capacity":self.capacity,"resets":self.controller.resets
         });
         if !self.trace.is_empty() {
+            if self.stride > 1 && !self.partial {
+                details["trace_cpu_ms"] = json!(self.totals)
+            }
             details["usage_trace"] = json!(self.trace);
         }
     }
@@ -186,6 +209,19 @@ mod tests {
         assert_eq!(row["cpu_seconds_exit"], 0.5);
         assert_eq!(row["cpu_seconds_tree"], 1.5);
         assert_eq!(row["cpu_cores"], 0.5);
+    }
+
+    #[test]
+    fn quiet_interval_is_observed_without_releasing_the_job() {
+        let mut s = Samples::new(true);
+        for i in 1..=10 {
+            s.observe(i as f64 * 4., (0.01, 64 << 20, false), (16, 4096));
+        }
+        s.observe(41., (3., 256 << 20, false), (16, 4096));
+        let mut details = json!({});
+        s.finish(&mut details, 3., 41.);
+        assert_eq!(details["quiet_ms"], 32000);
+        assert_eq!(details["tree_samples"], 11);
     }
 
     #[test]
@@ -238,5 +274,13 @@ mod tests {
             1000000
         );
         assert_eq!(row["tree_samples"], 1000);
+        for (bin, total) in row["usage_trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(row["trace_cpu_ms"].as_array().unwrap())
+        {
+            assert_eq!(bin[0].as_u64().unwrap() / 2, total.as_u64().unwrap());
+        }
     }
 }

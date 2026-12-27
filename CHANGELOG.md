@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.1.0 — 2026-12-27
+
+### Scheduling and resource estimates
+
+- Release partial lock sets when another resource is busy. Jobs also
+  release their resource locks while waiting for CPU or memory. Once
+  started, jobs retain their locks and worker settings until exit.
+- Share available workers across runnable waiters. Reserve capacity for
+  older requests and limit how often other jobs can borrow that capacity.
+- Estimate cold starts from related operations, linked Git worktrees and
+  tool history. Track native CPU demand independently of worker counts.
+  Reuse proven worker settings when memory headroom permits.
+- Return part of a quiet job's reservation earlier. Retry transient
+  process-tree reads within a bounded sampling budget.
+
+### Hooks and diagnostics
+
+- Recognize common checks and CPU stress loops in small shell scripts.
+  Recognized pressure tests wait for an empty pool and retain its CPU
+  budget until exit. Preview the classification with `devq why`.
+- Use `devq status` for current waiters and a last-hour summary of completed
+  work. Timing records distinguish resource lock waits, host pressure,
+  fairness delays and extended periods of low activity.
+
+The 2.0 pool lock paths are unchanged. If upgrading from 1.x, let all
+running and queued 1.x jobs finish first. Follow the
+[migration guide](https://github.com/lazyman-ian/devq/blob/v2.1.0/docs/upgrading.md).
+See the [scheduling guide](https://github.com/lazyman-ian/devq/blob/v2.1.0/docs/scheduling.md)
+for prediction thresholds and sampling limits.
+
 ## 2.0.1 — 2026-12-27
 
 ### Upgrading from 1.x

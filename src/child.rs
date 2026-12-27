@@ -78,6 +78,21 @@ fn command(args: &[String], env: &HashMap<String, String>) -> Command {
         .envs(env);
     c
 }
+// Only conclude ENOENT when every candidate is absent. Permission
+// failures, unusual files, and an unset PATH belong to exec itself.
+pub fn preflight(name: &str) -> Option<i32> {
+    let program = crate::argv::encode(name);
+    let absent = |path: &std::path::Path| {
+        std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
+    let missing = if name.contains('/') {
+        absent(std::path::Path::new(&program))
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?).all(|dir| absent(&dir.join(&program)))
+    };
+    missing.then(|| spawn_error(io::Error::from_raw_os_error(libc::ENOENT)))
+}
+
 fn spawn_error(error: io::Error) -> i32 {
     eprintln!("devq: {error}");
     if error.kind() == io::ErrorKind::NotFound {
@@ -120,6 +135,7 @@ fn measured_wait(
             Ok(None) => {
                 let usage = tree.sample(child.id() as i32);
                 let target = samples.read(crate::monotonic() - start, usage, admission.original());
+                let target = admission.protect_phase(crate::monotonic() - start, target);
                 let old = admission.current();
                 if let Err(e) = admission.update(target) {
                     eprintln!("devq: cannot update reservation: {e}");
@@ -148,6 +164,9 @@ fn measured_wait(
     let held = admission.current();
     samples.account(elapsed, held, held, held);
     samples.finish(details, seconds, elapsed);
+    if tree.retries > 0 {
+        details["scan_stats"]["retries"] = serde_json::json!(tree.retries)
+    }
     Ok(status)
 }
 

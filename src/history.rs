@@ -7,6 +7,12 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 mod logs;
+mod recent;
+pub use recent::recent;
+mod related;
+pub use related::{fallback, related_keys};
+mod startup;
+pub use startup::{cold_start, scope_key};
 mod review;
 #[cfg(test)]
 mod tests;
@@ -121,24 +127,120 @@ fn trace_floor(r: &V) -> Option<f64> {
     if r.get("cpu_seconds_tree").is_some() || r["partial_tree"] != false {
         return None;
     }
+    let duration = r["run_ms"].as_f64()?;
+    let mut total = 0.;
+    for (start, end, rate) in intervals(r)? {
+        total += (end - start) as f64 * rate as f64;
+    }
+    let floor = (total / duration).floor() / 1000.;
+    (floor > number(&r["cpu_cores"]) + 0.001).then_some(floor)
+}
+
+fn intervals(r: &V) -> Option<Vec<(u64, u64, u64)>> {
+    if r["partial_tree"] != false {
+        return None;
+    }
     let trace = r["usage_trace"].as_array()?;
-    if trace.is_empty() || trace.len() > 32 || trace.len() as u64 != r["tree_samples"].as_u64()? {
+    let samples = r["tree_samples"].as_u64()?;
+    if trace.is_empty() || trace.len() > 32 || trace.len() as u64 > samples {
         return None;
     }
     let duration = r["run_ms"].as_f64()?;
     let mut last = 0;
-    let mut total = 0.;
-    for bin in trace {
+    let merged = samples > trace.len() as u64;
+    let totals = r["trace_cpu_ms"].as_array();
+    if merged && totals.is_none_or(|v| v.len() != trace.len()) {
+        return None;
+    }
+    let mut before = 0_u64;
+    let mut bins = Vec::with_capacity(trace.len());
+    for (i, bin) in trace.iter().enumerate() {
         let end = bin[0].as_u64()?;
         let rate = bin[1].as_u64()?;
         if end <= last || end as f64 > duration || rate > 4_096_000 {
             return None;
         }
-        total += (end - last) as f64 * rate as f64;
+        // Never treat a merged peak as an average.
+        let rate = if merged {
+            let t = totals?[i].as_u64()?;
+            let mean = t.checked_sub(before)?.checked_mul(1000)? / (end - last);
+            if mean > 4_096_000 {
+                return None;
+            }
+            before = t;
+            mean
+        } else {
+            rate
+        };
+        bins.push((last, end, rate));
         last = end;
     }
-    let floor = (total / duration).floor() / 1000.;
-    (floor > number(&r["cpu_cores"]) + 0.001).then_some(floor)
+    Some(bins)
+}
+
+// Only learn timing from a complete trace with valid intervals for this exact
+// invocation. Never execute, reorder or split parts of a shell command.
+pub fn refine(forecast: &mut V, rows: &[V], key: &str, kind: &str, cfg: &V) {
+    let last = rows.iter().rev().find(|r| r["profile"] == key);
+    if let Some(row) = last.filter(|r| {
+        forecast["demand_cores"].is_number()
+            && forecast["retry_cores"].is_null()
+            && r["sustained_cores"] == forecast["demand_cores"]
+    }) {
+        forecast["burst_workers"] = row["workers"].clone();
+    }
+    startup::scaling(forecast, rows, key);
+    if matches!(
+        kind,
+        "compound" | "nested-suite" | "git-pre-commit" | "git-pre-push"
+    ) {
+        if let Some(bins) = last.and_then(intervals) {
+            let high = (number(&forecast["cpu_cores"]) + 0.5) * 1000.;
+            let phases: Vec<_> = bins
+                .into_iter()
+                .filter(|&(_, _, rate)| rate as f64 > high)
+                .map(|(start, end, rate)| (start, end, rate.div_ceil(250)))
+                .collect();
+            if !phases.is_empty() {
+                forecast["phases"] = json!(phases)
+            }
+        }
+    }
+    // Short jobs often finish before feedback can return their initial
+    // claims. Require repeated, complete, consistent measurements. Never
+    // lower the padded RSS bound or infer spare workers from siblings.
+    let min = cfg["min_samples"].as_u64().unwrap() as usize;
+    if rows.len() < 2 || rows.len() + 1 != min {
+        return;
+    }
+    let peak = number(&forecast["peak_mib"]);
+    let cpu = number(&forecast["cpu_cores"]);
+    if !rows.iter().all(|r| {
+        r["partial_tree"] == false
+            && r["exit_code"] == 0
+            && r["workers"].as_u64().is_some_and(|w| w > 0)
+            && number(&r["run_ms"]) <= 4000.
+            && number(&r["peak_mib"]) * 2. >= peak
+            && (cpu - number(&r["cpu_cores"])).abs() <= 0.5
+    }) {
+        return;
+    }
+    let exact = rows.iter().all(|r| r["profile"] == key);
+    let cold = cfg["cold_mib"].as_u64().unwrap();
+    let floor = cold
+        .div_ceil(if exact { 4 } else { 2 })
+        .max(128)
+        .max((peak * 2.).ceil() as u64)
+        .min(cold);
+    forecast["cold_floor_mib"] = json!(floor);
+    if exact
+        && rows.iter().all(|r| {
+            r["workers"].as_u64().unwrap() > cpu.ceil().max(1.) as u64
+                && r["sustained_cores"].as_f64().unwrap_or(0.) <= cpu.ceil().max(1.)
+        })
+    {
+        forecast["spare_workers"] = json!(true);
+    }
 }
 
 fn finished(row: &V) -> f64 {
@@ -215,6 +317,8 @@ pub struct Recent {
     pub daily: usize,
     pub shared: bool,
     pub demand: f64,
+    pub retry: bool,
+    pub prior: Vec<V>,
 }
 
 // Only the latest exact invocation can warn about work outside the worker
@@ -239,15 +343,28 @@ fn excess(row: &V, now: f64) -> f64 {
     }
 }
 
-pub fn recent_runs(
+#[cfg(test)]
+fn recent_runs(
     paths: &[PathBuf],
     key: &str,
     cfg: &V,
     previous: Option<&str>,
     family: &str,
 ) -> Recent {
+    scoped_runs(paths, key, cfg, previous, family, None)
+}
+
+pub fn scoped_runs(
+    paths: &[PathBuf],
+    key: &str,
+    cfg: &V,
+    previous: Option<&str>,
+    family: &str,
+    scope: Option<&str>,
+) -> Recent {
     let now = crate::wall();
     let mut keys = vec![key, family];
+    keys.extend(scope);
     if let Some(old) = previous.filter(|&old| !old.is_empty() && old != key) {
         keys.push(old);
     }
@@ -258,15 +375,18 @@ pub fn recent_runs(
         .collect();
     let mut exact = Vec::new();
     let mut related = Vec::new();
+    let mut prior = Vec::new();
     let mut latest = 0.;
     let mut demand = 0.;
+    let mut retry = false;
     let mut select = |r: V| {
-        if !observation(&r, cfg, now) {
+        if r["pressure_test"] == true || !observation(&r, cfg, now) {
             return;
         }
         if r["profile"] == key && finished(&r) >= latest && r["exit_code"].is_i64() {
             latest = finished(&r);
             demand = excess(&r, now);
+            retry = r["exit_code"] != 0;
         }
         if r["exit_code"] != 0 {
             return;
@@ -275,6 +395,8 @@ pub fn recent_runs(
             exact.push(r);
         } else if r["family"] == family {
             related.push(r);
+        } else if scope.is_some_and(|id| r["scope_key"] == id) && r["partial_tree"] == false {
+            prior.push(r);
         }
     };
     saved.into_iter().for_each(&mut select);
@@ -313,9 +435,15 @@ pub fn recent_runs(
         })
         .count();
     Recent {
+        prior: if rows.is_empty() {
+            window(prior, cfg)
+        } else {
+            Vec::new()
+        },
         rows,
         daily: count,
         shared,
+        retry,
         demand,
     }
 }
@@ -373,13 +501,16 @@ pub fn worker_cap(rows: &[V], forecast: &V, cfg: &V) -> Option<usize> {
             return None;
         }
     }
-    (spare >= cfg["min_samples"].as_u64().unwrap()).then_some(demand as usize)
+    (spare >= cfg["min_samples"].as_u64().unwrap() || forecast["spare_workers"] == true)
+        .then_some(demand as usize)
 }
 
 pub fn request_size(forecast: &V, cfg: &V) -> u64 {
     let floor = if forecast["complete"].as_u64().unwrap_or(0) < cfg["min_samples"].as_u64().unwrap()
     {
-        cfg["cold_mib"].as_u64().unwrap()
+        forecast["cold_floor_mib"]
+            .as_u64()
+            .unwrap_or_else(|| cfg["cold_mib"].as_u64().unwrap())
     } else {
         128
     };

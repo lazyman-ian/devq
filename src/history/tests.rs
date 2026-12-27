@@ -523,3 +523,253 @@ fn excess_demand_is_exact_temporary_and_separate_from_successes() {
     assert_eq!(fetch().demand, 2.5);
     assert_eq!(predict(&fetch().rows, &cfg, None)["cpu_cores"], 0.5);
 }
+
+#[test]
+fn stable_short_runs_reduce_startup_cost_without_hiding_saturation() {
+    let cfg = policy();
+    let key = "a".repeat(64);
+    let mut r = run(1000.);
+    r["workers"] = json!(4);
+    let mut b = run(1001.);
+    b["workers"] = json!(3);
+    let plan = |rows: &[V]| {
+        let mut f = predict(rows, &cfg, Some(&key));
+        refine(&mut f, rows, &key, "other", &cfg);
+        (request_size(&f, &cfg), worker_cap(rows, &f, &cfg))
+    };
+    assert_eq!(plan(&[r.clone(), b.clone()]), (1024, Some(1)));
+    b["workers"] = json!(1);
+    assert_eq!(plan(&[r.clone(), b.clone()]), (1024, None));
+    b["profile"] = json!("b".repeat(64));
+    b["workers"] = json!(4);
+    assert_eq!(plan(&[r.clone(), b.clone()]), (2048, None));
+    for (name, value) in [
+        ("peak_mib", json!(1500)),
+        ("partial_tree", json!(true)),
+        ("run_ms", json!(5100)),
+        ("exit_code", json!(1)),
+        ("cpu_cores", json!(2.1)),
+    ] {
+        let mut other = b.clone();
+        other[name] = value;
+        assert_eq!(plan(&[r.clone(), other]), (4096, None));
+    }
+}
+
+#[test]
+fn only_exact_unmerged_complete_intervals_can_protect_a_phase() {
+    let cfg = policy();
+    let key = "a".repeat(64);
+    let mut r = run(1000.);
+    r["usage_trace"] = json!([[500, 200, 100], [1500, 3125, 200]]);
+    r["tree_samples"] = json!(2);
+    let phases = |r: V| {
+        let rows = [r];
+        let mut f = predict(&rows, &cfg, None);
+        refine(&mut f, &rows, &key, "compound", &cfg);
+        f["phases"].clone()
+    };
+    assert_eq!(phases(r.clone()), json!([[500, 1500, 13]]));
+    for (name, value) in [
+        ("profile", json!("other")),
+        ("tree_samples", json!(40)),
+        ("partial_tree", json!(true)),
+        ("run_ms", json!(1000)),
+    ] {
+        let mut other = r.clone();
+        other[name] = value;
+        assert!(phases(other).is_null());
+    }
+}
+
+#[test]
+fn cold_prior_is_scoped_bounded_and_survives_daily_compaction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("timings.jsonl")];
+    let cfg = policy();
+    let now = crate::wall();
+    let digest = |path: &str, args: &[&str]| {
+        scope_key(
+            Path::new(path),
+            &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "suite",
+            "jest",
+        )
+    };
+    let scope = digest("/a", &["pnpm", "exec", "jest", "--config=a"]).unwrap();
+    assert_eq!(digest("/a", &["jest", "--config=b"]), Some(scope.clone()));
+    assert_ne!(digest("/b", &["jest"]), Some(scope.clone()));
+    assert!(digest("/a", &["jest", "--cwd", "elsewhere"]).is_none());
+    assert!(digest("/a", &["bash", "-c", "opaque"]).is_none());
+    let key = "d".repeat(64);
+    let fetch = || scoped_runs(&paths, &key, &cfg, None, "f:new", Some(&scope));
+    let mut f = json!({"samples":0});
+    for i in 0..3 {
+        let mut r = run(now + i as f64);
+        r["profile"] = json!(format!("{i:064x}"));
+        r["scope_key"] = json!(scope);
+        record(&paths, &r);
+    }
+    assert!(fetch().rows.is_empty());
+    assert!(cold_start(&mut f, &fetch().prior, &cfg));
+    assert_eq!(request_size(&f, &cfg), 1024);
+    assert_eq!(f["samples"], 0);
+    review::review_at(&paths, &cfg, now)?;
+    fs::write(&paths[0], [])?;
+    let mut prior = fetch().prior;
+    assert_eq!(prior.len(), 3);
+    prior[0]["peak_mib"] = json!(12008);
+    assert!(cold_start(&mut f, &prior, &cfg));
+    assert_eq!(request_size(&f, &cfg), 8192);
+    prior[0]["partial_tree"] = json!(true);
+    assert!(!cold_start(&mut f, &prior, &cfg));
+    Ok(())
+}
+
+#[test]
+fn merged_nested_phases_require_boundary_counters_and_ignore_peaks() {
+    let mut r = run(1000.);
+    r["tree_samples"] = json!(40);
+    r["usage_trace"] = json!([[1000, 12000, 200], [2000, 13000, 300]]);
+    r["trace_cpu_ms"] = json!([200, 3200]);
+    let mut f = json!({"cpu_cores":1.6});
+    refine(
+        &mut f,
+        &[r.clone()],
+        &"a".repeat(64),
+        "nested-suite",
+        &policy(),
+    );
+    assert_eq!(f["phases"], json!([[1000, 2000, 12]]));
+    r["trace_cpu_ms"] = json!([200, 100]);
+    assert!(intervals(&r).is_none());
+}
+
+#[test]
+fn worker_response_distinguishes_scaling_and_native_threads() {
+    let key = "a".repeat(64);
+    let plan = |rates: [f64; 3]| {
+        let mut rows = Vec::new();
+        for (n, rate) in [1, 5, 5].into_iter().zip(rates) {
+            let mut row = run(1000.);
+            row["workers"] = json!(n);
+            row["cpu_cores"] = json!(rate);
+            rows.push(row);
+        }
+        let mut f = predict(&rows, &policy(), None);
+        refine(&mut f, &rows, &key, "suite", &policy());
+        f
+    };
+    let flat = plan([12.2, 12.54, 11.56]);
+    assert_eq!(flat["observed_worker_limit"], 1);
+    assert_eq!(crate::scheduler::pool::startup_range(&flat), (13, 13));
+    let elastic = plan([0.9, 4.7, 4.8]);
+    assert_eq!(elastic["scaled_workers"], 1);
+    assert_eq!(crate::scheduler::pool::startup_range(&elastic), (5, 1));
+}
+
+#[test]
+fn worktrees_share_only_matching_operations_and_use_bounded_priors() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let now = crate::wall();
+    let cfg = policy();
+    let paths = vec![root.join("jobs")];
+    let main = root.join("main");
+    let other = root.join("other");
+    fs::create_dir_all(main.join(".git/worktrees/other"))?;
+    fs::create_dir_all(other.join("app"))?;
+    fs::create_dir_all(main.join("app"))?;
+    fs::write(other.join(".git"), "gitdir: ../main/.git/worktrees/other\n")?;
+    let keys = |dir: &Path, op: &str| {
+        related_keys(
+            dir,
+            &["go".into(), op.into(), "./...".into()],
+            "project",
+            "go",
+        )
+    };
+    let a = keys(&main.join("app"), "test");
+    let b = keys(&other.join("app"), "test");
+    assert!(a["repo_key"].is_string());
+    assert_eq!(a, b);
+    assert_ne!(a["repo_key"], keys(&other, "test")["repo_key"]);
+    assert_ne!(a["tool_key"], keys(&other, "build")["tool_key"]);
+    assert_ne!(a["repo_key"], keys(&other.join("app"), "build")["repo_key"]);
+    let score = |keys: &V| {
+        let mut f = json!({"samples":0});
+        fallback(&paths, &cfg, keys, "go", "project", &mut f);
+        f
+    };
+    for i in 0..5 {
+        let mut r = run(now + i as f64);
+        r["profile"] = json!(format!("{i:064x}"));
+        r["repo_key"] = a["repo_key"].clone();
+        r["tool_key"] = a["tool_key"].clone();
+        r["workers"] = json!(2);
+        r["cpu_cores"] = json!(5.5);
+        record(&paths, &r);
+        if i == 1 {
+            assert_eq!(request_size(&score(&b), &cfg), 4096)
+        }
+    }
+    assert_eq!(score(&b)["prior_source"], "repository");
+    assert_eq!(score(&b)["demand_cores"], 5.5);
+    assert_eq!(request_size(&score(&b), &cfg), 2048);
+    let outside = keys(root, "test");
+    assert_eq!(request_size(&score(&outside), &cfg), 3072);
+    assert!(score(&outside)["demand_cores"].is_null());
+    review::review_at(&paths, &cfg, now)?;
+    fs::write(&paths[0], [])?;
+    assert_eq!(score(&b)["prior_samples"], 5);
+    assert_eq!(score(&outside)["prior_source"], "tool");
+    Ok(())
+}
+
+#[test]
+fn recent_view_counts_only_finished_starts_and_separates_busy_time() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let paths = vec![temp.path().join("primary"), temp.path().join("fallback")];
+    let now = crate::wall();
+    let mut r = run(now);
+    r["busy_empty_checks"] = json!(6);
+    r["quiet_ms"] = json!(31001);
+    r["pressure_ms"] = json!(345000);
+    r["exclusive_ms"] = json!(4000);
+    r["backfill"] = json!(true);
+    record(&paths, &r);
+    record(&paths, &run(now - 4000.));
+    r["run_ms"] = V::Null;
+    record(&paths[1..], &r);
+    let view = recent(&paths, now);
+    assert_eq!(view["started"]["count"], 1);
+    assert_eq!(view["started"]["p95_ms"], 350000);
+    assert_eq!(view["unstarted"], 1);
+    assert_eq!(view["pressure_ms"], 345000);
+    assert_eq!(view["lock_ms"], 4000);
+    assert_eq!(view["busy_empty_jobs"], 1);
+    assert_eq!(view["backfills"], 1);
+    assert_eq!(view["quiet_jobs"], 1);
+    Ok(())
+}
+
+#[test]
+fn excess_cpu_is_independent_of_supported_worker_memory_limit() {
+    let cfg = policy();
+    let key = "a".repeat(64);
+    let mut rows = vec![run(1000.), run(2000.), run(3000.)];
+    for r in &mut rows {
+        r["workers"] = json!(6);
+        r["cpu_cores"] = json!(4.5)
+    }
+    let mut f = predict(&rows, &cfg, None);
+    refine(&mut f, &rows, &key, "suite", &cfg);
+    assert_eq!(f["memory_workers"], 6);
+    rows[0]["sustained_cores"] = json!(10.);
+    rows[1]["sustained_cores"] = json!(9.);
+    let mut f = predict(&rows, &cfg, None);
+    refine(&mut f, &rows, &key, "suite", &cfg);
+    assert_eq!(f["demand_cores"], 9.);
+    assert!(f["memory_workers"].is_null());
+    assert!(f["scaled_workers"].is_null());
+}

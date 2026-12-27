@@ -4,11 +4,12 @@ pub(crate) mod controller;
 mod locks;
 pub mod pool;
 mod resources;
+mod waiters;
 
 use crate::{check_cancel, host, monotonic};
 use anyhow::Result;
 pub use locks::notify_release;
-use locks::{admission_gate, flock, lock_resource, pause, slot_paths, ReleaseEvents};
+use locks::{admission_gate, flock, pause, slot_paths, ReleaseEvents};
 use resources::admission_sample;
 use serde_json::{json, Value as V};
 use std::{fs::File, path::Path};
@@ -22,6 +23,8 @@ struct Slot {
     owner: File,
     base: std::path::PathBuf,
     start: f64,
+    pressure_test: bool,
+    phases: Vec<(u64, u64, usize)>,
     original: Claim,
     current: Claim,
     number: usize,
@@ -34,6 +37,7 @@ pub struct Admission {
     _exclusive: Vec<File>,
 }
 struct Request<'a> {
+    since: f64,
     base: &'a Path,
     workers: usize,
     policy: &'a V,
@@ -56,21 +60,23 @@ pub fn admit(
 ) -> Result<Admission> {
     check_cancel()?;
     let arrival = host::cpu_ticks().map(|ticks| (monotonic(), ticks));
-    let mut held = Vec::new();
-    for name in exclusive_names {
-        let result = lock_resource(base, name, &mut held);
-        details["exclusive_ms"] = json!(((monotonic() - queued) * 1000.).round_ties_even() as u64);
-        result?;
+    let mut resources = locks::Resources::new(base, exclusive_names);
+    if !exclusive_names.is_empty() {
+        details["exclusive_ms"] = json!(0);
+        details["lock_scopes"] = json!(exclusive_names
+            .iter()
+            .map(|s| crate::commands::lock_scope(s))
+            .collect::<Vec<_>>());
     }
-    held.reverse();
     let mut job = Request {
+        since: queued,
         base,
         workers,
         policy,
         plan,
         details,
     };
-    let slot = pool::admit(&mut job, arrival)?;
+    let (slot, held) = pool::admit(&mut job, arrival, &mut resources)?;
     check_cancel()?;
     Ok(Admission {
         slot: slot.number,
