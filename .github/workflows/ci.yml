@@ -38,14 +38,32 @@ jobs:
         with:
           python-version: '3.13'
       - name: Select stable Rust
+        id: rust
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
           rustc --version --verbose
           cargo --version
+          echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo dependencies for branch and PR checks
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: cargo-v1-${{ matrix.target }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
       - name: Run formatting, Clippy, unit and process tests
-        run: ./scripts/check.sh
+        id: checks
+        run: |
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+          ./scripts/check.sh
       - name: Package and smoke-test a clean installation
+        id: package
         run: ./scripts/package.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -54,3 +72,25 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+      - name: Summarize verification
+        if: always()
+        env:
+          TARGET: ${{ matrix.target }}
+          STARTED: ${{ steps.checks.outputs.started }}
+          CHECKS: ${{ steps.checks.outcome }}
+          PACKAGE: ${{ steps.package.outcome }}
+        run: |
+          {
+            echo "### $TARGET"
+            echo "| Stage | Result |"
+            echo "| --- | --- |"
+            echo "| Formatting, Clippy, unit and process tests | $CHECKS |"
+            echo "| Package and clean install | $PACKAGE |"
+            if [[ -n "$STARTED" ]]; then
+              echo "| Elapsed since checks started | $(( $(date +%s) - STARTED )) s |"
+            fi
+            if [[ "$PACKAGE" == success ]]; then
+              echo
+              du -h dist/devq-*-"$TARGET".tar.gz
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
