@@ -72,6 +72,44 @@ fn text(v: &V) -> String {
         _ => v.to_string(),
     }
 }
+
+fn coverage(window: &V) -> &'static str {
+    if window["limited"] == true {
+        " (partial)"
+    } else {
+        ""
+    }
+}
+
+fn wait_details(window: &V, buf: &mut String) {
+    let reasons = &window["unstarted_reasons"];
+    for group in ["started", "unstarted"] {
+        let parts = &window["waits"][group];
+        if !parts.is_object() {
+            continue; // Existing daily snapshots may predate the breakdown.
+        }
+        if group == "unstarted" {
+            if !reasons
+                .as_object()
+                .is_some_and(|m| m.values().any(|v| v.as_u64().is_some_and(|n| n > 0)))
+            {
+                continue;
+            }
+            *buf += &format!(
+                "\n  Unstarted   preflight {}   interrupted {}   timeout {}   other {}",
+                reasons["preflight"], reasons["interrupted"], reasons["timeout"], reasons["other"]
+            );
+        }
+        let partial = if parts["partial"] == true {
+            " (partial attribution)"
+        } else {
+            ""
+        };
+        *buf += &format!("\n  {group} waits{partial}   lock {}ms   pressure {}ms   memory {}ms (swap {}ms)   fairness {}ms",
+            text(&parts["lock_ms"]), text(&parts["pressure_ms"]), text(&parts["memory_ms"]), text(&parts["swap_ms"]), text(&parts["fairness_ms"]));
+    }
+}
+
 fn human(v: &V) -> String {
     let lock = |key: &str| match v[key].as_bool() {
         Some(true) => "busy",
@@ -116,11 +154,13 @@ fn human(v: &V) -> String {
                 head["wait_ms"],
                 text(&head["reason"]),
                 head["required_cores"],
-                head["room_cores"],
+                text(&head["room_cores"]),
                 head["request_mib"],
                 text(&head["room_mib"])
             );
         }
+    } else {
+        buf += "\nPool waiters  ?";
     }
     if let Some(stamp) = v["timestamp"].as_f64() {
         use chrono::TimeZone;
@@ -143,25 +183,29 @@ fn human(v: &V) -> String {
     }
     let fresh = &v["recent_hour"];
     if let Some(n) = fresh["started"]["count"].as_u64() {
-        let qualifier = if fresh["limited"] == true {
-            " (partial)"
-        } else {
-            ""
-        };
+        let qualifier = coverage(fresh);
         let ms = |n: &V| {
             n.as_u64()
                 .map_or_else(|| "—".to_string(), |x| format!("{x}ms"))
         };
-        buf+=&format!("\nLast hour{qualifier}  started {n}   wait P95 {}   max {}   lock {}   pressure {}   fairness {}   quiet {}",
-          ms(&fresh["started"]["p95_ms"]),ms(&fresh["max_ms"]),ms(&fresh["lock_ms"]),ms(&fresh["pressure_ms"]),ms(&fresh["fairness_ms"]),fresh["quiet_jobs"]);
+        buf += &format!(
+            "\nLast hour{qualifier}  started {n}   wait P95 {}   max {}   quiet {}",
+            ms(&fresh["started"]["p95_ms"]),
+            ms(&fresh["max_ms"]),
+            fresh["quiet_jobs"]
+        );
+        wait_details(fresh, &mut buf);
     }
     let report = &v["latest_review"];
     let last = &report["last_24h"]["pool"];
-    if let (Some(n), Some(wait)) = (last["count"].as_u64(), last["p95_ms"].as_f64()) {
+    if let Some(n) = last["count"].as_u64() {
+        let wait = last["p95_ms"]
+            .as_f64()
+            .map_or_else(|| "—".to_owned(), |ms| format!("{}s", ms / 1000.));
         buf += &format!(
-            "\nReview {}   prior 24h wait P95   pool {}s (n={n})",
+            "\nReview {}{}   prior 24h wait P95   pool {wait} (n={n})",
             text(&report["date"]),
-            wait / 1000.
+            coverage(&report["last_24h"])
         );
     }
     for category in ["started", "started_after_locks", "unstarted"] {
@@ -173,6 +217,7 @@ fn human(v: &V) -> String {
             buf += &format!("   {category} {p95} (n={n})");
         }
     }
+    wait_details(&report["last_24h"], &mut buf);
     buf
 }
 struct Reading {
@@ -272,6 +317,9 @@ pub fn decision(v: &V, human: bool) -> Result<i32> {
     if !v["worker_ceiling"].is_null() {
         line += &format!("   workers ≤{}", v["worker_ceiling"])
     }
+    if let Some(ms) = v["max_wait_ms"].as_u64() {
+        line += &format!("   max wait {ms}ms")
+    }
     if let Some(names) = v["plugins"].as_array().filter(|names| !names.is_empty()) {
         line += &format!(
             "\nPlugins  {}",
@@ -323,6 +371,30 @@ pub fn decision(v: &V, human: bool) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_missing_snapshot_does_not_look_like_an_empty_queue() {
+        let busy_gate = json!({"waiting":null,"pool":{"busy":null},"admitting":true});
+        assert!(human(&busy_gate).contains("Pool waiters  ?"));
+        assert!(human(&json!({"waiting":{"count":0}})).contains("Pool waiters  0"));
+    }
+
+    #[test]
+    fn both_windows_label_partial_waits_and_unstarted_outcomes() {
+        let reasons = json!({"preflight":1,"interrupted":2,"timeout":3,"other":0});
+        let window = json!({"limited":true,"started":{"count":1,"p95_ms":120},
+            "pool":{"count":7,"p95_ms":120},
+            "waits":{"started":{"memory_ms":110,"swap_ms":25,"partial":true},"unstarted":{}},
+            "unstarted_reasons":reasons});
+        let report = human(
+            &json!({"recent_hour":window,"latest_review":{"date":"2026-11-30","last_24h":window}}),
+        );
+        assert_eq!(report.matches("(partial)").count(), 2);
+        assert_eq!(report.matches("memory 110ms (swap 25ms)").count(), 2);
+        assert_eq!(report.matches("preflight 1").count(), 2);
+        assert_eq!(report.matches("interrupted 2").count(), 2);
+        assert_eq!(report.matches("timeout 3").count(), 2);
+    }
+
     #[test]
     fn pooled_status_does_not_mix_prior_lane_percentiles() {
         let d = tempfile::tempdir().unwrap();

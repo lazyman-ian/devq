@@ -1,4 +1,4 @@
-use crate::{check_cancel, host, monotonic};
+use crate::{host, monotonic};
 use anyhow::Result;
 use serde_json::Value as V;
 use std::{fs::File, io, os::unix::fs::FileExt};
@@ -54,6 +54,7 @@ pub(super) fn admission_sample(
     gate: &File,
     previous: Option<Point>,
     cores: usize,
+    wait: super::Wait,
 ) -> Result<(Option<Ticks>, V)> {
     let now = monotonic();
     let mut points = baselines(gate, now);
@@ -76,11 +77,16 @@ pub(super) fn admission_sample(
         if remaining > 0.0
             && !(cfg!(feature = "fixtures") && std::env::var_os("DEVQ_FIXTURE_HOST").is_some())
         {
-            super::pause(remaining)?;
+            super::pause(wait.bound(remaining))?;
+            wait.check()?;
         }
     }
-    let (after, metrics) = host::sample(baseline.map(|p| p.1));
-    check_cancel()?;
+    wait.check()?;
+    let (after, metrics) = host::sample(baseline.map(|p| p.1), || {
+        super::pause(wait.bound(0.25))?;
+        wait.check()
+    })?;
+    wait.check()?;
     if let Some(ticks) = after {
         let stamp = monotonic();
         if points.last().is_none_or(|p| stamp - p.0 >= window) {
@@ -131,6 +137,16 @@ pub(super) fn swap_hold(gate: &File, total: u64, now: f64, cfg: &V) -> io::Resul
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn expired_admission_cannot_use_an_already_warm_cpu_sample() -> Result<()> {
+        let gate = tempfile::tempfile()?;
+        let now = monotonic();
+        let wait = super::super::Wait::new(now - 1., Some(100));
+        let result = admission_sample(&gate, Some((now - 0.2, [0; 4])), 8, wait);
+        assert!(result.is_err_and(|e| e.is::<super::super::QueueTimeout>()));
+        Ok(())
+    }
+
     fn cfg() -> V {
         json!({"swap_hold_seconds":10, "swap_burst_mib":128})
     }

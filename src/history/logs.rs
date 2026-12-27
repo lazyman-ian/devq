@@ -1,4 +1,5 @@
 use memchr::{memchr, memmem::Finder, memrchr};
+use serde::de::DeserializeOwned;
 use serde_json::Value as V;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -44,7 +45,10 @@ pub fn record(paths: &[PathBuf], row: &V) {
 
 // CPython permits NaN and Infinity as unquoted numbers. Keep the wait statistics
 // when another field contains one, but never treat such a value as a measurement.
-fn legacy_nonfinite(line: &[u8]) -> Option<V> {
+pub(super) fn parse<T: DeserializeOwned>(line: &[u8]) -> Option<T> {
+    if let Ok(row) = serde_json::from_slice(line) {
+        return Some(row);
+    }
     let mut fixed = Vec::with_capacity(line.len());
     let mut start = 0;
     let mut i = 0;
@@ -84,28 +88,25 @@ fn legacy_nonfinite(line: &[u8]) -> Option<V> {
     serde_json::from_slice(&fixed).ok()
 }
 
-fn decode(line: &[u8], visit: &mut impl FnMut(V)) {
-    let Some(mut row) = serde_json::from_slice::<V>(line)
-        .ok()
-        .or_else(|| legacy_nonfinite(line))
-    else {
-        return;
+fn decode(line: &[u8], visit: &mut impl FnMut(V)) -> bool {
+    let Some(V::Object(mut map)) = parse(line) else {
+        return line.trim_ascii().is_empty();
     };
-    if let Some(map) = row.as_object_mut() {
-        map.entry("partial_tree").or_insert(V::Bool(true));
-        visit(row);
-    }
+    map.entry("partial_tree").or_insert(V::Bool(true));
+    visit(V::Object(map));
+    true
 }
 
-fn scan(file: File, needles: &[Finder<'_>], visit: &mut impl FnMut(V)) -> io::Result<()> {
+fn scan(file: File, needles: &[Finder<'_>], visit: &mut impl FnMut(V)) -> io::Result<bool> {
     let mut reader = BufReader::with_capacity(BLOCK, file);
     let mut buf = Vec::with_capacity(BLOCK);
     if needles.is_empty() {
+        let mut complete = true;
         while reader.read_until(b'\n', &mut buf)? > 0 {
-            decode(&buf, visit);
+            complete &= decode(&buf, visit);
             buf.clear();
         }
-        return Ok(());
+        return Ok(complete);
     }
 
     let len = reader.get_ref().metadata()?.len();
@@ -116,7 +117,7 @@ fn scan(file: File, needles: &[Finder<'_>], visit: &mut impl FnMut(V)) -> io::Re
     loop {
         buf.clear();
         if reader.by_ref().take(BLOCK as u64).read_to_end(&mut buf)? == 0 {
-            return Ok(());
+            return Ok(true);
         }
         if !buf.ends_with(b"\n") {
             reader.read_until(b'\n', &mut buf)?;
@@ -145,24 +146,29 @@ fn scan(file: File, needles: &[Finder<'_>], visit: &mut impl FnMut(V)) -> io::Re
     }
 }
 
+// On a full scan, report whether all nonempty lines decoded. Forecast
+// lookups only visit matching keys and never use the coverage result.
 pub(super) fn visit_rows(
     paths: &[PathBuf],
     keys: &[&str],
     mut visit: impl FnMut(V),
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let needles: Vec<_> = keys.iter().map(|s| Finder::new(s.as_bytes())).collect();
+    let mut complete = true;
     for path in paths {
         let read = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .and_then(|f| scan(f, &needles, &mut visit));
-        if let Err(err) = read {
+        match read {
+            Ok(ok) => complete &= ok,
             // A daily review must not replace a valid snapshot with a partial scan.
-            if err.kind() != io::ErrorKind::NotFound && keys.is_empty() {
+            Err(err) if err.kind() != io::ErrorKind::NotFound && keys.is_empty() => {
                 return Err(err);
             }
+            Err(_) => {}
         }
     }
-    Ok(())
+    Ok(complete)
 }

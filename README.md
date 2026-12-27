@@ -65,9 +65,15 @@ publishing outside the queue. Commands started without devq use no slots.
 | `devq --explain -- cargo test` | Get a machine-readable decision without running the command |
 | `devq --exclusive -- ./reset-simulator.sh` | Request exclusive access to the machine-wide shared resource |
 | `devq --single -- ./quick-check` | Request one worker for a short independent helper |
+| `devq --max-wait 30s -- cargo test` | Allow up to 30 seconds for admission. The test can run longer |
 | `devq plugins` | List enabled and disabled local plugins |
 | `devq --show-policy` | Show active settings, sensors and local paths |
 | `devq --hook` | Evaluate a PreToolUse JSON event from stdin |
+
+Waiting messages on stderr identify the lock or compare requested and
+available resources. A [queue timeout](docs/scheduling.md#limit-queue-time)
+returns 124 with “command not started”. A child can also return 124, so
+check the diagnostic before retrying. By default the queue has no deadline.
 
 ## Debug mobile apps
 

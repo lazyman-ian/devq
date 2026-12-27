@@ -2,6 +2,27 @@
 
 运行 `devq why -- cargo test` 查看并发上限和互斥资源。用 `devq status --watch` 观察正在运行和等待的任务。
 
+## 限制排队时间 {#limit-queue-time}
+
+```sh
+devq why --max-wait 30s -- cargo test
+devq --max-wait 30s -- cargo test
+```
+
+默认不限时。使用正整数并带单位，如 `250ms`、`30s` 或 `2m`。选项写在命令之前，可以放在 `--single` 或 `--exclusive` 的任意一侧。预览以毫秒显示上限。直接执行或继承上级名额的命令无需重新排队。
+
+命令分类结束后，从入队开始计时。预检、资源锁、准入锁、采样和资源池重试共用一个截止时间，Mac 休眠期间不计时。只有在截止前通过准入锁内的最后检查才可执行。获准后运行时间不限，保留子进程退出码。初始化和结果输出也可能占用额外时间。
+
+标准错误流会提示锁的范围或等待原因、已等时长、CPU 与内存需求及余量。`?` 表示缺少读数。可用 Ctrl-C 中断等待。到期未获得名额时，devq 提示 `queue timeout, command not started`，返回 124，此后也不会启动该命令。计时记录含 `queue_timeout: true`，`run_ms` 为空。子进程自身也可能返回 124，重试前先确认提示和计时记录。
+
+## 查看等待统计 {#read-wait-totals}
+
+`recent_hour` 和日报的 `last_24h` 都按任务结束时间统计。新记录使用实际结束时间 `finished_at`，这样跨越休眠的任务也会落在正确的窗口。旧记录用入队时间加上等待和运行时长推算。实时窗口覆盖资源池任务，每份日志最多读取末尾 256 KiB。日报还兼容旧版 light 和 heavy 记录。
+
+- `waits.started` 和 `waits.unstarted` 分别统计资源锁、准入锁、采样、压力、内存、公平调度和未细分时间。`memory_ms` 已经包含换页等待 `swap_ms`，无需重复相加。
+- `unstarted_reasons` 区分预检失败、中断、超时和其他未启动原因。创建子进程失败归入其他未启动原因。即使退出码相同，已运行但失败的任务仍计入已启动。实时窗口保留 `unstarted` 数量，另用 `unstarted_wait` 提供等待分位数。
+- `limited` 提示日志损坏或尾部记录覆盖不足。分组的 `partial` 表示归因不完整，例如存在早于 `wait_version: 1` 的旧记录。已有日报在下次按日刷新时加入新字段。
+
 ## 并发上限 {#worker-limits}
 
 直接运行 Cargo 构建和测试时，devq 会收紧 `-j`、`--jobs` 指定的正整数，保留特殊值和 `--` 后的参数。上级进程已提供 jobserver 时不再设置 `CARGO_BUILD_JOBS` 默认值。对于 Gradle、pytest-xdist、Make、Ninja、CMake 构建和 CTest，只收紧显式正整数，保留自动值和项目默认设置。脚本内部仍可能覆盖环境提示。
