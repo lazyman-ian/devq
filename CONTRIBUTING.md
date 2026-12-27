@@ -32,7 +32,9 @@ Visit `http://127.0.0.1:8080/devq/` for the site and `/review.html` for
 the translation worksheet. Review the English diff, edit the Chinese
 Markdown, save it to the indicated source path and commit it through the PR.
 Explain any translation that can stay unchanged. The worksheet stays out
-of the published website.
+of the published website. On browsers with the Translator API, the optional
+local translation button translates added lines for reference. It may
+download a language pack and never overwrites the Chinese source.
 
 The manual CI workflow offers a macOS 26 trial for both architectures.
 Check the runner wait, cache, test and package timings in the job summary.
