@@ -23,7 +23,8 @@ concurrency:
 
 jobs:
   macos:
-    name: macOS / ${{ matrix.target }}
+    # A manual trial can run on the PR head. Keep its results distinct from required checks.
+    name: ${{ inputs.trial && 'macOS 26 trial' || 'macOS' }} / ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
@@ -108,7 +109,7 @@ jobs:
               echo "| Packaging time | $(( PACK_END - PACK_START )) s |"
             fi
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" |
-              jq -r --arg suffix "macOS / $TARGET" '.jobs[] | select(.name | endswith($suffix)) |
+              jq -r --arg suffix " / $TARGET" '.jobs[] | select(.name | endswith($suffix)) |
                 "| Runner wait | \((.started_at|fromdateiso8601)-(.created_at|fromdateiso8601)) s |"' ||
               echo "| Runner wait | unavailable |"
             echo "| Formatting, Clippy, unit and process tests | $CHECKS |"
