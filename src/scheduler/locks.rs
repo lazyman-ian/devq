@@ -111,7 +111,7 @@ pub(super) fn wait_lock(file: &File, mode: i32, wait: super::Wait) -> Result<()>
 }
 
 #[cfg(test)]
-pub(super) fn try_lock(path: &Path) -> Result<Option<File>> {
+pub(crate) fn try_lock(path: &Path) -> Result<Option<File>> {
     let file = open_lock(path, false).context("open worker slot")?;
     Ok(flock(&file, false)?.then_some(file))
 }
@@ -123,7 +123,15 @@ struct Resource<'a> {
     name: &'a str,
     mode: i32,
 }
-pub(super) struct Resources<'a> {
+pub(super) struct Held {
+    // Record the end immediately before the descriptor releases its flock.
+    _interval: super::contention::Interval,
+    _file: File,
+}
+
+pub struct Resources<'a> {
+    pub(super) names: &'a [String],
+    pub recorder: super::contention::Recorder,
     base: &'a Path,
     locks: Vec<Resource<'a>>,
 }
@@ -142,7 +150,7 @@ impl Scopes {
     }
 }
 impl<'a> Resources<'a> {
-    pub fn scopes(&self) -> Scopes {
+    pub(super) fn scopes(&self) -> Scopes {
         let mut scopes = Scopes::default();
         for item in &self.locks {
             if item.name == commands::MACHINE {
@@ -180,15 +188,20 @@ impl<'a> Resources<'a> {
                 });
             }
         }
-        Self { base, locks }
+        Self {
+            base,
+            locks,
+            names,
+            recorder: Default::default(),
+        }
     }
 
-    pub fn take(
+    pub(super) fn take(
         &mut self,
         details: &mut serde_json::Value,
         registration: &mut super::waiters::Registration,
         wait: super::Wait,
-    ) -> Result<Vec<File>> {
+    ) -> Result<Vec<Held>> {
         let mut held = Vec::with_capacity(self.locks.len());
         let mut first = None;
         'retry: loop {
@@ -212,6 +225,14 @@ impl<'a> Resources<'a> {
                     }
                     Err(e) => return Err(e).context("open resource lock"),
                 };
+                let trace = |waiting| {
+                    self.recorder
+                        .start(self.base, item.name, item.mode == libc::LOCK_SH, waiting)
+                };
+                let hold = |file| Held {
+                    _interval: trace(false),
+                    _file: file,
+                };
                 if !acquire(&file, item.mode, false)? {
                     held.clear();
                     registration.withdraw();
@@ -222,7 +243,9 @@ impl<'a> Resources<'a> {
                         wait.elapsed_ms()
                     );
                     let start = super::monotonic();
+                    let interval = trace(true);
                     let result = wait_lock(&file, item.mode, wait);
+                    drop(interval);
                     let dt = ((super::monotonic() - start) * 1000.).round() as u64;
                     let total = details["exclusive_ms"].as_u64().unwrap_or_default();
                     details["exclusive_ms"] = serde_json::json!(total.saturating_add(dt));
@@ -230,11 +253,11 @@ impl<'a> Resources<'a> {
                     *entry =
                         serde_json::json!(entry.as_u64().unwrap_or_default().saturating_add(dt));
                     result?;
-                    held.push(file);
+                    held.push(hold(file));
                     first = Some(index);
                     continue 'retry;
                 }
-                held.push(file);
+                held.push(hold(file));
             }
             held.reverse();
             return Ok(held);
@@ -287,6 +310,43 @@ pub(super) fn pause(seconds: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_wait_then_hold_for_a_shared_request() -> Result<()> {
+        let _guard = crate::child::TEST_PROCESS_FDS.read().unwrap();
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("queue");
+        let machine = base.with_file_name(commands::MACHINE);
+        let owner = try_lock(&machine)?.unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(owner);
+        });
+        let names = [commands::BROWSER.to_owned()];
+        let mut request = Resources::new(&base, &names);
+        let mut details = serde_json::json!({});
+        let held = request.take(
+            &mut details,
+            &mut super::super::waiters::Registration {
+                base: &base,
+                waiting: false,
+            },
+            super::super::Wait::new(super::super::monotonic(), Some(2000)),
+        )?;
+        release.join().unwrap();
+        assert!(try_lock(&machine)?.is_none());
+        drop(held);
+        request.recorder.finish(&mut details);
+        let spans = details["lock_trace"]["spans"].as_array().unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0]["waiting"], true);
+        assert_eq!(spans[1]["waiting"], false);
+        assert_eq!(spans[0]["key"], spans[1]["key"]);
+        assert!(spans
+            .iter()
+            .all(|s| s["scope"] == "machine" && s["shared"] == true));
+        Ok(())
+    }
 
     #[test]
     fn priorities_distinguish_shared_machine_and_project_owners() {

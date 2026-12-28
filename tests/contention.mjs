@@ -80,6 +80,33 @@ function fixture(t) {
   }
 }
 
+test('a timed-out request can be matched only after the holder reports', async t => {
+  const q = fixture(t)
+  const owner = q.launch(held('owner'), exclusive)
+  await q.ready('owner')
+  const waiter = q.launch(pending, { options: ['--exclusive', '--max-wait=250ms'] })
+  await waiter.until('waiting for machine lock')
+  const timedOut = await q.expired(waiter)
+  const unknown = q.status().recent_hour.lock_contention
+  assert.equal(unknown.unknown_spans, 1)
+  assert.deepEqual(unknown.top, [])
+  await q.release([owner, 'owner'])
+  const heldTrace = q.last().lock_trace
+  const conflicts = q.status().recent_hour.lock_contention
+  assert.deepEqual(conflicts, q.review().lock_contention)
+  assert.equal(conflicts.matched_spans, 1)
+  assert.equal(conflicts.unknown_spans, 0)
+  const [match] = conflicts.top
+  assert.equal(match.holder_id, heldTrace.id)
+  assert.equal(match.waiter_id, timedOut.lock_trace.id)
+  assert.equal(match.scope, 'machine')
+  assert.equal(match.holder_shared, false)
+  assert.equal(match.holder_tool, 'node-script')
+  assert.ok(match.held_ms >= match.overlap_ms && match.overlap_ms > 0)
+  assert.ok(!JSON.stringify(heldTrace).includes(q.root))
+  assert.equal(q.status().pool.busy, 0)
+})
+
 test('max wait applies to each lock', async t => {
   const q = fixture(t)
   for (const [name, notice] of [
@@ -107,6 +134,9 @@ test('max wait wakes busy waiters before the normal recheck', async t => {
   assert.ok(job.err.includes('need / room'))
   assert.match(job.err, /2048\s*\/\s*\?/)
   assert.ok(row.pressure_ms > 0 && row.wait_ms < 1500)
+  assert.equal(row.blocked_ms.busy, row.pressure_ms)
+  assert.equal(row.blocked_sample.busy.cpu_pct, 95)
+  assert.equal(q.status().recent_hour.waits.unstarted.pressure_by_reason.busy, row.pressure_ms)
   assert.equal((await q.waiting()).count, 0)
   q.sensor(2)
   await q.finished(q.launch(build))
@@ -125,6 +155,8 @@ test('one deadline spans the machine lock and memory wait', async t => {
   assert.ok(job.err.includes('waiting (memory-wait)'))
   assert.equal(row.lock_wait_ms.machine, row.exclusive_ms)
   assert.ok(row.memory_ms > 0)
+  assert.equal(row.blocked_ms['memory-wait'], row.memory_ms)
+  assert.equal(q.status().recent_hour.lock_contention.unknown_spans, 1)
   assert.ok(row.wait_ms - row.max_wait_ms < 0.75 * row.exclusive_ms)
   const recent = q.status().recent_hour
   assert.deepEqual(recent.waits, q.review().waits)
@@ -317,7 +349,11 @@ test('all physical slots busy with fractional claims', async t => {
   assert.equal(q.status().pool.reserved_cores, 1)
   const first = q.launch(build)
   await first.until('waiting (slots)')
+  await sleep(100)
   await q.cancel(first)
+  assert.ok(q.last().blocked_ms.slots > 0)
+  assert.equal(q.last().blocked_ms.slots, q.last().pressure_ms)
+  assert.equal(q.last().blocked_ms['cpu-wait'], undefined)
   assert.equal(q.last().decision, 'cpu-wait')
   assert.ok(q.last().blocked.slots > 0)
   const job = q.launch(build)

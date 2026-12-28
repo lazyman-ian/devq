@@ -78,6 +78,30 @@ old light and heavy jobs. Each window has the following fields.
   including records predating `wait_version: 1`. Existing daily snapshots
   gain the extra fields on the next daily refresh.
 
+Use `devq status --json` to inspect `pressure_by_reason` inside each wait
+group. Its values partition `pressure_ms` in milliseconds. `busy` means
+CPU reached the busy threshold or thermal state was critical. `cpu-wait`
+means insufficient CPU headroom. `pressure` covers serious heat or missing
+CPU or thermal readings. `slots` means no slot or eligible turn was
+available. Older rows and ambiguous time contribute to `unknown`.
+In a timing row, `blocked` counts rejected checks, `blocked_ms` measures
+the time spent waiting after each reason, and `blocked_sample` keeps the
+last rejected CPU, thermal and capacity readings for each reason.
+
+Each window's `lock_contention.top` lists up to eight of the longest
+overlaps between a resource lock request and an incompatible holder.
+Use `holder_id` and `waiter_id` to find the corresponding `lock_trace.id`
+in local timing rows. Compare the holder's full `held_ms` with the
+shared interval `overlap_ms`. Several readers can block the same writer
+at once, so adding overlaps overstates the time a change could save.
+
+Matching needs both completed rows in the window. A running holder
+or missing record can leave a wait unmatched (`unknown_spans`) or only
+partly explained (`partial_spans`). Each job keeps its 16 longest lock
+intervals, using a resource key and lock mode without a path or PID.
+`truncated_traces` counts jobs that dropped intervals. `untraced_wait_jobs`
+counts jobs with lock wait time but no retained wait interval.
+
 ## Worker limits
 
 For direct Cargo builds and tests, devq caps positive `-j` and `--jobs` values.
@@ -356,8 +380,9 @@ With learning enabled, a completed job that reached a valid sample writes
 at most 32 `usage_trace` entries in its timing row. Each holds the interval
 end in milliseconds since launch, peak CPU in millicores and peak RSS in MiB.
 Adjacent intervals merge in memory. The daily profile omits the trace.
-Set `adaptive.history.enabled` to false to disable learning and trace storage.
-Live adjustments and timing records remain available.
+Set `adaptive.history.enabled` to false to disable learning and CPU/RSS trace
+storage. Live adjustments and timing records, including lock intervals and
+wait diagnostics, remain available.
 Use `devq --queue-review` to update the daily
 summary and `devq --queue-status` to read it. Existing reports gain the new
 fields on the next daily refresh. Alongside `last_24h.pool`,

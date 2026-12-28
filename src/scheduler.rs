@@ -2,6 +2,7 @@
 //! serializes the host sample and claim. No capacity is held while waiting.
 mod admission;
 pub(crate) use admission::Forecast;
+pub(crate) mod contention;
 pub(crate) mod controller;
 mod locks;
 pub mod pool;
@@ -10,8 +11,10 @@ mod waiters;
 
 use crate::{check_cancel, host, monotonic};
 use anyhow::Result;
-pub use locks::notify_release;
+#[cfg(test)]
+pub(crate) use locks::try_lock;
 use locks::{admission_gate, flock, pause, slot_paths, ReleaseEvents};
+pub use locks::{notify_release, Resources};
 use resources::admission_sample;
 use serde_json::{json, Value as V};
 use std::{fs::File, path::Path};
@@ -36,7 +39,7 @@ pub struct Admission {
     pub slot: usize,
     pub workers: usize,
     claim: Slot,
-    _exclusive: Vec<File>,
+    _exclusive: Vec<locks::Held>,
 }
 struct Request<'a> {
     wait: Wait,
@@ -98,7 +101,7 @@ fn elapsed_ms(details: &mut V, field: &str, start: f64) -> u64 {
 pub fn admit(
     base: &Path,
     workers: usize,
-    exclusive_names: &[String],
+    resources: &mut Resources,
     policy: &V,
     plan: &V,
     details: &mut V,
@@ -106,7 +109,7 @@ pub fn admit(
 ) -> Result<Admission> {
     wait.check()?;
     let arrival = host::cpu_ticks().map(|ticks| (monotonic(), ticks));
-    let mut resources = locks::Resources::new(base, exclusive_names);
+    let exclusive_names = resources.names;
     if !exclusive_names.is_empty() {
         details["exclusive_ms"] = json!(0);
         details["lock_scopes"] = json!(exclusive_names
@@ -126,7 +129,7 @@ pub fn admit(
         plan,
         details,
     };
-    let (slot, held) = pool::admit(&mut job, arrival, &mut resources)?;
+    let (slot, held) = pool::admit(&mut job, arrival, resources)?;
     check_cancel()?;
     Ok(Admission {
         slot: slot.number,
