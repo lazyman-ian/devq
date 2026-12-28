@@ -9,6 +9,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -199,14 +200,22 @@ struct Change {
     after: String,
 }
 
-fn read_settings(path: &Path) -> io::Result<String> {
-    if !fs::metadata(path)?.is_file() {
+fn open_settings(path: &Path) -> io::Result<fs::File> {
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a regular file",
         ));
     }
-    fs::read_to_string(path)
+    Ok(file)
+}
+
+fn read_settings(path: &Path) -> io::Result<String> {
+    io::read_to_string(open_settings(path)?)
 }
 
 impl Change {
@@ -216,9 +225,15 @@ impl Change {
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.write_all(self.after.as_bytes())?;
         if let Some(before) = &self.before {
+            // Serialize the final comparison and replacement with other
+            // cooperating writers. Re-read by path in case it was replaced.
+            let current = open_settings(path)?;
+            current
+                .try_lock()
+                .context("cannot lock settings, retry init")?;
             // Retain the existing Unix mode. Newly created files stay private.
             temp.as_file()
-                .set_permissions(fs::metadata(path)?.permissions())?;
+                .set_permissions(current.metadata()?.permissions())?;
             ensure!(
                 read_settings(path)? == *before,
                 "settings changed, rerun init"

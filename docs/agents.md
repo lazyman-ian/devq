@@ -35,6 +35,11 @@ clients pass preflight. Both commands read Codex's `config.toml` when present.
 They report a conflicting inline devq `PreToolUse` command before adding
 a duplicate. Only `init` writes settings, and it edits JSON files only.
 
+Finish saving client settings before running `init`. When updating a file,
+devq takes an advisory lock and checks the contents again before replacing it.
+If the file is busy or changed, review it and retry. Other editors may ignore
+advisory locks, so avoid saving the same file while `init` runs.
+
 If both clients link to the same JSON file, run `devq init --claude` once.
 Its matcher covers both `Bash` and `bash`. Then run `devq doctor` to verify
 both clients. When multiple versions are installed, the registered executable

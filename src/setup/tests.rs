@@ -394,6 +394,22 @@ fn path_is_quoted_and_configuration_is_never_executed() {
 }
 
 #[test]
+fn busy_settings_are_unchanged_until_the_writer_releases_the_lock() {
+    let root = fixture();
+    let file = root.path().join(".claude/settings.json");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    fs::write(&file, "{}").unwrap();
+    let writer = fs::File::open(&file).unwrap();
+    writer.try_lock().unwrap();
+    let blocked = inspect(root.path(), "init");
+    assert!(!blocked.ok && render(&blocked, "init").contains("cannot lock"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{}");
+    drop(writer);
+    assert!(inspect(root.path(), "init").ok);
+    assert!(inspect(root.path(), "doctor").ok);
+}
+
+#[test]
 fn concurrent_settings_edit_wins() {
     let root = fixture();
     let file = root.path().join("hooks.json");
