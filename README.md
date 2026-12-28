@@ -81,6 +81,25 @@ Diagnostics go to stderr. Ctrl-C interrupts a waiting job or signals its child.
 Use it for finite work. Leave servers, interactive shells, watch mode and
 publishing outside the queue. Commands started without devq use no slots.
 
+## Can a third job start before the first two finish?
+
+Try the same exercise with one extra terminal. While Cargo runs, open a
+Swift package there and run `devq -- swift build`. Then submit `devq -- pnpm test`
+in the second terminal. The [interactive demo](https://lazyman-ian.github.io/devq/#demo)
+shows one possible run with an eight-core budget.
+
+1. Cargo starts with five cores reserved. Swift takes the remaining three.
+   When pnpm arrives, it waits.
+2. As Cargo gets quieter, devq lowers its reservation to three cores.
+   Two cores are now free. This pnpm run needs four to start, so it waits.
+3. With two cores reserved for each running job, pnpm starts with four.
+   All three run together until Cargo finishes, followed by Swift and then pnpm.
+
+On your Mac, use `devq status --watch` to follow queue occupancy and resource
+pressure. While pnpm waits, run `devq status --json` and look in `waiting.jobs`
+for the reason. Timing and reservations vary with load, available memory and
+past runs. Worker limits stay fixed once a job starts.
+
 ## Command reference
 
 | Command | What it does |
