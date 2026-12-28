@@ -1,75 +1,191 @@
 :root {
-  --vp-c-brand-1: #b83719;
-  --vp-c-brand-2: #ce4525;
-  --vp-c-brand-3: #bc3819;
-  --vp-c-brand-soft: #fa582415;
-  --vp-c-bg: #faf9f5;
-  --vp-c-text-1: #20221e;
-  --vp-font-family-mono: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  --vp-c-brand-1: #b8380b;
+  --vp-c-brand-2: #d34712;
+  --vp-c-brand-3: #c43a08;
+  --vp-c-brand-soft: #ff621218;
+  --vp-c-bg: #fcfbf8;
+  --vp-c-bg-alt: #f4f3f0;
+  --vp-c-bg-soft: #f5f4f1;
+  --vp-c-text-1: #1c1c22;
+  --vp-c-text-2: #55565e;
+  --vp-c-gutter: #e7e5e0;
+  --vp-c-divider: #dfdedb;
+  --vp-nav-height: 72px;
+  --vp-nav-logo-height: 34px;
+  --vp-nav-bg-color: color-mix(in srgb, var(--vp-c-bg) 88%, transparent);
+  --vp-nav-backdrop-filter: blur(20px) saturate(150%);
+  --vp-font-family-mono: ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace;
+  --accent: #e74b0b;
+  --page-width: 1160px;
+  --surface: #fff;
 }
-.dark { --vp-c-brand-1: #ff916c; --vp-c-brand-2: #ff805d; --vp-c-bg: #181a19; --vp-c-text-1: #faf9f5 }
-.VPNavBarTitle .title { font-size: 23px; font-weight: 750; letter-spacing: -.06em }
-.VPNavBarTitle .logo { height: 30px }
-.landing { max-width: 1220px; padding: 0 42px; margin: auto }
-.intro { display: grid; grid-template-columns: 1.08fr 1fr; align-items: center; gap: 6%; padding: clamp(68px,9vw,126px) 0 }
-.lead { min-width: 0 }
-.kicker, .install, .jump code, .demo { font-family: var(--vp-font-family-mono) }
-.kicker { font-size: 12px; letter-spacing: .025em; font-weight: 500; display: flex; align-items:center }
-.kicker i { width: 8px; height: 8px; background: #ed542e; margin-right: 10px }
-.lead h1 { font-size: clamp(46px,5.25vw,70px); line-height: 1.04; font-weight: 700; letter-spacing: -.065em; margin: 25px 0 22px }
-.lead em { font-style: normal; color: var(--vp-c-brand-1) }
-:lang(zh-CN) .lead h1 { letter-spacing: -.035em; line-height: 1.18 }
-.lead p, .jump p { color: var(--vp-c-text-2); line-height: 1.62 }
-.lead p { max-width: 460px; font-size: 18px }
-.install { position: relative; display: flex; align-items: center; gap: 12px; justify-content: space-between; padding-left: 15px; width: fit-content; max-width: 100%; border: 1px solid var(--vp-c-divider); background: var(--vp-c-bg-alt); border-radius: 9px; margin: 28px 0 22px; font-size: 14px }
+.dark {
+  --vp-c-brand-1: #ff986b;
+  --vp-c-brand-2: #ffb597;
+  --vp-c-brand-3: #f47b47;
+  --vp-c-bg: #131418;
+  --vp-c-bg-alt: #1b1c22;
+  --vp-c-bg-soft: #21222a;
+  --vp-c-text-1: #f7f7f8;
+  --vp-c-text-2: #b6b6c2;
+  --vp-c-divider: #373840;
+  --vp-c-gutter: #2c2d34;
+  --accent: #ff7b43;
+  --surface: #212229;
+}
+.VPNavBar:not(.has-sidebar) .container { max-width: var(--page-width) }
+.VPNavBarTitle .title { font-size: 26px; font-weight: 740; letter-spacing: -.046em }
+.VPNavBarTitle .logo { margin-right: 10px; filter: drop-shadow(0 1px 1px #a935061c) }
+.VPNavBar .VPNavMenuLink { font-weight: 540 }
+.VPNavBar .VPSocialLink { color: var(--vp-c-text-1) }
+@media (min-width: 48rem) {
+  .VPNavBar .VPNavBarSearchButton { border-radius: 12px; padding: 7px 10px 7px 13px }
+  .VPNavBarSearchButton .keys { background: var(--surface); border-radius: 6px }
+}
+:where(.landing, .demo) :is(button, a):focus-visible { outline: 3px solid #508df6; outline-offset: 3px }
+.glyph { flex: none }
+.landing {
+  max-width: calc(var(--page-width) + 64px);
+  padding: 0 32px;
+  margin: auto;
+}
+.intro {
+  display: grid;
+  grid-template-columns: 48% 52%;
+  align-items: center;
+  padding: clamp(50px, 5.2vw, 76px) 0;
+}
+.lead { min-width: 0; position: relative; z-index: 1 }
+.kicker, .install, .start, .start a, .jump h2 { display: flex; align-items: center }
+.kicker { font-size: 14px; color: var(--vp-c-text-2); font-weight: 530; gap: 9px }
+.kicker i { width: 3px; height: 3px; border-radius: 50%; background: currentColor }
+.lead h1 {
+  font-size: clamp(44px, 5.8vw, 74px);
+  font-weight: 715;
+  letter-spacing: -.043em;
+  line-height: 1.055;
+  margin: 22px 0;
+}
+.lead em { font-style: normal; color: var(--accent) }
+:lang(zh-CN) .lead h1 { letter-spacing: -.035em; line-height: 1.15 }
+.lead p, .jump p { color: var(--vp-c-text-2); line-height: 1.6; text-wrap: pretty }
+.lead p { text-wrap: balance; max-width: 465px; font-size: clamp(17px, 1.5vw, 19px); letter-spacing: -.015em }
+[data-job="0"] { --job-color: #ff834e }
+[data-job="1"] { --job-color: #77abff }
+[data-job="2"] { --job-color: #ffcc62 }
+.install {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  gap: 12px;
+  background: var(--surface);
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 14px;
+  box-shadow: 0 2px 4px #13142105;
+  margin: 28px 0 22px;
+  padding: 4px 4px 4px 18px;
+  font: 14px/1.5 var(--vp-font-family-mono);
+}
 .install code { overflow-wrap: anywhere; user-select: all }
-.install span, .jump code { color: var(--vp-c-brand-1) }
-.install button { padding: 14px; cursor: pointer }
-.install small { position: absolute; top: 100%; right: 0; line-height: 20px }
-.start { display: flex; align-items: center; gap: 24px; font-weight: 600; font-size: 15px }
-.start a:first-child { color: white; background: var(--vp-c-brand-3); padding: 11px 20px; border-radius: 8px }
-.start a:hover, .install button:hover { opacity: .78 }
-.start span { margin-left: 9px }
-.jump { border-top: 1px solid var(--vp-c-divider); display: grid; grid-template-columns: repeat(3,1fr); margin-bottom: 72px }
-.jump a { padding: 30px 10% 12px 0 }
-.jump code { font-size: 13px }
-.jump h2 { margin: 11px 0 8px; font-weight: 600; font-size: 22px; letter-spacing: -.03em }
-.jump span { font-size: 17px; margin-left: 4px; color: var(--vp-c-text-3) }
-.jump a:hover h2, .jump a:hover span { color: var(--vp-c-brand-1) }
-.demo { overflow: hidden; min-width: 0; margin: 0; border-radius: 16px; background: #1c211f; color: #f8f7ef; font-size: 14px; box-shadow: 0 20px 44px -18px #10151160, 0 2px 6px #10151115 }
-.vp-doc .demo { max-width: 540px; margin: 32px 0 }
-.demo .bar, .demo figcaption, .capacity { display: flex; justify-content: space-between; align-items: center }
-.demo .bar { padding: 14px 22px; color: #d0d4d0; font-size: 12px; border-bottom: 1px solid #ffffff18 }
-.bar span { color: #8e958f; font-size: 13px }
-.bar b { font-weight: 400 }
-.screen { padding: 26px 30px 16px }
-.command { font-size: 16px }
-.command strong { color: #ff885f }
-.meter { display: flex; gap: 6px; margin: 24px 0 6px }
-.meter i { height: 23px; flex: 1; background: #414643; border-radius: 3px }
-.meter i.lit { background: repeating-linear-gradient(115deg, #f0764b 0 4px, #ff8a5e 4px 6px) }
-.capacity { margin-bottom: 20px; color: #bdc6c0; font-size: 12px }
-.demo .row { border-top: 1px solid #ffffff18; display: grid; grid-template-columns: 1.4fr 1fr auto; padding: 11px 0; color: #b4bdb6 }
-.job { color: #fff }
-.running { color: #98ddad }
-.waiting { color: #ffbe81 }
-.demo figcaption { gap: 14px; justify-content: flex-start; min-height: 72px; background: #282e2b; padding: 14px 26px; font: 14px/1.45 var(--vp-font-family-base) }
-.demo button { font-size: 13px; padding: 7px 11px; background: #424944; color: white; border-radius: 6px; white-space: nowrap }
-.demo button:hover { background: #515c54 }
-@media (max-width: 960px) {
-  .landing { max-width: 670px; padding: 0 26px }
-  .intro { grid-template-columns: 1fr; gap: 44px; padding: 54px 0 }
-  .lead h1 { font-size: clamp(38px,8.9vw,62px) }
-  .jump { grid-template-columns: 1fr; margin-bottom: 44px }
-  .jump a { padding: 24px 0; border-bottom: 1px solid var(--vp-c-divider) }
+.install span { color: var(--vp-c-brand-1); font-weight: bold; user-select: none }
+.install button {
+  flex: none;
+  margin-left: 16px;
+  padding: 11px;
+  border-radius: 10px;
+  cursor: pointer;
+  color: var(--vp-c-text-2);
 }
-@media (max-width: 500px) {
-  .landing { padding: 0 19px }
+.install button:hover { background: var(--vp-c-bg-soft); color: var(--vp-c-text-1) }
+.install small { position: absolute }
+.install small:not(:empty) {
+  bottom: calc(100% + 6px);
+  right: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  color: var(--vp-c-bg);
+  background: var(--vp-c-text-1);
+  font: 500 13px/1.35 var(--vp-font-family-base);
+}
+.start { gap: 26px; font-weight: 580; font-size: 15px }
+.start a { gap: 9px; min-height: 48px; transition: color .2s, transform .2s, box-shadow .2s }
+.start .primary {
+  padding: 0 22px;
+  gap: 14px;
+  border-radius: 30px;
+  color: white;
+  background: linear-gradient(#d84408, #c83700);
+  box-shadow: inset 0 1px 1px #ffffff36, 0 2px 4px #a833001c;
+}
+.start .primary:hover { transform: translateY(-2px); box-shadow: 0 5px 14px #be3d002b }
+.start a:active { transform: scale(.97) }
+.start a:not(.primary):hover { color: var(--vp-c-brand-1) }
+.start .glyph { width: 18px; height: 18px; stroke-width: 2 }
+.jump {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6%;
+  padding: 78px 0 84px;
+}
+.jump a > .glyph { width: 32px; height: 32px; color: var(--accent); stroke-width: 1.6 }
+.jump h2 { gap: 10px; margin: 22px 0 10px; font-weight: 650; font-size: 22px; letter-spacing: -.035em }
+.jump h2 .glyph { color: var(--vp-c-text-2); transition: transform .2s }
+.jump code { display: inline-block; margin-top: 18px; color: var(--vp-c-brand-1); font-size: 14px }
+.jump a:hover h2 .glyph { transform: translateX(4px); color: var(--vp-c-brand-1) }
+.VPFooter .container { max-width: var(--page-width); display: flex; justify-content: space-between }
+
+/* Reading and navigation */
+.VPSidebarItem.level-1 > .item .link { margin: 2px -10px; padding: 3px 10px; border-radius: 9px }
+.VPSidebarItem.level-1.is-active > .item .link { background: var(--vp-c-brand-soft) }
+.vp-doc h1 { font-weight: 720; letter-spacing: -.04em; line-height: 1.15; font-size: clamp(32px, 3vw, 40px) }
+.vp-doc h2 { letter-spacing: -.03em; padding-top: 30px }
+.vp-doc :is(p, li) { line-height: 1.78 }
+.vp-doc div[class*="language-"] { border-radius: 14px; border: 1px solid var(--vp-c-divider) }
+.vp-doc :not(pre) > code { overflow-wrap: anywhere }
+.vp-doc details { background: var(--vp-c-bg-soft); border-radius: 12px; padding: 14px 18px; margin: 20px 0 }
+.vp-doc summary { cursor: pointer; font-size: 15px; font-weight: 570; margin: 0 }
+.vp-doc summary::marker { color: var(--vp-c-brand-1) }
+.vp-doc details div[class*="language-"] { margin: 12px 0 0; background: var(--surface) }
+.vp-doc table { font-size: 15px; line-height: 1.6 }
+.vp-doc :is(th, td) { text-align: left; vertical-align: top; padding: 13px 16px }
+@media (max-width: 59.99rem) {
+  .landing { max-width: 660px }
+  .intro { grid-template-columns: 1fr; gap: 44px; padding: 52px 0 }
+  .lead { display: flex; flex-direction: column; align-items: center; text-align: center }
+  .lead h1 { font-size: clamp(36px, 9.8vw, 64px) }
+  .lead p:lang(zh-CN) { word-break: auto-phrase }
+  .jump { gap: 28px; padding: 54px 0 }
+  .jump h2 { font-size: 18px }
+  .jump h2 .glyph { display: none }
+  .jump p { font-size: 15px }
+}
+@media (max-width: 40rem) {
+  :root { --vp-nav-height: 62px; --vp-nav-logo-height: 30px }
+  .VPNavBarTitle .title { font-size: 23px }
+  .landing { padding: 0 20px }
+  .intro { padding: 38px 0; gap: 34px }
+  .lead h1 { margin: 17px 0; font-size: 11.4vw }
   .lead p { font-size: 16px }
-  .screen { padding: 20px 17px 12px }
-  .demo figcaption { padding: 12px 16px; font-size: 13px }
-  .demo, .install { font-size: 12px }
-  .install { gap: 2px; padding-left: 8px }
-  .kicker { font-size: 11px }
-  .start { gap: 18px; font-size: 14px }
+  .kicker { font-size: 13px }
+  .install { gap: 6px; margin: 21px 0 16px; padding: 2px 2px 2px 10px; font-size: clamp(11px, 3.15vw, 14px) }
+  .install button { margin: 0; padding: 11px }
+  .start { font-size: 14px; gap: 20px }
+  .start .primary { padding: 0 18px; gap: 7px }
+  .jump { grid-template-columns: 1fr; padding: 20px 0 38px; gap: 0 }
+  .jump a { position: relative; padding: 24px 0 24px 46px }
+  .jump a + a { border-top: 1px solid var(--vp-c-divider) }
+  .jump a > .glyph { position: absolute; left: 0; width: 28px; height: 28px }
+  .jump h2 { margin: 0 0 6px; font-size: 20px; justify-content: space-between }
+  .jump h2 .glyph { display: block }
+  .jump code { margin-top: 8px; font-size: 13px }
+  .VPFooter .container { display: block }
+}
+@media (max-width: 22rem) {
+  .landing { padding: 0 16px }
+  .install span { display: none }
+  .install button { padding-inline: 6px }
+  .start { gap: 14px }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.landing, .demo) *, :is(.landing, .demo) *::after { transition: none !important; animation: none !important }
 }
