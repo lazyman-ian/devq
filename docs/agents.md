@@ -31,8 +31,9 @@ absolute path and keep the symlink stable across upgrades. Repeating `init`
 leaves matching registrations untouched, including a `dev-limit` alias
 pointing to the same executable. If a file is invalid or a hook conflicts,
 review it before retrying. Each file is replaced atomically after all selected
-clients pass preflight. The commands only manage JSON. Check any inline
-Codex hooks in `config.toml` separately to avoid duplicates.
+clients pass preflight. Both commands read Codex's `config.toml` when present.
+They report a conflicting inline devq `PreToolUse` command before adding
+a duplicate. Only `init` writes settings, and it edits JSON files only.
 
 If both clients link to the same JSON file, run `devq init --claude` once.
 Its matcher covers both `Bash` and `bash`. Then run `devq doctor` to verify

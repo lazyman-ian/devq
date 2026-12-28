@@ -41,6 +41,10 @@ const CLAUDE: Client = Client {
     note: "DSH Desktop can share this file via its Claude Code hooks plugin. Restart Desktop after changes.",
 };
 
+fn is_devq(path: &Path) -> bool {
+    path.ends_with("devq") || path.ends_with("dev-limit")
+}
+
 fn executable(program: &str, search: Option<&OsStr>) -> Result<PathBuf> {
     let path = if matches!(program, "devq" | "dev-limit") {
         env::split_paths(search.context("PATH is unset")?)
@@ -49,10 +53,7 @@ fn executable(program: &str, search: Option<&OsStr>) -> Result<PathBuf> {
             .with_context(|| format!("install {program} on PATH before registering a hook"))?
     } else {
         let path = PathBuf::from(program);
-        ensure!(
-            path.ends_with("devq") || path.ends_with("dev-limit"),
-            "review the existing hook command"
-        );
+        ensure!(is_devq(&path), "review the existing hook command");
         ensure!(
             commands::executable_file(&path),
             "hook executable is missing or not executable"
@@ -68,20 +69,36 @@ fn executable(program: &str, search: Option<&OsStr>) -> Result<PathBuf> {
 }
 
 fn mentions_hook(s: &str) -> bool {
-    s.contains("--hook") && (s.contains("devq") || s.contains("dev-limit"))
+    if !s.contains("--hook") {
+        return false;
+    }
+    // Other tools also support --hook. Compare the program name, not the
+    // enclosing directory. Keep ambiguous shell wrappers for manual review.
+    if let Some([program, flag]) = commands::literal_words(s).as_deref() {
+        if flag == "--hook" && !program.contains([';', '|', '&']) {
+            return is_devq(Path::new(program));
+        }
+    }
+    s.split([' ', '\t', '\n', '\r', '\'', '"', ';', '|', '&'])
+        .any(|word| is_devq(Path::new(word)))
+}
+
+fn inline_hook(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Array(items) => items.iter().any(inline_hook),
+        toml::Value::Table(table) => {
+            table
+                .get("command")
+                .and_then(toml::Value::as_str)
+                .is_some_and(mentions_hook)
+                || table.get("hooks").is_some_and(inline_hook)
+        }
+        _ => false,
+    }
 }
 
 fn hook_command(entry: &Path) -> Result<String> {
-    let path = entry.to_str().context("devq path is not UTF-8")?;
-    ensure!(!path.contains(['\r', '\n']), "invalid newline in devq path");
-    if path
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"/_-.+".contains(&b))
-    {
-        Ok(format!("{path} --hook"))
-    } else {
-        Ok(format!("'{}' --hook", path.replace('\'', "'\\''")))
-    }
+    Ok(format!("{} --hook", clients::shell_entry(entry)?))
 }
 
 fn registered(
@@ -194,10 +211,13 @@ impl Registration {
             let toml = self.path.with_file_name("config.toml");
             if toml.try_exists()? {
                 let text = fs::read_to_string(&toml).context("read config.toml")?;
+                let config = toml::from_str::<toml::Table>(&text)
+                    .map_err(|_| anyhow::anyhow!("invalid Codex config.toml"))?;
                 ensure!(
-                    !text
-                        .lines()
-                        .any(|s| !s.trim_start().starts_with('#') && mentions_hook(s)),
+                    !config
+                        .get("hooks")
+                        .and_then(|h| h.get("PreToolUse"))
+                        .is_some_and(inline_hook),
                     "possible devq hook in config.toml, check for duplicate commands"
                 );
             }

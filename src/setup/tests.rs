@@ -105,6 +105,50 @@ fn shared_settings_are_checked_before_either_client_writes() {
 }
 
 #[test]
+fn unrelated_hook_programs_are_preserved() {
+    let root = fixture();
+    let home = root.path();
+    let file = home.join(".claude/settings.json");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    let other = json!({"matcher":"Read","hooks":[
+        {"type":"command","command":"/opt/devq-tools/audit --hook"},
+        {"type":"command","command":"custom-devq --hook"}
+    ]});
+    fs::write(&file, json!({"hooks":{"PreToolUse":[other]}}).to_string()).unwrap();
+    assert!(inspect(home, "init").ok);
+    assert!(inspect(home, "doctor").ok);
+    let changed: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(changed["hooks"]["PreToolUse"][0], other);
+    assert_eq!(changed["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn only_inline_codex_hook_commands_block_setup() {
+    let root = fixture();
+    let home = root.path();
+    let dir = home.join(".codex");
+    fs::create_dir(&dir).unwrap();
+    let config = dir.join("config.toml");
+    let text = r#"model = "example" # devq --hook
+instructions = "Run devq --hook"
+[[hooks.PreToolUse]]
+hooks = [{type='command', command='/opt/devq-tools/audit --hook'}]
+[hooks.state]
+note = "devq --hook"
+"#;
+    fs::write(&config, text).unwrap();
+    assert!(inspect(home, "init").ok);
+    assert!(inspect(home, "doctor").ok);
+    assert_eq!(fs::read_to_string(&config).unwrap(), text);
+    fs::write(
+        &config,
+        "[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ncommand = '''devq\n--hook'''",
+    )
+    .unwrap();
+    assert!(!inspect(home, "doctor").ok);
+}
+
+#[test]
 fn malformed_or_conflicting_hook_blocks_all_writes() {
     let root = fixture();
     let home = root.path();
@@ -140,7 +184,9 @@ fn malformed_or_conflicting_hook_blocks_all_writes() {
         ("if", json!("test")),
         ("command", json!("'devq --hook")),
         ("command", json!("/missing/devq --hook")),
-        ("command", json!("custom-devq --hook")),
+        ("command", json!("env devq --hook")),
+        ("command", json!("sh -c 'devq --hook'")),
+        ("command", json!("true;devq --hook")),
         ("command", json!("devq --hook; echo secret")),
         ("command", json!("devq --hook-other")),
         ("command", json!("devq\n--hook")),
@@ -161,6 +207,9 @@ fn config_errors_and_duplicate_sources_are_reported_before_install() {
     let dir = home.join(".codex");
     fs::create_dir(&dir).unwrap();
     let config = dir.join("config.toml");
+    fs::write(&config, "invalid = private_value").unwrap();
+    let report = inspect(home, "init");
+    assert!(!report.ok && !render(&report, "init").contains("private_value"));
     fs::write(
         &config,
         "[[hooks.PreToolUse.hooks]]\ncommand = 'devq --hook'",

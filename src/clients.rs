@@ -1,6 +1,7 @@
 //! Client protocol adapters. Normalize shell requests before inspecting the
 //! command. A client that shares a protocol also shares its response format.
 use crate::{commands, plugins::Registry};
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -29,6 +30,20 @@ fn decode_pre_tool_use(payload: &Value) -> Option<ShellRequest<'_>> {
     Some(ShellRequest { command, cwd })
 }
 
+// Both the registration and the retry instruction must name one shell word.
+pub fn shell_entry(entry: &Path) -> Result<String> {
+    let path = entry.to_str().context("devq path is not UTF-8")?;
+    ensure!(!path.contains(['\r', '\n']), "invalid newline in devq path");
+    if path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/_-.+".contains(&b))
+    {
+        Ok(path.to_owned())
+    } else {
+        Ok(format!("'{}'", path.replace('\'', "'\\''")))
+    }
+}
+
 pub fn pre_tool_use(payload: &Value, registry: &Registry, entry: &Path) -> Value {
     let queued = decode_pre_tool_use(payload)
         .is_some_and(|request| commands::requires_queue(request.command, request.cwd, registry));
@@ -41,13 +56,35 @@ pub fn pre_tool_use(payload: &Value, registry: &Registry, entry: &Path) -> Value
         "permissionDecisionReason": format!("Local workload queue: run this finite build/verify/E2E step through {} -- command [args]. \
              For a compound check, pass bash -lc with the original check quoted as one argument. \
              Keep git/publish/deploy steps separate. Preserve the project's checks and normal approvals; \
-             do not modify repository files just to apply this machine-local budget.", entry.display())
+             do not modify repository files just to apply this machine-local budget.", shell_entry(entry).unwrap_or_else(|_| "devq".into()))
     }})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_hint_quotes_the_installed_path_as_one_shell_word() {
+        let payload = json!({"tool_name":"Bash","tool_input":{"command":"cargo test"}});
+        let path = Path::new("/tools/work & Joe's $HOME/devq");
+        let result = pre_tool_use(&payload, &Registry::default(), path);
+        let reason = result["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        let entry = reason
+            .split_once("through ")
+            .unwrap()
+            .1
+            .split_once(" -- command")
+            .unwrap()
+            .0;
+        assert_eq!(
+            commands::literal_words(entry).unwrap(),
+            [path.to_str().unwrap()]
+        );
+        assert!(entry.starts_with('\'') && entry.ends_with('\''));
+    }
 
     #[test]
     fn missing_command_does_not_trigger_a_decision() {
