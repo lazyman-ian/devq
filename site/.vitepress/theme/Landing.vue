@@ -7,6 +7,7 @@ import Icon from './Icon.vue'
 const { lang } = useData()
 const zh = computed(() => lang.value === 'zh-CN')
 const url = page => withBase((zh.value ? '/zh/' : '/') + page + '.html')
+const recording = computed(() => withBase(zh.value ? '/builds-zh' : '/builds'))
 const command = 'brew install lazyman-ian/goku/devq'
 const copied = ref('')
 let reset
@@ -54,6 +55,41 @@ const links = [
         </div>
       </div>
     </QueueDemo>
+
+    <section id="comparison" class="comparison" aria-labelledby="comparison-title">
+      <div>
+        <div class="kicker"><Icon name="clock" />{{ zh ? '实测回放' : 'Recorded run' }} <i></i> 0:26</div>
+        <h2 id="comparison-title">{{ zh ? '一台 Mac，三个构建。' : 'Three builds on one Mac.' }}</h2>
+        <p>
+          {{ zh
+            ? '同时构建三份相同的源码。两轮实测中，devq 都降低了内存峰值，整批构建也花了更长时间。'
+            : 'We started three clean Cargo builds together. In both rounds, devq reduced peak RSS and the batch took longer.' }}
+          <a :href="url('guide') + (zh ? '#同时启动三个-cargo-构建-用不用-devq-有什么区别' : '#three-simultaneous-cargo-builds-with-and-without-devq')">
+            {{ zh ? '查看测试方法' : 'How we measured' }}
+          </a>
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">{{ zh ? '第一轮' : 'Round one' }}</th>
+              <th scope="col">{{ zh ? '直接运行' : 'Direct' }}</th>
+              <th scope="col">{{ zh ? '使用 devq' : 'With devq' }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">{{ zh ? 'RSS 峰值' : 'Peak RSS' }}</th><td>5.51 GiB</td><td>1.84 GiB</td></tr>
+            <tr><th scope="row">{{ zh ? '整批用时' : 'Batch time' }}</th><td>6.14 s</td><td>20.40 s</td></tr>
+          </tbody>
+        </table>
+        <div class="downloads">
+          <a :href="recording + '.mp4'" download>{{ zh ? '下载视频' : 'Download video' }} <Icon name="download" /></a>
+          <a :href="withBase('/builds.json')" download>{{ zh ? '两轮数据' : 'Both rounds' }} (JSON) <Icon name="download" /></a>
+        </div>
+      </div>
+      <video controls playsinline preload="metadata" width="1440" height="900"
+        :src="recording + '.mp4'" :poster="recording + '.webp'"
+        :aria-label="zh ? '直接运行和使用 devq 的终端记录与内存曲线' : 'Terminal output and memory use with and without devq'" />
+    </section>
 
     <section class="jump">
       <a v-for="[page, icon, cmd, title, cn, text, desc] in links" :key="page" :href="url(page)">
