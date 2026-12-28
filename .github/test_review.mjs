@@ -9,7 +9,7 @@ import {main} from './review.mjs';
 const env = {GITHUB_REPOSITORY: 'example/devq', PR_NUMBER: '42', EXPECTED_HEAD: 'abc',
   OPENAI_API_KEY: 'fixture', GH_TOKEN: 'mock', GITHUB_RUN_ID: '123'};
 const pr = {
-  state: 'open', draft: false, changed_files: 1, user: {type: 'User', login: 'author'},
+  state: 'open', draft: false, mergeable: true, merge_commit_sha: 'synthetic', changed_files: 1, user: {type: 'User', login: 'author'},
   head: {sha: 'abc', repo: {full_name: env.GITHUB_REPOSITORY}}, base: {sha: 'def', ref: 'main'},
 };
 const file = {filename: 'small', changes: 3,
@@ -24,7 +24,7 @@ const response = items => ({
 
 function fixture(t, overrides = {}) {
   const config = {initial: pr, latest: pr, permission: 'write', previous: [], threads: [],
-    ai: response([]), files: [file], statuses: [], ...overrides};
+    ai: response([]), files: [file], ...overrides};
   const states = [], posts = [], resolved = [], dismissed = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const body = options.body && JSON.parse(options.body);
@@ -39,6 +39,11 @@ function fixture(t, overrides = {}) {
     }
     assert.equal(options.headers.Authorization, 'Bearer mock');
     if (url === 'https://api.github.com/graphql') {
+      if (body.query.startsWith('query($id')) {
+        return ok({data: {node: {isResolved: false, comments: {
+          totalCount: body.variables.id === 'new-reply' ? 2 : 1,
+        }}}});
+      }
       if (body.query.startsWith('mutation')) {
         resolved.push(body.variables.id);
         return ok({data: {resolveReviewThread: {thread: {isResolved: true}}}});
@@ -50,15 +55,16 @@ function fixture(t, overrides = {}) {
     const path = url.split('/repos/example/devq/')[1];
     switch (path) {
       case `commits/${'a'.repeat(40)}/pulls?per_page=100&page=1`: return ok(config.matches);
-      case `commits/${'a'.repeat(40)}/statuses?per_page=100&page=1`: return ok([]);
-      case `statuses/${'a'.repeat(40)}`: states.push(body.state); return ok({});
+      case 'statuses/synthetic':
+        assert.equal(body.description, 'Outside automated review scope');
+        states.push('exempt');
+        return ok({});
       case 'pulls/42': return ok(config.afterModel ? config.latest : config.initial);
       case 'collaborators/author/permission': return ok({permission: config.permission});
       case 'statuses/abc':
         assert.equal(body.context, 'PR review / P0-P1');
         states.push(body.state);
         return ok({});
-      case 'commits/abc/statuses?per_page=100&page=1': return ok(config.statuses);
       case 'pulls/42/files?per_page=100&page=1': return ok(config.files);
       case 'pulls/42/reviews?per_page=100&page=1': return ok(config.previous);
       case 'pulls/42/reviews':
@@ -121,7 +127,7 @@ test('clean re-review retires only marked bot feedback without human discussion'
   const {states, dismissed, resolved} = fixture(t, {
     previous: [old, {...old, id: 6, user: {login: 'person'}}, {...old, id: 7, body: 'other'}],
     threads: [thread('own', 'github-actions', 1), thread('discussion', 'github-actions', 2),
-      thread('human', 'person', 1)],
+      thread('human', 'person', 1), thread('new-reply', 'github-actions', 1)],
   });
   await main(env);
   assert.deepEqual(dismissed, [5]);
@@ -145,9 +151,10 @@ test('excluded PRs skip paid review and never replace an actual failure', async 
   await main(env);
   config.initial = pr;
   config.permission = 'read';
-  config.statuses = [{context: 'PR review / P0-P1', state: 'failure'}];
   await main(env);
-  assert.deepEqual(states, ['success', 'success']);
+  assert.deepEqual(states, ['exempt', 'exempt', 'exempt']);
+  config.initial = {...pr, merge_commit_sha: null};
+  await assert.rejects(main(env), /No test merge/);
   assert(!config.afterModel);
 });
 
@@ -177,6 +184,6 @@ test('workflow_run validates its head and resolves a fork without artifacts or m
     EXPECTED_HEAD: sha, GITHUB_EVENT_PATH: event, OPENAI_API_KEY: ''};
   await assert.rejects(main({...run, EXPECTED_HEAD: ''}), /Missing head/);
   await main(run);
-  assert.deepEqual(states, ['success']);
+  assert.deepEqual(states, ['exempt']);
   assert(!config.afterModel);
 });

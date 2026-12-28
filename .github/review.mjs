@@ -16,6 +16,9 @@ const threadQuery = `query($owner:String!, $name:String!, $number:Int!, $after:S
     }
   }
 }`;
+const discussion = `query($id:ID!) {
+  node(id:$id) {... on PullRequestReviewThread {isResolved comments(first:1) {totalCount}}}
+}`;
 const resolve = `mutation($id:ID!) {
   resolveReviewThread(input:{threadId:$id}) {thread {isResolved}}
 }`;
@@ -107,16 +110,17 @@ export async function main(env) {
 
   // workflow_run runs on the base ref. Bind the required result to the
   // exact PR head, never to GITHUB_SHA. Pending also covers cancellations.
-  const status = (state, description) => gh(`statuses/${head}`, {context, state, description,
+  const status = (state, description, sha = head) => gh(`statuses/${sha}`, {context, state, description,
     target_url: `https://github.com/${repo}/actions/runs/${env.GITHUB_RUN_ID}`});
   const trusted = pr.head.repo?.full_name === repo && pr.user.type === 'User' &&
     ['admin', 'maintain', 'write'].includes((await gh(`collaborators/${pr.user.login}/permission`)).permission);
   if (!trusted) {
-    // A fork can reuse a commit SHA. Never overwrite an actual review with an exemption.
-    const statuses = await pages(gh, `commits/${head}/statuses`);
-    if (!statuses.some(s => s.context === context && s.description !== exempt)) {
-      await status('success', exempt);
+    // The same head can also be proposed by a trusted branch. Report an
+    // exemption only on this PR's synthetic merge, never on its shared head.
+    if (!pr.merge_commit_sha || pr.merge_commit_sha === head || pr.mergeable !== true) {
+      throw new Error('No test merge yet. Retry after resolving any conflicts.');
     }
+    await status('success', exempt, pr.merge_commit_sha);
     return;
   }
 
@@ -151,7 +155,10 @@ export async function main(env) {
     for (const thread of threads) {
       if (thread.comments.totalCount !== 1) continue;
       await current();
-      await graph(resolve, {id: thread.id});
+      const {node} = await graph(discussion, {id: thread.id});
+      if (node && !node.isResolved && node.comments.totalCount === 1) {
+        await graph(resolve, {id: thread.id});
+      }
     }
     await current();
     await status('success', 'Review completed without P0/P1 findings');
