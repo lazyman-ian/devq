@@ -4,13 +4,14 @@ import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {batches, buildReview, findings, marker} from './findings.mjs';
-import {main} from './review.mjs';
+import {main, cleanup} from './review.mjs';
 
-const env = {GITHUB_REPOSITORY: 'example/devq', PR_NUMBER: '42', EXPECTED_HEAD: 'abc',
+const head = '1'.repeat(40), base = '2'.repeat(40);
+const env = {GITHUB_REPOSITORY: 'example/devq', PR_NUMBER: '42', EXPECTED_HEAD: head,
   OPENAI_API_KEY: 'fixture', GH_TOKEN: 'mock', GITHUB_RUN_ID: '123'};
 const pr = {
   state: 'open', draft: false, mergeable: true, merge_commit_sha: 'synthetic', changed_files: 1, user: {type: 'User', login: 'author'},
-  head: {sha: 'abc', repo: {full_name: env.GITHUB_REPOSITORY}}, base: {sha: 'def', ref: 'main'},
+  head: {sha: head, repo: {full_name: env.GITHUB_REPOSITORY}}, base: {sha: base, ref: 'main'},
 };
 const file = {filename: 'small', changes: 3,
   patch: '@@ -1,2 +1,2 @@\n context\n-a\n+b\n@@ -30,0 +31 @@\n+c'};
@@ -45,6 +46,7 @@ function fixture(t, overrides = {}) {
         }}}});
       }
       if (body.query.startsWith('mutation')) {
+        if (config.denied) return ok({errors: [{type: 'FORBIDDEN'}]});
         resolved.push(body.variables.id);
         return ok({data: {resolveReviewThread: {thread: {isResolved: true}}}});
       }
@@ -61,7 +63,11 @@ function fixture(t, overrides = {}) {
         return ok({});
       case 'pulls/42': return ok(config.afterModel ? config.latest : config.initial);
       case 'collaborators/author/permission': return ok({permission: config.permission});
-      case 'statuses/abc':
+      case `commits/${head}/status`: return ok({statuses: [{
+        context: 'PR review / P0-P1', state: config.newer || 'pending',
+        target_url: 'https://github.com/example/devq/actions/runs/123',
+      }]});
+      case `statuses/${head}`:
         assert.equal(body.context, 'PR review / P0-P1');
         states.push(body.state);
         return ok({});
@@ -101,7 +107,7 @@ for (const priority of ['P0', 'P1']) test(priority + ' requests changes and fail
   assert.deepEqual(states, ['pending', 'failure']);
   const [{event, commit_id, comments}] = posts;
   assert.equal(event, 'REQUEST_CHANGES');
-  assert.equal(commit_id, 'abc');
+  assert.equal(commit_id, head);
   assert.deepEqual(comments, [{path: 'small', line: 2, side: 'RIGHT',
     body: marker + '\n\n    [' + priority + '] Problem\n    @mention'}]);
 });
@@ -114,7 +120,7 @@ test('advisories stay in summary and matching open threads are not duplicated', 
   assert.equal(posts[0].comments, undefined);
   assert.match(posts[0].body, /P2/);
   const location = {path: 'small', line: 2, side: 'RIGHT'};
-  const repeat = buildReview('abc', [{...finding, ...location}], [{...location, diffSide: 'RIGHT'}], '');
+  const repeat = buildReview(head, [{...finding, ...location}], [{...location, diffSide: 'RIGHT'}], '');
   assert.equal(repeat.event, 'REQUEST_CHANGES');
   assert.equal(repeat.comments, undefined);
 });
@@ -129,7 +135,11 @@ test('clean re-review retires only marked bot feedback without human discussion'
     threads: [thread('own', 'github-actions', 1), thread('discussion', 'github-actions', 2),
       thread('human', 'person', 1), thread('new-reply', 'github-actions', 1)],
   });
-  await main(env);
+  const target = await main(env);
+  assert.deepEqual(target, {number: '42', head, base});
+  assert.deepEqual(states, ['pending']);
+  assert.deepEqual(resolved, []);
+  await cleanup({...env, OPENAI_API_KEY: undefined}, target);
   assert.deepEqual(dismissed, [5]);
   assert.deepEqual(resolved, ['own']);
   assert.equal(states.at(-1), 'success');
@@ -147,7 +157,7 @@ test('draft and superseded events never post a verdict', async t => {
 test('excluded PRs skip paid review and never replace an actual failure', async t => {
   const {states, config} = fixture(t, {initial: {...pr, user: {type: 'Bot'}}});
   await main(env);
-  config.initial = {...pr, head: {sha: 'abc', repo: null}};
+  config.initial = {...pr, head: {sha: head, repo: null}};
   await main(env);
   config.initial = pr;
   config.permission = 'read';
@@ -186,4 +196,19 @@ test('workflow_run validates its head and resolves a fork without artifacts or m
   await main(run);
   assert.deepEqual(states, ['exempt']);
   assert(!config.afterModel);
+});
+
+test('cleanup cannot pass a superseded, stale or forbidden review', async t => {
+  const {config, resolved, states} = fixture(t, {newer: 'failure', threads: [{
+    id: 'bot', comments: {totalCount: 1, nodes: [{author: {login: 'github-actions'}, body: marker}]},
+  }]});
+  const target = {head, base, number: '42'};
+  await assert.rejects(cleanup(env, target), /superseded/);
+  config.newer = null;
+  await assert.rejects(cleanup(env, {...target, head: base}), /Stale/);
+  assert.deepEqual(states, []);
+  config.denied = true;
+  await assert.rejects(cleanup(env, target), /permission denied/);
+  assert.deepEqual(states, ['error']);
+  assert.deepEqual(resolved, []);
 });
