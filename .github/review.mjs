@@ -195,18 +195,26 @@ export async function cleanup(env, {number, head, base}) {
     }
   };
   await current();
-  const threads = await ownThreads(graph, {owner, name, number: Number(number)});
-  for (const thread of threads) {
-    if (thread.comments.totalCount !== 1) continue;
-    await current();
-    const {node} = await graph(discussion, {id: thread.id});
-    if (node && !node.isResolved && node.comments.totalCount === 1) {
-      const result = await graph(resolve, {id: thread.id});
-      if (!result.resolveReviewThread.thread.isResolved) throw new Error('Thread still open');
+  try {
+    const threads = await ownThreads(graph, {owner, name, number: Number(number)});
+    for (const thread of threads) {
+      if (thread.comments.totalCount !== 1) continue;
+      await current();
+      const {node} = await graph(discussion, {id: thread.id});
+      if (node && !node.isResolved && node.comments.totalCount === 1) {
+        const result = await graph(resolve, {id: thread.id});
+        if (!result.resolveReviewThread.thread.isResolved) throw new Error('Thread still open');
+      }
     }
+    await current();
+    await status(head, 'success', 'Review completed without P0/P1 findings');
+  } catch (error) {
+    // Never replace another run's status. A failed ownership check itself
+    // leaves the existing status in place.
+    await current();
+    await status(head, 'error', 'Thread cleanup failed. Re-run PR review from main.');
+    throw error;
   }
-  await current();
-  await status(head, 'success', 'Review completed without P0/P1 findings');
 }
 
 if (import.meta.main) {

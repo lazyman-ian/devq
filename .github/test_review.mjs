@@ -206,8 +206,9 @@ test('cleanup cannot pass a superseded, stale or forbidden review', async t => {
   await assert.rejects(cleanup(env, target), /superseded/);
   config.newer = null;
   await assert.rejects(cleanup(env, {...target, head: base}), /Stale/);
+  assert.deepEqual(states, []);
   config.denied = true;
   await assert.rejects(cleanup(env, target), /permission denied/);
-  assert.deepEqual(states, []);
+  assert.deepEqual(states, ['error']);
   assert.deepEqual(resolved, []);
 });

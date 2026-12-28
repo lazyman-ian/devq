@@ -16,6 +16,12 @@ permissions:
   pull-requests: write
   statuses: write
 
+# Serialize manual and automatic reviews through cleanup. Stale events
+# exit before calling the model and cannot evict a newer pending head.
+concurrency:
+  group: pr-review-${{ github.event.workflow_run.pull_requests[0].number || inputs.pr || github.event.workflow_run.head_sha }}
+  queue: max
+
 jobs:
   review:
     if: >-
@@ -24,9 +30,6 @@ jobs:
        github.event.workflow_run.path == '.github/workflows/review-request.yml' &&
        github.event.workflow_run.display_title == 'Request head review' &&
        github.event.workflow_run.conclusion == 'success')
-    concurrency:
-      group: pr-review-${{ github.event.workflow_run.head_sha || inputs.pr }}
-      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 16
     outputs:
