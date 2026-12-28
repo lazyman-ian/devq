@@ -196,6 +196,7 @@ fn registered(
 type Object<'a> = BTreeMap<String, &'a RawValue>;
 
 struct Change {
+    selected: PathBuf,
     before: Option<String>,
     after: String,
 }
@@ -235,7 +236,7 @@ impl Change {
             temp.as_file()
                 .set_permissions(current.metadata()?.permissions())?;
             ensure!(
-                read_settings(path)? == *before,
+                read_settings(path)? == *before && self.selected.canonicalize()? == path,
                 "settings changed, rerun init"
             );
             temp.persist(path)?;
@@ -283,6 +284,7 @@ impl Registration {
                 );
             }
         }
+        let selected = self.path.clone();
         if self.path.is_symlink() || self.path.try_exists()? {
             self.path = self
                 .path
@@ -354,7 +356,11 @@ impl Registration {
             &text[offset..]
         );
         self.command = Some(command);
-        self.change = Some(Change { before, after });
+        self.change = Some(Change {
+            selected,
+            before,
+            after,
+        });
         self.status = "would-add";
         Ok(())
     }

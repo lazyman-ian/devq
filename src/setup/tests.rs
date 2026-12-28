@@ -394,6 +394,28 @@ fn path_is_quoted_and_configuration_is_never_executed() {
 }
 
 #[test]
+fn retargeting_a_settings_link_invalidates_the_pending_edit() {
+    let home = fixture();
+    let link = home.path().join(".claude/settings.json");
+    fs::create_dir(link.parent().unwrap()).unwrap();
+    let old = home.path().join("old.json");
+    let new = home.path().join("new.json");
+    fs::write(&old, "{}").unwrap();
+    fs::write(&new, "{}").unwrap();
+    symlink(&old, &link).unwrap();
+    let mut plan = inspect(home.path(), "init --dry-run");
+    assert!(plan.ok);
+    fs::remove_file(&link).unwrap();
+    symlink(&new, &link).unwrap();
+    plan.apply();
+    assert!(!plan.ok);
+    assert_eq!(fs::read_link(link).unwrap(), new);
+    for file in [old, new] {
+        assert_eq!(fs::read_to_string(file).unwrap(), "{}");
+    }
+}
+
+#[test]
 fn busy_settings_are_unchanged_until_the_writer_releases_the_lock() {
     let root = fixture();
     let file = root.path().join(".claude/settings.json");
@@ -416,6 +438,7 @@ fn concurrent_settings_edit_wins() {
     fs::write(&file, "edited").unwrap();
     for before in [None, Some("{}".to_owned())] {
         let patch = Change {
+            selected: file.clone(),
             before,
             after: "new".into(),
         };
