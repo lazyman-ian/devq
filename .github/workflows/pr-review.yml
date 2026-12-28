@@ -16,6 +16,12 @@ permissions:
   pull-requests: write
   statuses: write
 
+# Serialize manual and automatic reviews through cleanup. Stale events
+# exit before calling the model and cannot evict a newer pending head.
+concurrency:
+  group: pr-review-${{ github.event.workflow_run.pull_requests[0].number || inputs.pr || github.event.workflow_run.head_sha }}
+  queue: max
+
 jobs:
   review:
     if: >-
@@ -24,16 +30,15 @@ jobs:
        github.event.workflow_run.path == '.github/workflows/review-request.yml' &&
        github.event.workflow_run.display_title == 'Request head review' &&
        github.event.workflow_run.conclusion == 'success')
-    concurrency:
-      group: pr-review-${{ github.event.workflow_run.head_sha || inputs.pr }}
-      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 16
+    outputs:
+      target: ${{ steps.review.outputs.target }}
     steps:
       # Always run trusted base code. Never check out or execute the PR.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/heads/main
+          ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
             .github/review.mjs
@@ -45,9 +50,40 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - name: Review changed lines via the Responses API
+        id: review
         env:
           GH_TOKEN: ${{ github.token }}
           OPENAI_API_KEY: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.head_repository.full_name == github.repository) && secrets.OPENAI_API_KEY || '' }}
           PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr }}
           EXPECTED_HEAD: ${{ github.event.workflow_run.head_sha }}
         run: node .github/review.mjs
+
+  cleanup:
+    needs: review
+    if: needs.review.outputs.target != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # resolveReviewThread requires write access. This job never receives the
+    # OpenAI key, PR checkout, artifacts or generated review content.
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/review.mjs
+            .github/findings.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Resolve unanswered bot threads on the reviewed head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_TARGET: ${{ needs.review.outputs.target }}
+        run: node .github/review.mjs --cleanup
