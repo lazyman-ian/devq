@@ -122,9 +122,29 @@ fn registered(
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .context("expected a nonempty PreToolUse command")?;
-            if !mentions_hook(cmd) {
+            // Claude's exec form passes args directly. Convert only the
+            // display value to shell form, leaving the registration intact.
+            let display;
+            let cmd = if let Some(args) = hook.get("args") {
+                ensure!(!mentions_hook(cmd), "review the mixed command and args");
+                if !is_devq(Path::new(cmd))
+                    || !args
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|arg| arg == "--hook"))
+                {
+                    continue;
+                }
+                ensure!(
+                    client.flag == CLAUDE.flag && *args == json!(["--hook"]),
+                    "review the custom devq hook arguments"
+                );
+                display = hook_command(Path::new(cmd))?;
+                display.as_str()
+            } else if mentions_hook(cmd) {
+                cmd
+            } else {
                 continue;
-            }
+            };
             ensure!(
                 !cmd.trim().contains(['\r', '\n']),
                 "review the multiline devq hook before installing"
@@ -138,6 +158,7 @@ fn registered(
             ensure!(
                 flag == "--hook"
                     && hook["async"] != true
+                    && hook["asyncRewake"] != true
                     && hook["enabled"] != false
                     && group["enabled"] != false
                     && group.get("if").is_none()
@@ -414,9 +435,7 @@ fn check(
         let dir = var(client.variable)
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(client.directory));
-        if (explicit && !has(client.flag))
-            || (!explicit && dir.is_absolute() && !dir.try_exists()?)
-        {
+        if explicit && !has(client.flag) {
             continue;
         }
         let mut r = Registration {
@@ -429,6 +448,17 @@ fn check(
             note: client.note,
             change: None,
         };
+        if !explicit && dir.is_absolute() {
+            match dir.try_exists() {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(e) => {
+                    r.error = Some(format!("check client directory: {e}"));
+                    registrations.push(r);
+                    continue;
+                }
+            }
+        }
         if let Err(e) = r.inspect(client, init, search.as_deref()) {
             r.error = Some(format!("{e:#}"));
         }

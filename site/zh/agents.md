@@ -31,6 +31,7 @@ devq doctor
 把 [示例配置](../examples/agent-hook.json) 中的 PreToolUse 组并入现有文件，保留其他设置。找不到 devq 时，用 `command -v devq` 查询完整路径。
 
 - Claude Code 使用 `$CLAUDE_CONFIG_DIR/settings.json`，默认是 `~/.claude/settings.json`。匹配器 `^[Bb]ash$` 同时支持 Bash 和 bash。
+  已有的 `"command": "devq"` 搭配 `"args": ["--hook"]` 也能识别。请关闭 `async` 和 `asyncRewake`，让客户端等待钩子返回判断。
 - Codex 使用 `$CODEX_HOME/hooks.json`，默认是 `~/.codex/hooks.json`。将示例的匹配器改为 `^Bash$`。无论自动还是手动配置，都要在 `/hooks` 核对并信任新增或变更的命令。
 - DSH Desktop 可通过 Claude Code hooks 插件复用同一份配置。`init` 不改 DSH 设置。修改匹配器后重启 DSH Desktop。
 

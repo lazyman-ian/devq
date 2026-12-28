@@ -57,6 +57,8 @@ client cannot find `devq` on its PATH, use the absolute executable path from
 - **Claude Code** uses `$CLAUDE_CONFIG_DIR/settings.json`, normally
   `~/.claude/settings.json`. The matcher `^[Bb]ash$`
   covers Claude Code's `Bash` and the lowercase `bash` used by DSH.
+  An existing `command` of `devq` with `args: ["--hook"]` also works.
+  Leave `async` and `asyncRewake` off so the client waits for the decision.
   See the [Claude Code hook reference](https://code.claude.com/docs/en/hooks).
 - **DSH Desktop** can reuse that file when its Claude Code hooks plugin
   points to it. `init` leaves DSH settings untouched. Restart Desktop after

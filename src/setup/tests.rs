@@ -149,6 +149,42 @@ note = "devq --hook"
 }
 
 #[test]
+fn discovery_errors_keep_other_clients_in_json_and_prevent_writes() {
+    let root = fixture();
+    let home = root.path();
+    symlink(".codex", home.join(".codex")).unwrap();
+    fs::create_dir(home.join(".claude")).unwrap();
+    for cmd in ["doctor --json", "init --json"] {
+        let report = inspect(home, cmd);
+        let data: Value = serde_json::from_str(&render(&report, cmd)).unwrap();
+        assert_eq!(data["ok"], false);
+        assert_eq!(data["clients"][0]["status"], "error");
+        assert!(data["clients"][0]["error"].is_string());
+        assert_eq!(data["clients"][1]["client"], "Claude Code");
+        assert!(data["clients"][1]["error"].is_null());
+        assert!(!home.join(".claude/settings.json").exists());
+    }
+}
+
+#[test]
+fn claude_exec_form_is_recognized_without_registering_a_second_hook() {
+    let root = fixture();
+    let home = root.path();
+    let file = home.join(".claude/settings.json");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    let mut hook = json!({"type":"command", "command":"devq", "args":["--hook"]});
+    for ok in [true, false] {
+        hook["asyncRewake"] = json!(!ok);
+        let original =
+            json!({"hooks":{"PreToolUse":[{"matcher":"^[Bb]ash$", "hooks":[hook]}]}}).to_string();
+        fs::write(&file, &original).unwrap();
+        assert_eq!(inspect(home, "init").ok, ok);
+        assert_eq!(inspect(home, "doctor").ok, ok);
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+}
+
+#[test]
 fn malformed_or_conflicting_hook_blocks_all_writes() {
     let root = fixture();
     let home = root.path();
@@ -180,6 +216,8 @@ fn malformed_or_conflicting_hook_blocks_all_writes() {
     assert!(registered(&[group.clone(), group.clone()], &CLAUDE, search).is_err());
     for (field, value) in [
         ("async", json!(true)),
+        ("asyncRewake", json!(true)),
+        ("args", json!([])),
         ("enabled", json!(false)),
         ("if", json!("test")),
         ("command", json!("'devq --hook")),
