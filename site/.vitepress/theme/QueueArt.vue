@@ -27,6 +27,9 @@ const wires = [
         <g v-if="cores[i]" fill="var(--job-color)">
           <rect v-for="n in cores[i]" :key="n" :x="20 + (n - 1) * 19" y="113" width="14" height="10" />
         </g>
+        <text v-else-if="cores[i] === undefined" x="20" y="123" font-size="16" fill="#b8b8ca">
+          {{ lang === 'zh-CN' ? '未提交' : 'Idle' }}
+        </text>
         <text v-else x="20" y="123" font-size="16" :fill="cores[i] === null ? 'var(--job-color)' : '#83eba5'">
           {{ cores[i] === null ? (lang === 'zh-CN' ? '等待中…' : 'Waiting…') : (lang === 'zh-CN' ? '已完成' : 'Done') }}
         </text>
@@ -64,7 +67,8 @@ const wires = [
 .signal { stroke-dasharray: 16 24 }
 @media (prefers-reduced-motion: no-preference) {
   .cursor { animation: blink 1.1s steps(1) 3 }
-  .playing .signal { animation: send .7s linear infinite }
+  .signal { animation: send .7s linear infinite paused }
+  .playing .signal { animation-play-state: running }
   @keyframes blink { 50% { opacity: 0 } }
   @keyframes send { to { stroke-dashoffset: -40 } }
 }

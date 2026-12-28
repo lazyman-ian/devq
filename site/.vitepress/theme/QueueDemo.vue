@@ -7,14 +7,21 @@ import QueueArt from './QueueArt.vue'
 const { lang } = useData()
 const zh = computed(() => lang.value === 'zh-CN')
 const jobs = ['cargo test', 'swift build', 'pnpm test']
-// Illustrative reservations on an eight-core budget. A null entry is waiting.
+const stepMs = 3500
+// A job appears on submission. A null reservation waits, zero means finished.
 const frames = [
-  { cores: [5, 3, null], text: 'All eight cores are reserved. pnpm waits.', cn: '8 核已全部预留，pnpm 正在等待。' },
-  { cores: [0, 3, 4], text: 'Cargo finishes. The waiting job starts.', cn: 'Cargo 完成，等待中的测试开始。' },
-  { cores: [0, 0, 0], text: 'All jobs finished. The pool is free.', cn: '所有任务完成，资源已释放。' }
+  { cores: [5], text: 'Cargo starts its tests and reserves five of eight cores.', cn: 'Cargo 开始测试，从 8 核预算中预留 5 核。' },
+  { cores: [5, 3], text: 'Swift takes the other three cores. Both jobs run together.', cn: 'Swift 用剩下的 3 核开始构建，两个任务并行运行。' },
+  { cores: [5, 3, null], text: 'pnpm joins the queue. All eight cores are reserved.', cn: 'pnpm 提交测试。8 核已全部预留，测试进入队列等待。' },
+  { cores: [3, 3, null], text: 'Cargo frees two cores. This pnpm run needs four to start.', cn: 'Cargo 释放 2 核。这次 pnpm 需要 4 核才能启动，继续等待。' },
+  { cores: [2, 2, 4], text: 'Cargo and Swift each free one more core. All three jobs run together.', cn: 'Cargo 和 Swift 又各释放 1 核。pnpm 启动，三个任务同时运行。' },
+  { cores: [0, 2, 4], text: 'Cargo finishes. Swift and pnpm continue on six cores.', cn: 'Cargo 测试完成，Swift 和 pnpm 继续运行，共预留 6 核。' },
+  { cores: [0, 0, 4], text: 'The Swift build finishes. Only pnpm is still running.', cn: 'Swift 构建完成，只剩 pnpm 在跑测试，预留 4 核。' },
+  { cores: [0, 0, 0], text: 'All three jobs finished. The full budget is available again.', cn: '三个任务全部完成，8 核预算都可以分配给新任务了。' }
 ]
-const index = ref(0)
-const frame = computed(() => frames[index.value])
+// Preview the full queue until the reader starts playback or selects a step.
+const index = ref(null)
+const frame = computed(() => frames[index.value ?? 2])
 const slots = computed(() => frame.value.cores.flatMap((n, i) => Array(n ?? 0).fill(i)))
 const finished = computed(() => index.value === frames.length - 1)
 const timer = ref(null)
@@ -34,11 +41,11 @@ function seek(i) {
 }
 function toggle() {
   if (timer.value) return pause()
-  if (finished.value) index.value = 0
+  if (index.value === null || finished.value) index.value = 0
   timer.value = setInterval(() => {
     index.value++
     if (finished.value) pause()
-  }, 3000)
+  }, stepMs)
 }
 onUnmounted(pause)
 </script>
@@ -62,7 +69,8 @@ onUnmounted(pause)
       <div class="jobs">
         <div v-for="(job, i) in jobs" :key="job" class="job" :data-job="i">
           <span class="name"><i></i>{{ job }}</span>
-          <span v-if="frame.cores[i] === null" class="waiting"><Icon name="clock" />{{ zh ? '等待' : 'Waiting' }}</span>
+          <span v-if="frame.cores[i] === undefined">{{ zh ? '未提交' : 'Idle' }}</span>
+          <span v-else-if="frame.cores[i] === null" class="waiting"><Icon name="clock" />{{ zh ? '等待' : 'Waiting' }}</span>
           <span v-else-if="frame.cores[i] === 0"><Icon name="check" />{{ zh ? '完成' : 'Done' }}</span>
           <span v-else class="running"><i></i>{{ zh ? '运行中' : 'Running' }}</span>
           <span>{{ frame.cores[i] ? frame.cores[i] + (zh ? ' 核' : ' cores') : '—' }}</span>
@@ -71,12 +79,13 @@ onUnmounted(pause)
       <div class="budget">
         <div class="capacity">{{ zh ? 'CPU 预留' : 'CPU reserved' }} <span>{{ slots.length }} / 8 {{ zh ? '核' : 'cores' }}</span></div>
         <div class="meter" aria-hidden="true"><i v-for="n in 8" :key="n" :data-job="slots[n - 1]" :style="{ '--slot': n - 1 }" /></div>
-        <div class="timeline">
+        <div class="timeline" :class="{ playing: !!timer }" :style="{ '--step-time': stepMs + 'ms' }">
+          <span aria-live="polite">{{ zh ? frame.cn : frame.text }}</span>
           <div role="group" :aria-label="zh ? '选择演示步骤' : 'Select demo step'">
-            <button v-for="(_, i) in frames" :key="i" @click="seek(i)"
+            <button v-for="(step, i) in frames" :key="i" @click="seek(i)"
+              :title="zh ? step.cn : step.text"
               :aria-label="zh ? '第 ' + (i + 1) + ' 步' : 'Step ' + (i + 1)" :aria-pressed="index === i" />
           </div>
-          <span aria-live="polite">{{ zh ? frame.cn : frame.text }}</span>
         </div>
       </div>
     </div>
@@ -96,7 +105,7 @@ onUnmounted(pause)
 }
 :global(.vp-doc .demo) { margin: 32px 0 }
 .demo .bar, .demo .play, .demo .lights, .demo .job span,
-.demo .capacity, .demo .timeline, .demo .timeline div { display: flex; align-items: center }
+.demo .capacity, .demo .timeline div { display: flex; align-items: center }
 .demo .bar {
   background: #25262f;
   border-bottom: 1px solid var(--rule);
@@ -142,7 +151,7 @@ onUnmounted(pause)
 .demo .running i { width: 7px; height: 7px; margin: 0 4px; background: currentColor; border-radius: 50% }
 .demo .capacity { justify-content: space-between; font-size: 14px; color: #c5c6d1 }
 .demo .capacity span { color: white }
-.demo .meter { display: flex; gap: 7px; margin: 14px 0 }
+.demo .meter { display: flex; gap: 7px; margin: 12px 0 }
 .demo .meter i {
   flex: 1;
   height: 32px;
@@ -151,20 +160,28 @@ onUnmounted(pause)
   transition: background .3s;
   transition-delay: calc(var(--slot) * 28ms);
 }
-.demo .timeline { gap: 15px; color: #c5c6d1; font: 14px/1.5 var(--vp-font-family-base); min-height: 42px }
-.demo .timeline button { width: 30px; height: 42px }
+.demo .timeline { color: #c5c6d1; font: 14px/1.5 var(--vp-font-family-base) }
+.demo .timeline span { display: block; min-height: 3em }
+.demo .timeline div { margin: 0 -3px -10px }
+.demo .timeline button { flex: 1; padding: 12px 3px }
 .demo .timeline button::after {
   content: '';
   display: block;
-  margin: auto;
-  background: #868792;
-  height: 7px;
-  width: 7px;
-  border-radius: 5px;
-  transition: width .25s, background .25s;
+  height: 5px;
+  background: #656673;
+  border-radius: 4px;
+  transition: background .25s;
 }
-.demo .timeline button:hover::after { background: #adaeb5 }
-.demo .timeline button[aria-pressed="true"]::after { background: white; width: 20px }
+.demo .timeline button:has(~ [aria-pressed="true"])::after { background: #b4b5bf }
+.demo .timeline button[aria-pressed="true"]::after { background: #ff834e }
+.demo .timeline button:not([aria-pressed="true"]):hover::after { background: white }
+@media (prefers-reduced-motion: no-preference) {
+  .demo .timeline.playing button[aria-pressed="true"]::after {
+    background: linear-gradient(to right, #ff834e 50%, #97482b 50%) 0 0 / 200% 100%;
+    animation: progress var(--step-time) linear;
+  }
+  @keyframes progress { from { background-position-x: 100% } }
+}
 @container (max-width: 850px) {
   .demo .screen { grid-template-columns: 1fr; padding: 0 6cqi }
   .demo .jobs, .demo .budget { padding: 20px 0; border: 0 }
@@ -181,7 +198,7 @@ onUnmounted(pause)
   .demo .job span { gap: 3px }
   .demo .job .name i { width: 7px; height: 7px; border-radius: 2px }
   .demo .capacity, .demo .timeline { font-size: 13px }
-  .demo .timeline { gap: 8px }
+  .demo .timeline button { padding-block: 16px }
   .demo .meter { gap: 4px; margin: 10px 0 }
   .demo .meter i { height: 24px; border-radius: 4px }
 }
