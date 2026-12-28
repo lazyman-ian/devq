@@ -49,6 +49,39 @@ try {
       }
       assert.deepEqual(labels.map(label => slots.filter(color => color === label).length), counts)
     }
+    async function checkViews(zh) {
+      const queue = button(zh ? '队列' : 'Queue')
+      const terminal = button(zh ? '终端' : 'Terminal')
+      const agent = button('Agent JSON')
+      assert.equal(await queue.getAttribute('aria-pressed'), 'true')
+      for (const [step, reserved, busy, room] of [[3, 8, 2, 0], [4, 6, 2, 2], [5, 8, 3, null]]) {
+        const seek = button(zh ? `第 ${step} 步` : `Step ${step}`)
+        await seek.click()
+        const waiting = room === null ? 0 : 1
+        // Keep the current view through each step change before switching.
+        const views = step === 4 ? [agent, terminal] : [terminal, agent]
+        for (const [i, view] of views.entries()) {
+          if (step === 3 || i === 1) await view.click()
+          assert.equal(await view.getAttribute('aria-pressed'), 'true')
+          assert.equal(await seek.getAttribute('aria-pressed'), 'true')
+          assert.equal(await page.locator('.demo .capacity span').innerText(), reserved + ' / 8 ' + (zh ? '核' : 'cores'))
+          assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+          if (view === terminal) {
+            const text = (await page.locator('.demo .terminal').textContent()).replace(/\s+/g, ' ')
+            assert(text.includes(`${busy} active`) && text.includes(`${waiting} waiting`))
+            assert.equal(text.includes('CPU budget'), !!waiting)
+            if (waiting) assert(text.includes(`4 / ${room} cores`))
+          } else {
+            const data = JSON.parse(await page.locator('.demo .json').textContent())
+            assert.deepEqual([data.pool.busy, data.pool.reserved_cores, data.waiting.count], [busy, reserved, waiting])
+            assert.deepEqual(data.waiting.jobs.map(j => [j.reason, j.required_cores, j.room_cores]),
+              waiting ? [['cpu-wait', 4, room]] : [])
+          }
+        }
+      }
+      await queue.click()
+      await checkCores([2, 2, 4], zh ? '核' : 'cores')
+    }
 
     await page.emulateMedia({ reducedMotion: 'reduce' })
     await page.clock.install()
@@ -145,6 +178,7 @@ try {
         for (const width of [375, 320]) {
           await page.setViewportSize({ width, height: 812 })
           if (!route) {
+            if (width === 320) await checkViews(prefix === 'zh/')
             const command = page.locator('.install code')
             assert(await command.evaluate(el => el.offsetHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1),
               'Install command wrapped at ' + width)
@@ -154,7 +188,7 @@ try {
       }
     }
     assert.deepEqual(errors, [])
-    console.log('Verified copy feedback, CPU allocations, playback, language switching, Chinese search and mobile layouts.')
+    console.log('Verified copy feedback, CPU allocations, terminal and JSON views, playback, languages, search and mobile layouts.')
   } finally {
     server.close()
   }

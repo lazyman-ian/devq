@@ -8,6 +8,18 @@ grants permission, or rewrites the input. Keep normal approvals in place.
 If your agent already runs devq 1.x, check the [upgrade guide](upgrading.md)
 before changing the executable. The hook command and event format are unchanged.
 
+## Read queue data from an agent
+
+Use `devq status --json` for a snapshot or `devq status --watch --json`
+for one JSON object per refresh. Check `pool.busy` and `waiting.count` first.
+If a job is waiting, `waiting.jobs[0]` gives the oldest job’s reason and
+the resources it needs. Treat a null reading as unknown.
+
+With the development build, set `DEVQ_OUTPUT=agent` in the agent’s environment
+to select JSON reports by default. This also silences routine queue and
+admission messages when running a command. Keep stderr for wait diagnostics
+and errors. The hook works independently of this setting.
+
 ## Connect an agent
 
 With devq 2.3 or later, preview the registration before adding it.
