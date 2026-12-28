@@ -12,6 +12,32 @@ For a small fix, open a pull request directly. For a new scheduling rule or
 a change to a default, describe the workload in an issue first so others can
 check how the change would affect their projects.
 
+## Automated PR review
+
+For a non-draft PR to main from a human with write access on a branch in
+this repository, each push triggers a review of the current PR diff. The
+required `PR review / P0-P1` status belongs to that head commit. Forks,
+bots and authors without write access receive an explicit exemption.
+
+- P0 (critical) and P1 (serious) findings request changes with inline
+  comments and fail the status. Push a fix for a fresh review. Resolving
+  a thread alone does not pass the check.
+- A clean review dismisses earlier change requests from this workflow and
+  resolves its unanswered threads. Finish discussions with replies manually.
+  P2 and P3 suggestions appear in the summary and do not block merging.
+- If only `cleanup` failed, open that PR review run and choose **Re-run
+  failed jobs** (`gh run rerun <run-id> --failed`). This reuses the successful
+  review without calling the model. The PR head, base and latest review run
+  must still match. Re-running all jobs calls the model again.
+- For a model timeout, quota error or incomplete response, use Actions → PR review
+  → Run workflow from main with the PR number after the problem clears.
+  An unavailable review blocks eligible PRs. The workflow sends text patches
+  to the OpenAI Responses API, up to six batches of 64,000 bytes. Split
+  changes that exceed the limit or have missing text patches.
+
+Run `node --test .github/test_review.mjs` on Node.js 24 for offline tests.
+Only the trusted workflow and scripts on main run with credentials.
+
 ## Documentation
 
 Use Node.js 24. In `site/`, run `npm ci --ignore-scripts` followed by
@@ -36,9 +62,27 @@ of the published website. On browsers with the Translator API, the optional
 local translation button translates added lines for reference. It may
 download a language pack and never overwrites the Chinese source.
 
-The manual CI workflow offers a macOS 26 trial for both architectures.
-Check the runner wait, cache, test and package timings in the job summary.
-The default PR and release jobs continue to use macOS 15 during the trial.
+## macOS checks
+
+PR and main checks try Apple Silicon on macOS 27 (`xcode-27`) first. If that
+job cannot start or fails, macOS 26 runs the same suite. The required
+`macOS / aarch64-apple-darwin` check accepts either complete native run,
+including packaging, clean installation and artifact upload. A fallback
+pass leaves a warning. Inspect the primary log for macOS 27 regressions.
+Intel remains a separate required check on macOS 15. Tagged releases keep
+both architectures on macOS 15. The manual macOS 26 trial stays separate.
+
+To restart the Apple Silicon pair, re-run **Apple Silicon (primary)** on
+the latest commit. GitHub also re-runs its dependent jobs. Re-running only
+the result job checks the existing evidence. The job summaries report the
+image, runner wait and build timings.
+
+For main and in-repository PRs to main, CI retries once if every failed
+architecture missed all its runners. The retry workflow runs from main,
+checks the current head and GitHub's assignment diagnostics, and starts
+any Apple retry at 27. A failed architecture with a real test failure
+stops automatic retries for the run.
+Run `node --test .github/test_retry_macos.mjs` to check the retry rules offline.
 
 ## Set up a checkout
 

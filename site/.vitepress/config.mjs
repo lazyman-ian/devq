@@ -46,11 +46,17 @@ export default defineConfig({
       ['meta', { property: 'og:description', content: description }],
       ['meta', { property: 'og:url', content: url }],
       ['meta', { property: 'og:image', content: homepage + 'share.png' }],
+      ['meta', { property: 'og:image:width', content: '1280' }],
+      ['meta', { property: 'og:image:height', content: '640' }],
+      ['meta', { property: 'og:image:alt', content: 'devq — Many terminals. One queue.' }],
       ['meta', { name: 'twitter:card', content: 'summary_large_image' }]
     ]
   },
   srcDir: 'content',
-  head: [['link', {rel: 'icon', href: '/devq/mark.svg'}]],
+  head: [
+    ['link', { rel: 'icon', href: '/devq/mark.svg' }],
+    ['link', { rel: 'apple-touch-icon', sizes: '180x180', href: '/devq/apple-touch-icon.png' }]
+  ],
   locales: {root: locale(false), zh: locale(true)},
   themeConfig: {
     logo: '/mark.svg',

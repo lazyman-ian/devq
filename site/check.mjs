@@ -6,7 +6,10 @@ const root = '.vitepress/dist/'
 const read = path => readFileSync(root + path, 'utf8')
 const base = new URL(homepage)
 const sitemap = read('sitemap.xml')
-assert(statSync(root + 'share.png').size < 1_000_000)
+for (const asset of ['share.png', 'banner.png']) {
+  const size = statSync(root + asset).size
+  assert(size > 0 && size < 1_000_000, asset)
+}
 for (const lang of ['', 'zh/']) {
   assert(read(lang + 'index.html').includes('brew install lazyman-ian/goku/devq'))
   assert(read(lang + 'guide.html').includes('cargo test'))
