@@ -8,7 +8,8 @@ mod targets;
 mod tests;
 
 use hook::finite_segment;
-pub use hook::hook_result;
+pub(crate) use hook::literal_words;
+pub use hook::requires_queue;
 pub use limits::prepare;
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -619,7 +620,7 @@ pub fn exclusive_locks(
     locks
 }
 
-fn executable_file(path: &Path) -> bool {
+pub(crate) fn executable_file(path: &Path) -> bool {
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };

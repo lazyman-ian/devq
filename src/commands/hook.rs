@@ -1,7 +1,6 @@
 //! Shell inspection only. Never run, expand or rewrite the caller's command.
 use super::{assignment, basename, executable, first, has, node_entry, GATE_SCRIPT};
 use regex::Regex;
-use serde_json::{json, Value};
 use std::iter::Peekable;
 use std::str::Chars;
 use std::sync::LazyLock;
@@ -300,7 +299,7 @@ pub(super) fn chain(text: &str) -> Option<Vec<Vec<String>>> {
     (!parts.last()?.is_empty()).then_some(parts)
 }
 
-pub(super) fn literal_words(text: &str) -> Option<Vec<String>> {
+pub(crate) fn literal_words(text: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut lexer = Lexer::new(text, false);
     while let Some(word) = lexer.word().ok()? {
@@ -361,32 +360,10 @@ pub fn needs_queue(command: &str) -> bool {
     needs_queue_at(command, 0, None)
 }
 
-pub fn hook_result(payload: &Value, registry: &crate::plugins::Registry) -> Value {
-    if !matches!(
-        payload["tool_name"].as_str(),
-        Some("Bash" | "bash" | "exec_command")
-    ) {
-        return json!({});
-    }
-    let input = &payload["tool_input"];
-    let command = input
-        .get("command")
-        .or_else(|| input.get("cmd"))
-        .and_then(Value::as_str);
-    let cwd = payload["cwd"]
-        .as_str()
-        .map(std::path::Path::new)
-        .filter(|p| p.is_absolute())
-        .unwrap_or(std::path::Path::new("."));
-    if !command.is_some_and(|s| needs_queue_at(s, 0, Some((registry, cwd)))) {
-        return json!({});
-    }
-    json!({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "deny",
-        "permissionDecisionReason": ("Local workload queue: run this finite build/verify/E2E step through devq -- command [args]. \
-             For a compound check, pass bash -lc with the original check quoted as one argument. \
-             Keep git/publish/deploy steps separate. Preserve the project's checks and normal approvals; \
-             do not modify repository files just to apply this machine-local budget.")
-    }})
+pub fn requires_queue(
+    command: &str,
+    cwd: &std::path::Path,
+    registry: &crate::plugins::Registry,
+) -> bool {
+    needs_queue_at(command, 0, Some((registry, cwd)))
 }

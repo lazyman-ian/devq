@@ -27,6 +27,29 @@ Direct and nested routes leave before pool admission. A nested command
 inherits its enclosing budget. See [scheduling](scheduling.md) for the
 resource rules and [agent integration](agents.md) for the hook boundary.
 
+## Where a new integration belongs
+
+| Change | Start here | Contract to preserve |
+| --- | --- | --- |
+| A new assistant or editor | [Client protocols](../src/clients.rs) | Decode the command and absolute working directory. Ask the [shell classifier](../src/commands/hook.rs) once and encode the result in the client's protocol. |
+| A new wrapper or worker flag | [Launcher resolution](../src/commands/limits/launcher.rs) and [tool limits](../src/commands/limits.rs) | Keep the wrapper and executable intact. Apply the allocated ceiling to the tool's own arguments, honoring smaller limits and argument separators. |
+| A new operating system | [Platform selection](../src/platform.rs) and the [macOS implementation](../src/platform/macos.rs) | Provide the per-user queue directory, shared clock, host readings, child resource usage, and release notifications. Keep the queue format stable. |
+
+Clients that use the same PreToolUse payload share an adapter. A hook can
+decline an unwrapped finite job or return no decision. It never grants
+permission or launches the job. The foreground CLI owns execution. For
+example, with `pnpm exec -- vitest run`, launcher resolution identifies
+`vitest` and the worker adapter changes only the arguments after it.
+For project markers and environment limits, check the [plugin rules](plugins.md)
+before adding a native adapter.
+
+macOS is the only supported platform. The build selects its backend at
+compile time. [Host sampling](../src/host.rs) owns retries and test readings.
+The backend keeps Mach, Foundation and kqueue calls out of admission.
+Missing readings remain unknown. The queue still uses Unix file locks,
+file descriptors and signal handling. A non-Unix port must also provide
+equivalent ownership, cancellation and argument handling.
+
 ## Why these boundaries matter
 
 **Keep foreground ownership local.** A central scheduler could maintain
@@ -75,7 +98,7 @@ cannot guarantee a start time.
   Exercise ordering with explicit arrival times and process IDs in the
   [waiter tests](../src/scheduler/waiters.rs).
 - For changes to ownership, signals or wakeups run the
-  [compatibility](../tests/queue_compat.py) and [contention](../tests/contention.py)
+  [compatibility](../tests/queue_compat.mjs) and [contention](../tests/contention.mjs)
   suites through [the check script](../scripts/check.sh). These use isolated
   fixture locks and real competing processes. Keep the tick cache, waiter
   extension and whole-core slot prefix readable across versions.

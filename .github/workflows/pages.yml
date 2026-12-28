@@ -59,7 +59,7 @@ jobs:
           URL: ${{ steps.preview.outputs.artifact-url }}
         run: |
           echo "[Download the preview and translation worksheet]($URL)" >> "$GITHUB_STEP_SUMMARY"
-          echo "Unzip, run \`python3 -m http.server --bind 127.0.0.1 8080\` there and open http://127.0.0.1:8080/devq/ or review.html." >> "$GITHUB_STEP_SUMMARY"
+          echo "Unzip, run \`npx --yes http-server@14.1.1 -a 127.0.0.1 -p 8080\` there and open http://127.0.0.1:8080/devq/ or review.html." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:

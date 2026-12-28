@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.3.0 — 2026-12-28
+
+- Preview Codex and Claude Code hooks with `devq init --dry-run`. Run
+  `devq init` to add missing registrations. Existing matching hooks stay
+  unchanged. Review new Codex commands in `/hooks`.
+- Run `devq doctor` to check user settings, plugins and the built-in handler
+  without writing files. Both commands accept `--codex`, `--claude` and
+  `--json`. See the [agent guide](https://github.com/lazyman-ian/devq/blob/v2.3.0/docs/agents.md).
+- Use `devq -- init` or `devq -- doctor` if a script previously ran an
+  external program with either name. The 2.x queue and lock formats remain
+  compatible.
+- Separate macOS resource sampling, assistant protocols and command launchers.
+  The CLI and hook stay native. Contributor tests and release tooling use
+  Node.js 24 built-ins instead of Python.
+
 ## 2.2.0 — 2026-12-28
 
 - Use `devq --max-wait 30s -- cargo test` to limit the total wait for

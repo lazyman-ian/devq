@@ -1,6 +1,6 @@
 [package]
 name = "devq"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 description = "A shared, adaptive build and test queue for macOS"
 repository = "https://github.com/lazyman-ian/devq"
@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = {version="1",features=["float_roundtrip"]}
+serde_json = {version="1",features=["float_roundtrip","raw_value"]}
 regex = "1"
 sha2 = "0.10"
 memchr = "2"
@@ -22,6 +22,7 @@ rusqlite = "0.37"
 chrono = { version = "0.4", default-features=false,features=["clock"] }
 tempfile = "3"
 wait-timeout = "0.2"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [profile.release]
 opt-level = 3

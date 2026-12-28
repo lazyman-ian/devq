@@ -1,5 +1,6 @@
 //! Preserve the caller's terminal and exit status. Single foreground job per invocation.
 mod sampling;
+use crate::platform::{child_usage, ChildUsage};
 use crate::scheduler::Admission;
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -12,6 +13,12 @@ use std::{
     time::Duration,
 };
 use wait_timeout::ChildExt;
+
+// All Rust unit tests share a descriptor table. While spawning, a child can
+// briefly hold other tests' flock descriptors until close-on-exec runs. Spawn
+// tests take the write side, immediate lock-release checks take the read side.
+#[cfg(test)]
+pub static TEST_PROCESS_FDS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 static PID: AtomicI32 = AtomicI32::new(0);
@@ -108,22 +115,10 @@ pub fn exec(args: &[String], env: &HashMap<String, String>) -> i32 {
     64
 }
 
-fn usage() -> libc::rusage {
-    unsafe {
-        let mut usage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage);
-        usage
-    }
-}
-fn cpu(usage: &libc::rusage) -> f64 {
-    let user = usage.ru_utime;
-    let sys = usage.ru_stime;
-    (user.tv_sec + sys.tv_sec) as f64 + (user.tv_usec + sys.tv_usec) as f64 / 1e6
-}
 fn measured_wait(
     child: &mut Child,
     start: f64,
-    before: Option<libc::rusage>,
+    before: Option<ChildUsage>,
     admission: &mut Admission,
     details: &mut Value,
 ) -> io::Result<ExitStatus> {
@@ -155,11 +150,9 @@ fn measured_wait(
         return Ok(status);
     };
     let elapsed = (crate::monotonic() - start).max(0.001);
-    let after = usage();
-    let seconds = (cpu(&after) - cpu(&before)).max(0.);
-    samples.peak = samples
-        .peak
-        .max((after.ru_maxrss.max(0) as u64).div_ceil(1 << 20));
+    let after = child_usage();
+    let seconds = (after.seconds - before.seconds).max(0.);
+    samples.peak = samples.peak.max(after.peak_mib);
     details["peak_mib"] = json!(samples.peak);
     let held = admission.current();
     samples.account(elapsed, held, held, held);
@@ -179,7 +172,7 @@ pub fn run(
     details: &mut Value,
 ) -> Result<i32> {
     let start = crate::monotonic();
-    let before = measured.then(usage);
+    let before = measured.then(child_usage);
     crate::check_cancel()?;
     let mut child = match command(args, env).spawn() {
         Ok(p) => p,

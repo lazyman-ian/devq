@@ -25,7 +25,7 @@ onUnmounted(() => clearTimeout(reset))
 
 const links = [
   ['scheduling', 'terminal', 'devq why', 'Preview a job', '预览任务', 'Check worker limits and locks before you run a command.', '不启动命令，就能查看并发上限和互斥锁。'],
-  ['agents', 'layers', 'devq --hook', 'Connect an agent', '接入编程助手', 'Send builds from Claude Code and Codex to the same queue.', '让 Claude Code 和 Codex 的构建进入同一队列。'],
+  ['agents', 'layers', 'devq init --dry-run', 'Connect an agent', '接入编程助手', 'Send builds from Claude Code and Codex to the same queue.', '让 Claude Code 和 Codex 的构建进入同一队列。'],
   ['plugins', 'sliders', 'devq plugins', 'Set your own limits', '自定义并发上限', 'Add a rule for your team’s tools with a single JSON file.', '用一个 JSON 文件，为团队的工具添加调度规则。']
 ]
 </script>

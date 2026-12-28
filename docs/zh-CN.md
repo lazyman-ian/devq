@@ -99,6 +99,13 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 | `devq plugins` | 查看本机已启用和已停用的插件 |
 | `devq --show-policy` | 查看生效的配置、传感器读数和本地路径 |
 | `devq --hook` | 从标准输入读取 PreToolUse 事件并判断是否需要排队 |
+| `devq init --dry-run` | 预览 Codex 和 Claude Code 将使用的配置文件和命令 |
+| `devq init` | 为检测到的客户端补齐用户级钩子 |
+| `devq doctor` | 只读检查钩子注册、调度策略和插件 |
+
+从 2.3 起，可用 `--codex` 或 `--claude` 指定客户端。新增 Codex 钩子后，
+请在 `/hooks` 中核对命令并确认信任。详见[接入编程助手](agents.md)。
+若要运行名为 `init` 或 `doctor` 的外部程序，请在程序名前加 `--`，例如 `devq -- init`。
 
 ### 限制排队时间
 

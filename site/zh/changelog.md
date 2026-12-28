@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2.3.0
+
+- 用 `devq init --dry-run` 预览 Codex 和 Claude Code 的钩子，再用 `devq init` 补齐注册。已有的匹配项保持不变。新增 Codex 钩子后请在 `/hooks` 核对命令。
+- 用 `devq doctor` 只读检查用户设置、插件和内置处理器。两条命令均支持 `--codex`、`--claude` 和 `--json`。详见[接入编程助手](agents.md)。
+- 旧脚本若运行名为 `init` 或 `doctor` 的外部程序，请改用 `devq -- init` 或 `devq -- doctor`。2.x 的队列和锁格式保持兼容。
+- 分离 macOS 资源采集、助手协议和命令启动逻辑。CLI 和钩子仍使用原生程序，开发验证和发布工具改用 Node.js 24 内置模块，移除 Python 依赖。
+
 ## 2.2.0
 
 - 用 `devq --max-wait 30s -- cargo test` 限制资源锁和资源池准入的总等待时间。超时会提示 `command not started` 并返回 124。默认仍可一直等待。已启动的命令保留自身退出码，也可能返回 124。

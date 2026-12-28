@@ -431,23 +431,17 @@ pub(super) fn admit(
 mod tests {
     use super::*;
 
-    #[test]
-    fn adjustment_keeps_original_lock_and_skips_a_busy_gate() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let base = dir.path().join("queue");
-        let gate = admission_gate(&base)?;
-        let paths = slot_paths(&base, 3);
-        let owner = open_lock(&paths[0], true)?;
+    fn claimed_job(base: &Path, start: f64) -> Result<Admission> {
+        let owner = open_lock(&slot_paths(base, 1)[0], true)?;
         flock(&owner, true)?;
-        let start = monotonic() - 10.;
         publish(&owner, (12, 4096), start)?;
-        let mut job = Admission {
+        Ok(Admission {
             slot: 1,
             workers: 3,
             _exclusive: vec![],
             claim: Slot {
                 owner,
-                base: base.clone(),
+                base: base.to_owned(),
                 start,
                 pressure_test: false,
                 phases: vec![(5000, 7000, 24)],
@@ -456,7 +450,45 @@ mod tests {
                 number: 1,
                 workers: 3,
             },
-        };
+        })
+    }
+
+    #[test]
+    fn foreground_exit_records_normalized_usage_before_releasing_the_slot() -> Result<()> {
+        let _guard = crate::child::TEST_PROCESS_FDS.write().unwrap();
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("queue");
+        let mut job = claimed_job(&base, monotonic())?;
+        let mut details = json!({});
+        let mut started = None;
+        let code = crate::child::run(
+            &["/bin/sh".into(), "-c".into(), "exit 23".into()],
+            &Default::default(),
+            &mut job,
+            true,
+            &mut started,
+            &mut details,
+        )?;
+        assert_eq!(code, 23);
+        assert!(started.is_some());
+        assert!(details["peak_mib"].as_u64().unwrap() > 0);
+        assert!(details["cpu_seconds_exit"].as_f64().unwrap() >= 0.);
+        let paths = slot_paths(&base, 1);
+        assert_eq!(scan(&paths)?.0.active, 1);
+        drop(job);
+        assert_eq!(scan(&paths)?.0.active, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn adjustment_keeps_original_lock_and_skips_a_busy_gate() -> Result<()> {
+        let _guard = crate::child::TEST_PROCESS_FDS.read().unwrap();
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("queue");
+        let gate = admission_gate(&base)?;
+        let paths = slot_paths(&base, 3);
+        let start = monotonic() - 10.;
+        let mut job = claimed_job(&base, start)?;
         assert_eq!(job.protect_phase(2., (1, 128)), (1, 128));
         assert_eq!(job.protect_phase(3., (1, 128)), (12, 128));
         assert_eq!(job.protect_phase(6., (20, 128)), (20, 128));
@@ -494,6 +526,7 @@ mod tests {
 
     #[test]
     fn claims_require_live_owners_and_complete_data() -> Result<()> {
+        let _guard = crate::child::TEST_PROCESS_FDS.read().unwrap();
         let dir = tempfile::tempdir()?;
         let base = dir.path().join("queue");
         let paths = slot_paths(&base, 3);

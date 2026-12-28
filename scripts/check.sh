@@ -9,8 +9,8 @@ cargo test --locked
 cargo build --locked --release
 target="${CARGO_TARGET_DIR:-target}"
 cp assets/dev_limit_jest.cjs "$target/release/"
-python3 -B tests/cli.py "$target/release/devq"
-python3 -B tests/plugins.py "$target/release/devq"
+node tests/cli.mjs "$target/release/devq"
+node tests/plugins.mjs "$target/release/devq"
 cargo build --locked --features fixtures
-python3 -B tests/queue_compat.py "$target/debug/devq"
-python3 -B tests/contention.py "$target/debug/devq"
+node tests/queue_compat.mjs "$target/debug/devq"
+node tests/contention.mjs "$target/debug/devq"

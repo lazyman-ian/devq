@@ -146,6 +146,14 @@ every 200 ms. Shared pages can count more than once.
 | `devq plugins` | List enabled and disabled local plugins |
 | `devq --show-policy` | Show active settings, sensors and local paths |
 | `devq --hook` | Evaluate a PreToolUse JSON event from stdin |
+| `devq init --dry-run` | Preview the files and commands for Codex and Claude Code |
+| `devq init` | Add missing user hooks for the detected clients |
+| `devq doctor` | Check hook registrations, policy and plugins without writing files |
+
+Starting in 2.3, use `--codex` or `--claude` to select a client. Review new
+Codex hooks in `/hooks`. See [agent setup](docs/agents.md) for trust and
+verification. To run an external program named `init` or `doctor`, put
+`--` before its name, for example `devq -- init`.
 
 ### Queue deadlines
 

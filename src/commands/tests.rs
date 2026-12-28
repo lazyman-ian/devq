@@ -1,7 +1,7 @@
 use super::*;
 
 fn hook_result(event: &serde_json::Value) -> serde_json::Value {
-    hook::hook_result(event, &Default::default())
+    crate::clients::pre_tool_use(event, &Default::default(), Path::new("devq"))
 }
 use serde_json::json;
 use std::collections::HashMap;
@@ -219,6 +219,10 @@ fn caps_respect_wrappers_lower_limits_and_tool_delimiters() {
             "turbo run build --concurrency=3",
         ),
         ("pnpm verify", "pnpm verify"),
+        (
+            "env CI=1 npm exec -- node node_modules/jest/bin/jest.js -w 0.01% -- -w 8",
+            "env CI=1 npm exec -- node node_modules/jest/bin/jest.js --maxWorkers=1 -- -w 8",
+        ),
     ] {
         assert_eq!(
             limits::cap_command(&words(cmd), 3, &env),
