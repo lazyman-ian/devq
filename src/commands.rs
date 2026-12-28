@@ -11,7 +11,6 @@ use hook::finite_segment;
 pub use hook::hook_result;
 pub use limits::prepare;
 use regex::Regex;
-use sha2::{Digest, Sha256};
 use std::env;
 use std::ffi::CString;
 use std::fs;
@@ -605,7 +604,7 @@ pub fn exclusive_locks(
     else {
         return vec![resource.into()];
     };
-    let key = format!("{:x}", Sha256::digest(root.as_os_str().as_bytes()));
+    let key = crate::sha256_hex(root.as_os_str().as_bytes());
     let mut locks = vec![format!("dev-limit-worktree-{}.lock", &key[..16])];
     if !force
         && device.is_none()

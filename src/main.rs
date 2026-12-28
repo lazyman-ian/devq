@@ -21,6 +21,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+// Match hashlib.sha256(data).hexdigest() for history keys, locks and script checks.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
 fn home() -> PathBuf {
     env::home_dir().expect("cannot determine home directory")
 }
@@ -714,6 +726,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sha256_hex_preserves_leading_zeroes() {
+        assert_eq!(
+            sha256_hex(b"286"),
+            "00328ce57bbc14b33bd6695bc8eb32cdf2fb5f3a7d89ec14a42825e15d39df60"
+        );
+    }
+
     #[test]
     fn unified_jobs_ignore_old_counts_and_keep_locks() -> Result<()> {
         let dir = tempfile::tempdir()?;

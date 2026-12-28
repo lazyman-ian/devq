@@ -37,6 +37,18 @@ fn compatible_compact_python_digests() {
 }
 
 #[test]
+fn python_digest_distinguishes_raw_bytes_from_literal_escapes() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let raw = crate::argv::decode(std::ffi::OsString::from_vec(b"raw-\xff".to_vec()));
+    let args = [raw, r"\u0000ff".into()];
+    assert_eq!(
+        profile_key(Path::new("/tmp/abc"), &args, "other"),
+        "a772e895b12cac6fb591e545a162ea6ba1e1eea59c3759a43649599a6f91997c"
+    );
+}
+
+#[test]
 fn disabled_and_invalid_policy() {
     for x in [V::Null, json!({})] {
         assert_eq!(history_policy(&x).unwrap(), V::Null);

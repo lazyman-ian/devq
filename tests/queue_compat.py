@@ -258,15 +258,15 @@ class QueueTests(unittest.TestCase):
                 self.assertEqual(self.locks(args, self.worktree("w" + args[0].replace("/", "")), mode), [])
 
     def test_a_worktree_with_its_own_ports_shares_them_with_no_other(self):
-        a, b, old = self.worktree("a"), self.worktree("b"), self.worktree("old", own_ports=False)
+        a, b, old = self.worktree("目录"), self.worktree("b"), self.worktree("old", own_ports=False)
+        legacy_key = hashlib.sha256(os.fsencode(a)).hexdigest()[:16]
         for args, mode in [(["bash", "scripts/push-gate.sh"], None), (["git", "push", "-u", "origin", "x"], None),
                            (["/x/source/pre-push"], "--exclusive"), (["pnpm", "test:e2e", "account.spec.ts"], None),
                            (["bash", "-lc", "cd app && pnpm test:accept"], None),
                            (["bash", "scripts/prepush.sh"], None)]:
             with self.subTest(args=args):
                 own = self.locks(args, a, mode)
-                self.assertEqual(len(own), 1)
-                self.assertNotEqual(own, ["dev-limit-shared.lock"])
+                self.assertEqual(own, [f"dev-limit-worktree-{legacy_key}.lock"])
                 self.assertEqual(own, self.locks(args, a / "app", mode))
                 self.assertNotEqual(own, self.locks(args, b, mode))
                 self.assertEqual(self.locks(args, old, mode), ["dev-limit-shared.lock"])
