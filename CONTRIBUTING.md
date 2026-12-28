@@ -25,7 +25,11 @@ bots and authors without write access receive an explicit exemption.
 - A clean review dismisses earlier change requests from this workflow and
   resolves its unanswered threads. Finish discussions with replies manually.
   P2 and P3 suggestions appear in the summary and do not block merging.
-- For a timeout, quota error or incomplete response, use Actions → PR review
+- If only `cleanup` failed, open that PR review run and choose **Re-run
+  failed jobs** (`gh run rerun <run-id> --failed`). This reuses the successful
+  review without calling the model. The PR head, base and latest review run
+  must still match. Re-running all jobs calls the model again.
+- For a model timeout, quota error or incomplete response, use Actions → PR review
   → Run workflow from main with the PR number after the problem clears.
   An unavailable review blocks eligible PRs. The workflow sends text patches
   to the OpenAI Responses API, up to six batches of 64,000 bytes. Split
