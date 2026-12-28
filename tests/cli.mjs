@@ -68,6 +68,25 @@ function clientHome(t) {
   return fixture
 }
 
+test('agent output uses the JSON reports and preserves the hook protocol', t => {
+  const { call } = clientHome(t)
+  const env = { DEVQ_OUTPUT: 'agent' }
+  const status = JSON.parse(call(['status', '--json']))
+  for (const args of [[], ['status']]) {
+    const report = JSON.parse(call(args, { env }))
+    // Live pressure and pool occupancy can change between snapshots.
+    assert.equal(report.pool.cores, status.pool.cores)
+    assert.equal(report.workers, status.workers)
+    assert.ok('waiting' in report && 'recent_hour' in report)
+  }
+  for (const args of [['plugins'], ['init', '--dry-run', '--codex'], ['doctor', '--codex']]) {
+    const code = args[0] === 'doctor' ? 1 : 0
+    assert.deepEqual(JSON.parse(call(args, { env, code })), JSON.parse(call([...args, '--json'], { code })))
+  }
+  const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'cargo test' } })
+  assert.equal(call(['--hook'], { input, env }), call(['--hook'], { input }))
+})
+
 function checkRegistration(group, matcher) {
   assert.equal(group.matcher, matcher)
   assert.equal(group.hooks.length, 1)
@@ -219,6 +238,28 @@ test('explanations never execute', t => {
   const report = JSON.parse(call(['--explain', '--', 'touch', 'not-created']))
   assert.deepEqual([report.lane, report.worker_ceiling], ['pool', Math.min(2, budget())])
   assert.ok(!existsSync(join(home, 'not-created')))
+})
+
+test('why selects the same JSON decision as --explain for pool and direct jobs', t => {
+  const { call } = cli(t)
+  const env = { DEVQ_OUTPUT: 'agent' }
+  const decision = (args, options) => {
+    // Ignore volatile sensor values, but compare all scheduling fields.
+    const { available_mib, memory, ...info } = JSON.parse(call(args, options))
+    return info
+  }
+  const cmd = ['--', 'cargo', 'test', '--json']
+  const args = ['--single', '--max-wait', '2s', ...cmd]
+  const pool = decision(['--explain', ...args])
+  assert.deepEqual([pool.lane, pool.worker_ceiling, pool.max_wait_ms], ['pool', 1, 2000])
+  assert.deepEqual(decision(['why', '--single', '--json', ...args.slice(1)]), pool)
+  assert.deepEqual(decision(['why', ...args], { env }), pool)
+  call(['why', '--json', '--json', ...cmd], { code: 64 })
+  const stream = ['--', 'adb', 'logcat']
+  const direct = decision(['--explain', ...stream])
+  assert.equal(direct.lane, 'direct')
+  assert.deepEqual(decision(['why', '--json', ...stream]), direct)
+  assert.deepEqual(decision(['why', ...stream], { env }), direct)
 })
 
 test('max wait is optional and applies only to the queue', t => {

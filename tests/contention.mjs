@@ -165,6 +165,22 @@ test('expired waiter loses priority even if a busy gate prevents cleanup', async
   assert.ok(!existsSync(q.path('unexpected')))
 })
 
+test('agent output keeps child streams and exit status, wait and timeout notices', async t => {
+  const q = fixture(t)
+  q.env.DEVQ_OUTPUT = 'agent'
+  const job = q.launch(['/bin/sh', '-c', 'echo "$1"; echo warning >&2; exit 37', 'sh', '--json'])
+  assert.equal(await job.finish(37), '--json\n')
+  assert.equal(job.err, 'warning\n')
+  assert.equal(q.last().exit_code, 37)
+
+  q.hold(shared)
+  const blocked = q.launch(pending, { options: ['--exclusive', '--max-wait=250ms'] })
+  await q.expired(blocked)
+  assert.match(blocked.err, /waiting for machine lock/)
+  assert.match(blocked.err, /queue timeout, command not started/)
+  assert.doesNotMatch(blocked.err, /\x1b|pool queue|pool slot/)
+})
+
 test('a running child can outlive max wait and itself exit with 124', async t => {
   const q = fixture(t)
   const job = q.launch(['/bin/sh', '-c', '/bin/sleep .4; echo "$DEV_LIMIT_WORKERS"; exit 124'],

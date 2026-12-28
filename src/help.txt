@@ -2,10 +2,14 @@ devq   Share a build and test budget across projects on macOS
 
 Usage
   devq [--single|--exclusive] [--max-wait DURATION] [--] command [args...]
-  devq why [--single|--exclusive] [--max-wait DURATION] [--] command [...]
-  devq status [--watch] [--json]                  Show the pool and pressure, optionally every 2s
+  devq why [--json] [--single|--exclusive] [--max-wait DURATION] -- command
+
+Inspect
+  devq status [--watch] [--json]                  Show the pool and pressure
   devq init [--dry-run] [--codex] [--claude] [--json]  Register user hooks
-  devq doctor [--codex] [--claude] [--json]       Check settings and hooks without writing
+  devq doctor [--codex] [--claude] [--json]       Check settings and hooks
+
+Automation
   devq --explain -- command [...]                 Print the decision as JSON
   devq --show-policy                              Print effective settings and paths
   devq --queue-review | --queue-status            Update or read a local queue summary
@@ -18,6 +22,14 @@ Examples
   devq --max-wait 30s -- cargo test
   devq why -- pnpm test
   devq status --watch
+  devq why --json -- cargo test
+  DEVQ_OUTPUT=agent devq status --watch
+
+Options
+  --json              Print one JSON report per snapshot. Watch updates every 2s.
+  DEVQ_OUTPUT=agent   Default to JSON reports and skip routine queue messages.
+  NO_COLOR=1          Disable terminal colors. CLICOLOR=0 also works.
+  TERM=dumb           Use plain text without meters or screen clearing.
 
 Mobile development
   devq -- xcrun simctl list devices
@@ -27,10 +39,11 @@ Device queries share the CPU and memory pool. Finite actions serialize per group
 (ios-simulator, ios-device, android-device). Recognized interactive debugging
 and live logs run directly without a slot or lock unless explicitly queued.
 
-init and doctor detect existing client directories by default. Review Codex hooks in /hooks.
+init and doctor detect installed clients. Review Codex hooks in /hooks.
 DSH Desktop can share the Claude Code hook via its plugin.
-Use -- before a command named init, doctor, why, plugins or status. Keep Git and publishing separate.
---single caps workers at one. --exclusive requests the machine lock. Both use the same pool.
+Use -- before a command named init, doctor, why, plugins or status.
+Keep Git and publishing separate. --single caps workers at one.
+--exclusive requests the machine lock. Both use the same pool.
 --max-wait limits queue time across locks and pool admission. Use a positive whole
 duration such as 250ms, 30s or 2m. Default unlimited. On expiry devq reports
 "queue timeout, command not started" on stderr and exits 124. Running commands

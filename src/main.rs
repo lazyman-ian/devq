@@ -6,6 +6,7 @@ mod clients;
 mod commands;
 mod history;
 mod host;
+mod output;
 mod platform;
 mod plugins;
 mod scheduler;
@@ -354,7 +355,7 @@ impl Job {
         child::install_handlers()?;
         let measured = !self.plan.is_null() && policy.cfg["enabled"] == true;
         let mut details = json!({});
-        let summary = if measured {
+        if measured {
             details = json!({"profile":self.plan["key"],"family":self.plan["family"],"request_mib":self.plan["need"],"samples":self.plan["forecast"]["samples"],
             "reason":self.reason});
             if self.plan["scope"].is_string() {
@@ -376,17 +377,8 @@ impl Job {
                     details[format!("forecast_{field}")] = v.clone()
                 }
             }
-            format!(
-                ", samples={} request={} MiB",
-                details["samples"], details["request_mib"]
-            )
-        } else {
-            String::new()
-        };
-        eprintln!(
-            "devq: pool queue ({}), worker ceiling={}{summary}",
-            self.reason, self.workers
-        );
+        }
+        output::queued(&self.reason, self.workers, &details);
         let paths = history::log_paths(base);
         let (queued_at, queued) = (wall(), monotonic());
         let wait = scheduler::Wait::new(queued, max_wait_ms);
@@ -417,11 +409,10 @@ impl Job {
             env.insert("DEV_LIMIT_ACTIVE".into(), "1".into());
             env.insert("DEV_LIMIT_LANE".into(), "pool".into());
             let cmd = self.prepare(args, &mut env);
-            eprintln!(
-                "devq: pool slot={} workers={} decision={}",
+            output::admitted(
                 guard.slot,
                 self.workers,
-                details["decision"].as_str().unwrap()
+                details["decision"].as_str().unwrap(),
             );
             let result = child::run(&cmd, &env, &mut guard, measured, &mut started, &mut details);
             drop(guard);
@@ -441,13 +432,15 @@ impl Job {
         {
             details["queue_timeout"] = json!(true);
             eprintln!(
-                "devq: queue timeout, command not started, waited={}ms",
+                "devq: {}, waited={}ms",
+                output::Style::for_stream(&io::stderr())
+                    .error("queue timeout, command not started"),
                 wait.elapsed_ms()
             );
             124
         } else {
             result.unwrap_or_else(|e| {
-                eprintln!("devq: {e:#}");
+                output::error(&e);
                 64
             })
         };
@@ -515,8 +508,7 @@ fn cli(
     let mut a = args.as_slice();
     let first = |args: &[String], word: &str| args.first().is_some_and(|s| s == word);
     if a == ["--help"] || a == ["-h"] || (short && a == ["help"]) {
-        print!("{}", include_str!("help.txt"));
-        return Ok(0);
+        return output::help();
     }
     if short && (first(a, "init") || first(a, "doctor")) {
         return setup::run(a, &home());
@@ -529,24 +521,12 @@ fn cli(
     let registry = plugins::load(&dir)?;
     if short && first(a, "plugins") {
         let list = registry.describe();
-        if a == ["plugins", "--json"] {
+        let json = a == ["plugins", "--json"];
+        ensure!(a.len() == 1 || json, "usage: devq plugins [--json]");
+        if json || output::agent() {
             return emit(&list);
         }
-        ensure!(a.len() == 1, "usage: devq plugins [--json]");
-        println!("Plugins in {}", dir.display());
-        for entry in list.as_array().unwrap() {
-            println!(
-                "  {:<9} {}  ({} rules)",
-                if entry["enabled"] == true {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-                entry["name"].as_str().unwrap(),
-                entry["rules"]
-            );
-        }
-        return Ok(0);
+        return output::plugins(&dir, &list);
     }
     if a == ["--hook"] {
         let payload = serde_json::from_reader(io::BufReader::new(input)).unwrap_or(V::Null);
@@ -587,8 +567,8 @@ fn cli(
             "lock_file":base,"timing_logs":history::log_paths(&base)}),
         );
     }
-    let human = short && first(a, "why");
-    let explain = human || first(a, "--explain");
+    let why = short && first(a, "why");
+    let explain = why || first(a, "--explain");
     if explain {
         a = &a[1..];
     }
@@ -598,8 +578,12 @@ fn cli(
     }
     let mut mode = None;
     let mut max_wait_ms = None;
+    let mut json = false;
     while let Some(arg) = a.first().map(String::as_str) {
-        if matches!(arg, "--exclusive" | "--single") {
+        if why && arg == "--json" {
+            ensure!(!json, "use --json only once");
+            json = true;
+        } else if matches!(arg, "--exclusive" | "--single") {
             ensure!(mode.is_none(), "choose either --single or --exclusive");
             mode = Some(arg);
         } else if arg == "--max-wait" || arg.starts_with("--max-wait=") {
@@ -617,6 +601,7 @@ fn cli(
         }
         a = &a[1..];
     }
+    let human = why && !json && !output::agent();
     if first(a, "--") {
         a = &a[1..];
     }
@@ -683,7 +668,7 @@ fn main() {
             0
         }
         Err(e) => {
-            eprintln!("devq: {e:#}");
+            output::error(&e);
             64
         }
     };

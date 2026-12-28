@@ -137,7 +137,8 @@ fn attempt(
         Ok(())
     } else {
         eprintln!(
-            "devq: waiting behind another admission, waited={}ms",
+            "{} behind another admission, waited={}ms",
+            crate::output::waiting(),
             job.wait.elapsed_ms()
         );
         locks::wait_lock(&gate, libc::LOCK_EX, job.wait)
@@ -164,7 +165,8 @@ fn attempt(
         let mem = open_lock(&job.base.with_file_name("dev-limit-memory.lock"), true)?;
         if !flock(&mem, false)? {
             eprintln!(
-                "devq: waiting for memory lock, waited={}ms",
+                "{} for memory lock, waited={}ms",
+                crate::output::waiting(),
                 job.wait.elapsed_ms()
             );
             let start = monotonic();
@@ -384,19 +386,7 @@ pub(super) fn admit(
             job.details["decision"].as_str().unwrap()
         };
         if why != last {
-            let d = &job.details;
-            let value = |key: &str| {
-                if d[key].is_null() {
-                    "?".to_owned()
-                } else {
-                    d[key].to_string()
-                }
-            };
-            eprintln!(
-                "devq: waiting ({why}), waited={}ms, need / room {} / {} cores, {} / {} MiB, active={} reserved={} cores / {} MiB",
-                job.wait.elapsed_ms(), d["required_cores"], value("room_cores"),
-                d["request_mib"], value("room_mib"), d["active"], d["reserved_cores"], d["reserved_mib"]
-            );
+            crate::output::pool_wait(why, job.wait.elapsed_ms(), job.details);
             last = why.to_owned();
         }
         let field = match reason {
