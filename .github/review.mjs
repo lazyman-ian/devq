@@ -1,5 +1,5 @@
 // Run only from main. No checkout, execution or imports from the PR.
-import {readFileSync} from 'node:fs';
+import {appendFileSync, readFileSync} from 'node:fs';
 import {batches, buildReview, findings, format, instructions, marker, model} from './findings.mjs';
 
 const context = 'PR review / P0-P1';
@@ -74,15 +74,25 @@ async function analyze(files, key, current) {
   return items;
 }
 
-export async function main(env) {
+function client(env) {
   const {GITHUB_REPOSITORY: repo, GH_TOKEN: token} = env;
   const root = `https://api.github.com/repos/${repo}/`;
   const gh = (path, data, method) => request(root + path, token, data, method);
   const graph = async (query, variables) => {
     const result = await request('https://api.github.com/graphql', token, {query, variables});
-    if (result.errors?.length || !result.data) throw new Error('Review thread API failed');
+    if (result.errors?.length || !result.data) {
+      const type = result.errors?.[0]?.type;
+      throw new Error(type === 'FORBIDDEN' ? 'Review thread permission denied' : 'Review thread API failed');
+    }
     return result.data;
   };
+  const status = (sha, state, description) => gh(`statuses/${sha}`, {context, state, description,
+    target_url: `https://github.com/${repo}/actions/runs/${env.GITHUB_RUN_ID}`});
+  return {repo, gh, graph, status};
+}
+
+export async function main(env) {
+  const {repo, gh, graph, status} = client(env);
   // GitHub omits workflow_run.pull_requests for forks. Resolve the PR using
   // GitHub metadata only. Never download or execute PR-produced artifacts.
   let number = env.PR_NUMBER;
@@ -110,8 +120,6 @@ export async function main(env) {
 
   // workflow_run runs on the base ref. Bind the required result to the
   // exact PR head, never to GITHUB_SHA. Pending also covers cancellations.
-  const status = (state, description, sha = head) => gh(`statuses/${sha}`, {context, state, description,
-    target_url: `https://github.com/${repo}/actions/runs/${env.GITHUB_RUN_ID}`});
   const trusted = pr.head.repo?.full_name === repo && pr.user.type === 'User' &&
     ['admin', 'maintain', 'write'].includes((await gh(`collaborators/${pr.user.login}/permission`)).permission);
   if (!trusted) {
@@ -120,11 +128,11 @@ export async function main(env) {
     if (!pr.merge_commit_sha || pr.merge_commit_sha === head || pr.mergeable !== true) {
       throw new Error('No test merge yet. Retry after resolving any conflicts.');
     }
-    await status('success', exempt, pr.merge_commit_sha);
+    await status(pr.merge_commit_sha, 'success', exempt);
     return;
   }
 
-  await status('pending', 'Reviewing the current PR diff');
+  await status(head, 'pending', 'Reviewing the current PR diff');
   try {
     const files = await pages(gh, `${path}/files`);
     if (files.length !== pr.changed_files) throw new Error('Incomplete file list. Split this PR.');
@@ -137,7 +145,7 @@ export async function main(env) {
     const posted = await gh(`${path}/reviews`, review);
     if (review.event === 'REQUEST_CHANGES') {
       if (posted.state !== 'CHANGES_REQUESTED') throw new Error('GitHub did not record the change request');
-      await status('failure', 'P0/P1 findings require changes. Push a fix for re-review.');
+      await status(head, 'failure', 'P0/P1 findings require changes. Push a fix for re-review.');
       return false;
     }
 
@@ -152,20 +160,61 @@ export async function main(env) {
       await gh(`${path}/reviews/${old.id}/dismissals`,
         {message: `No P0/P1 findings on ${head.slice(0, 12)}.`}, 'PUT');
     }
-    for (const thread of threads) {
-      if (thread.comments.totalCount !== 1) continue;
+    if (threads.some(thread => thread.comments.totalCount === 1)) {
+      // Pass only trusted GitHub identifiers. No patch, model text or thread
+      // identifiers cross the permission boundary.
       await current();
-      const {node} = await graph(discussion, {id: thread.id});
-      if (node && !node.isResolved && node.comments.totalCount === 1) {
-        await graph(resolve, {id: thread.id});
-      }
+      return {number, head, base: pr.base.sha};
     }
     await current();
-    await status('success', 'Review completed without P0/P1 findings');
+    await status(head, 'success', 'Review completed without P0/P1 findings');
   } catch (error) {
-    await status('error', 'Review incomplete. Re-run PR review from main.');
+    await status(head, 'error', 'Review incomplete. Re-run PR review from main.');
     throw error;
   }
 }
 
-if (import.meta.main && await main(process.env) === false) process.exitCode = 1;
+// Separate job. GitHub requires repository write access to resolve threads.
+// Re-fetch ownership and replies with this job's own token before acting.
+export async function cleanup(env, {number, head, base}) {
+  if (!/^[1-9]\d*$/.test(number) || ![head, base].every(sha => /^[a-f0-9]{40,64}$/.test(sha))) {
+    throw new Error('Invalid cleanup identifiers');
+  }
+  const {repo, gh, graph, status} = client(env);
+  const [owner, name] = repo.split('/');
+  const current = async () => {
+    const pr = await gh(`pulls/${number}`);
+    if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main' || pr.base.sha !== base ||
+        pr.head.sha !== head || pr.head.repo?.full_name !== repo || pr.user.type !== 'User') {
+      throw new Error('Stale cleanup');
+    }
+    const latest = (await gh(`commits/${head}/status`)).statuses.find(s => s.context === context);
+    if (latest?.state !== 'pending' ||
+        latest.target_url !== `https://github.com/${repo}/actions/runs/${env.GITHUB_RUN_ID}`) {
+      throw new Error('Review superseded');
+    }
+  };
+  await current();
+  const threads = await ownThreads(graph, {owner, name, number: Number(number)});
+  for (const thread of threads) {
+    if (thread.comments.totalCount !== 1) continue;
+    await current();
+    const {node} = await graph(discussion, {id: thread.id});
+    if (node && !node.isResolved && node.comments.totalCount === 1) {
+      const result = await graph(resolve, {id: thread.id});
+      if (!result.resolveReviewThread.thread.isResolved) throw new Error('Thread still open');
+    }
+  }
+  await current();
+  await status(head, 'success', 'Review completed without P0/P1 findings');
+}
+
+if (import.meta.main) {
+  if (process.argv[2] === '--cleanup') {
+    await cleanup(process.env, JSON.parse(process.env.REVIEW_TARGET));
+  } else {
+    const result = await main(process.env);
+    if (result === false) process.exitCode = 1;
+    else if (result) appendFileSync(process.env.GITHUB_OUTPUT, `target=${JSON.stringify(result)}\n`);
+  }
+}
