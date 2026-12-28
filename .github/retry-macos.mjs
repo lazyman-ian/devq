@@ -1,6 +1,5 @@
 import {execFileSync} from 'node:child_process';
 
-const targets = ['macOS / aarch64-apple-darwin', 'macOS / x86_64-apple-darwin'];
 const unassigned = 'The job was not acquired by Runner of type hosted even after multiple attempts';
 
 // GitHub reports a failed run with a cancelled job and a synthetic start time.
@@ -8,8 +7,19 @@ const unassigned = 'The job was not acquired by Runner of type hosted even after
 export function retryMacOS(id, repo, api) {
   const path = `actions/runs/${id}`;
   const {jobs, total_count} = api(`${path}/attempts/1/jobs`);
-  if (total_count !== targets.length || !targets.every(name => jobs.some(j => j.name === name))) return false;
-  const missed = jobs.filter(j => j.conclusion !== 'success');
+  const find = name => jobs.find(job => job.name === name);
+  const primary = find('Apple Silicon (primary)');
+  const fallback = find('Apple Silicon (fallback)');
+  const apple = find('macOS / aarch64-apple-darwin');
+  const intel = find('macOS / x86_64-apple-darwin');
+  if (total_count !== 4 || !primary || !fallback || !apple || !intel) return false;
+
+  // Never repeat a successful architecture. Restart the Apple chain at 27
+  // only if neither native job acquired a runner and the evidence gate failed.
+  const missed = [];
+  if (apple.conclusion === 'failure') missed.push(primary, fallback);
+  else if (apple.conclusion !== 'success') return false;
+  if (intel.conclusion !== 'success') missed.push(intel);
   if (!missed.length) return false;
   for (const job of missed) {
     if (job.conclusion !== 'cancelled' || job.runner_id || job.runner_name || job.steps?.length) return false;
@@ -29,8 +39,7 @@ export function retryMacOS(id, repo, api) {
   } else if (run.event !== 'push' || run.head_branch !== 'main' ||
              api('git/ref/heads/main').object.sha !== run.head_sha) return false;
 
-  // Select the cancelled job explicitly. A whole-run retry requires two misses.
-  api(missed.length === 1 ? `actions/jobs/${missed[0].id}/rerun` : `${path}/rerun`, 'POST');
+  api(missed.length === 3 ? `${path}/rerun` : `actions/jobs/${missed[0].id}/rerun`, 'POST');
   return true;
 }
 

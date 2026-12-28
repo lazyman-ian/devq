@@ -60,17 +60,24 @@ download a language pack and never overwrites the Chinese source.
 
 ## macOS checks
 
-PR and main builds use `macos-latest` for Apple Silicon and macOS 15 for
-Intel. Tagged releases use macOS 15 for both, matching the Homebrew tests.
-The manual CI trial checks both architectures on macOS 26 under separate
-job names. The job summary lists the runner label, actual macOS version,
-architecture, runner wait and build timings.
+PR and main checks try Apple Silicon on macOS 27 (`xcode-27`) first. If that
+job cannot start or fails, macOS 26 runs the same suite. The required
+`macOS / aarch64-apple-darwin` check accepts either complete native run,
+including packaging, clean installation and artifact upload. A fallback
+pass leaves a warning. Inspect the primary log for macOS 27 regressions.
+Intel remains a separate required check on macOS 15. Tagged releases keep
+both architectures on macOS 15. The manual macOS 26 trial stays separate.
 
-If GitHub reports that it could not assign a runner, CI retries the missed
-jobs once on the current main commit or an open in-repository PR to main.
-The retry workflow runs from main and checks the job annotations. It leaves
-test failures and user cancellations alone. If capacity is still unavailable,
-use **Re-run failed jobs** on the latest commit once the queue clears.
+To restart the Apple Silicon pair, re-run **Apple Silicon (primary)** on
+the latest commit. GitHub also re-runs its dependent jobs. Re-running only
+the result job checks the existing evidence. The job summaries report the
+image, runner wait and build timings.
+
+For main and in-repository PRs to main, CI retries once if every failed
+architecture missed all its runners. The retry workflow runs from main,
+checks the current head and GitHub's assignment diagnostics, and starts
+any Apple retry at 27. A failed architecture with a real test failure
+stops automatic retries for the run.
 Run `node --test .github/test_retry_macos.mjs` to check the retry rules offline.
 
 ## Set up a checkout
