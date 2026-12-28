@@ -84,6 +84,20 @@ fn insertion_preserves_unrelated_bytes_and_symlink() {
 }
 
 #[test]
+fn adding_a_hook_keeps_existing_settings_permissions() {
+    let root = fixture();
+    let file = root.path().join(".claude/settings.json");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    fs::write(&file, "{}").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(inspect(root.path(), "init").ok);
+    assert_eq!(
+        fs::metadata(file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+#[test]
 fn shared_settings_are_checked_before_either_client_writes() {
     let root = fixture();
     let home = root.path();
@@ -247,6 +261,8 @@ fn malformed_or_conflicting_hook_blocks_all_writes() {
         ("command", json!("env devq --hook")),
         ("command", json!("sh -c 'devq --hook'")),
         ("command", json!("true;devq --hook")),
+        ("command", json!("(devq --hook)")),
+        ("command", json!("(dev-limit --hook )")),
         ("command", json!("devq --hook; echo secret")),
         ("command", json!("devq --hook-other")),
         ("command", json!("devq\n--hook")),

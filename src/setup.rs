@@ -74,12 +74,13 @@ fn mentions_hook(s: &str) -> bool {
     }
     // Other tools also support --hook. Compare the program name, not the
     // enclosing directory. Keep ambiguous shell wrappers for manual review.
+    const OPERATORS: &[char] = &[';', '|', '&', '(', ')', '{', '}', '<', '>', '`'];
     if let Some([program, flag]) = commands::literal_words(s).as_deref() {
-        if flag == "--hook" && !program.contains([';', '|', '&']) {
+        if flag == "--hook" && !program.contains(OPERATORS) {
             return is_devq(Path::new(program));
         }
     }
-    s.split([' ', '\t', '\n', '\r', '\'', '"', ';', '|', '&'])
+    s.split(|c: char| c.is_ascii_whitespace() || matches!(c, '\'' | '"') || OPERATORS.contains(&c))
         .any(|word| is_devq(Path::new(word)))
 }
 
@@ -205,6 +206,9 @@ impl Change {
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.write_all(self.after.as_bytes())?;
         if let Some(before) = &self.before {
+            // Retain the existing Unix mode. Newly created files stay private.
+            temp.as_file()
+                .set_permissions(fs::metadata(path)?.permissions())?;
             ensure!(
                 fs::read_to_string(path)? == *before,
                 "settings changed, rerun init"
