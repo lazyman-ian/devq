@@ -56,9 +56,15 @@ try {
     await page.clock.pauseAt(Date.now() + 60000)
     await checkCopy('Copy install command', 'Copied', 'Select and copy manually')
     assert.deepEqual(await page.locator('.demo .job .name').allInnerTexts(), ['cargo test', 'swift build', 'pnpm test'])
+    const art = page.locator('.illustration')
+    assert(await art.locator('.cursor').isVisible())
+    assert.equal(await art.locator('.beacon, .led').count(), 0)
     await checkCores([5, 3, 0])
     assert.equal(await page.locator('.timeline [aria-pressed=true]').count(), 0)
     await button('Queue animation · Play demo').click()
+    assert(await art.locator('.beacon').isVisible())
+    assert.equal(await art.locator('.led').count(), 3)
+    assert.equal(await art.evaluate(el => el.getAnimations({ subtree: true }).length), 0)
     await checkCores([5, 0, 0])
     assert.equal(await page.getByRole('figure').getByText('Idle').count(), 2)
     await page.clock.fastForward(3499)
@@ -66,6 +72,8 @@ try {
     await page.clock.fastForward(1)
     await button('Pause').click()
     await page.clock.fastForward(4000)
+    assert(await art.locator('.paused').isVisible())
+    assert.equal(await art.locator('.beacon').count(), 0)
     assert.equal(await button('Step 2').getAttribute('aria-pressed'), 'true')
     await checkCores([5, 3, 0])
     assert.equal(await page.getByRole('figure').getByText('Idle').count(), 1)
@@ -77,7 +85,10 @@ try {
       assert.equal(await page.locator('.job .waiting').count(), i < 2 ? 1 : 0)
       await checkCores(counts)
     }
+    assert(await art.locator('.complete').isVisible())
+    assert.equal(await art.locator('.paused, .beacon').count(), 0)
     await button('Replay').click()
+    assert.equal(await art.locator('.complete').count(), 0)
     await checkCores([5, 0, 0])
     await button('Step 5').click()
     await page.clock.fastForward(4000)
@@ -111,6 +122,17 @@ try {
       for (const route of ['', 'guide.html', 'architecture.html']) {
         await page.goto(base + prefix + route)
         await page.locator('h1').first().waitFor()
+        if (!route) {
+          const video = page.locator('#comparison video')
+          assert.deepEqual(await page.locator('#comparison td').allTextContents(),
+            ['5.51 GiB', '1.84 GiB', '6.14 s', '20.40 s'])
+          const recording = base + (prefix ? 'builds-zh' : 'builds')
+          assert.equal(await video.evaluate(v => v.src), recording + '.mp4')
+          assert.equal(await video.evaluate(v => v.poster), recording + '.webp')
+          assert(await video.evaluate(v => v.controls && v.paused && !v.autoplay))
+          assert.deepEqual(await page.locator('#comparison a[download]').evaluateAll(links => links.map(a => a.href)),
+            [recording + '.mp4', base + 'builds.json'])
+        }
         if (route === 'guide.html') {
           await page.locator('details summary').click()
           await page.locator('details').getByText(/brew trust --formula/).first().waitFor()

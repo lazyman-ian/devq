@@ -53,7 +53,7 @@ onUnmounted(pause)
 <template>
   <section v-if="$slots.default" class="intro">
     <slot />
-    <QueueArt :jobs="jobs" :cores="frame.cores" :slots="slots" :playing="!!timer" @click="toggle"
+    <QueueArt :jobs="jobs" :cores="frame.cores" :slots="slots" :playing="index === null ? null : !!timer" @click="toggle"
       :title="action" :aria-label="(zh ? '调度动画 · ' : 'Queue animation · ') + action" />
   </section>
   <figure id="demo" class="demo" :aria-label="zh ? '调度演示' : 'Queue demo'">

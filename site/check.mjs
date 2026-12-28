@@ -6,7 +6,7 @@ const root = '.vitepress/dist/'
 const read = path => readFileSync(root + path, 'utf8')
 const base = new URL(homepage)
 const sitemap = read('sitemap.xml')
-for (const asset of ['share.png', 'banner.png']) {
+for (const asset of ['share.png', 'banner.png', 'banner.gif']) {
   const size = statSync(root + asset).size
   assert(size > 0 && size < 1_000_000, asset)
 }
@@ -29,7 +29,7 @@ for (const path of globSync('**/*.html', { cwd: root })) {
     const peer = homepage + prefix + route.replace(/^zh\//, '')
     assert(html.includes('hreflang="' + lang + '" href="' + peer + '"'), path + ' → ' + peer)
   }
-  for (const [, href] of html.matchAll(/\s(?:href|src)="([^"]+)"/g)) {
+  for (const [, href] of html.matchAll(/\s(?:href|src|poster)="([^"]+)"/g)) {
     const url = new URL(href, canonical)
     if (url.origin !== base.origin) continue
     assert(url.pathname.startsWith(base.pathname), 'Outside site base: ' + href)
