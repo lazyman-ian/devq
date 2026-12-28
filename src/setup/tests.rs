@@ -185,6 +185,28 @@ fn claude_exec_form_is_recognized_without_registering_a_second_hook() {
 }
 
 #[test]
+fn claude_exec_wrappers_require_review_before_another_hook_is_added() {
+    let root = fixture();
+    let home = root.path();
+    let file = home.join(".claude/settings.json");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    for (cmd, args) in [
+        ("/bin/sh", json!(["-c", "devq --hook"])),
+        ("env", json!(["/tools/dev-limit", "--hook"])),
+    ] {
+        let hook = json!({"type":"command","command":cmd,"args":args});
+        let original =
+            json!({"hooks":{"PreToolUse":[{"matcher":"^[Bb]ash$","hooks":[hook]}]}}).to_string();
+        fs::write(&file, &original).unwrap();
+        for command in ["init --dry-run", "init", "doctor"] {
+            let r = inspect(home, command);
+            assert!(!r.ok && render(&r, command).contains("wrapped"));
+            assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        }
+    }
+}
+
+#[test]
 fn malformed_or_conflicting_hook_blocks_all_writes() {
     let root = fixture();
     let home = root.path();

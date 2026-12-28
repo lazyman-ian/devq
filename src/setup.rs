@@ -101,6 +101,16 @@ fn hook_command(entry: &Path) -> Result<String> {
     Ok(format!("{} --hook", clients::shell_entry(entry)?))
 }
 
+// An exec-form wrapper may contain a shell script or a separate program
+// and flag. Never run the wrapper to decide whether it calls devq.
+fn wrapped_hook(args: &[Value]) -> bool {
+    args.iter()
+        .any(|arg| arg.as_str().is_some_and(mentions_hook))
+        || args.windows(2).any(|pair| {
+            pair[1] == "--hook" && pair[0].as_str().is_some_and(|s| is_devq(Path::new(s)))
+        })
+}
+
 fn registered(
     groups: &[Value],
     client: &Client,
@@ -127,11 +137,12 @@ fn registered(
             let display;
             let cmd = if let Some(args) = hook.get("args") {
                 ensure!(!mentions_hook(cmd), "review the mixed command and args");
-                if !is_devq(Path::new(cmd))
-                    || !args
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|arg| arg == "--hook"))
-                {
+                let argv = args.as_array().context("expected a hook args array")?;
+                ensure!(
+                    !wrapped_hook(argv),
+                    "review the wrapped devq hook before installing"
+                );
+                if !is_devq(Path::new(cmd)) || !argv.iter().any(|arg| arg == "--hook") {
                     continue;
                 }
                 ensure!(
