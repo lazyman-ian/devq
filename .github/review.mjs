@@ -3,6 +3,7 @@ import {appendFileSync, readFileSync} from 'node:fs';
 import {batches, buildReview, findings, format, instructions, marker, model} from './findings.mjs';
 
 const context = 'PR review / P0-P1';
+const cleanupError = 'Thread cleanup failed. Choose Re-run failed jobs to retry cleanup only.';
 const exempt = 'Outside automated review scope';
 const threadQuery = `query($owner:String!, $name:String!, $number:Int!, $after:String) {
   repository(owner:$owner, name:$name) {
@@ -182,19 +183,25 @@ export async function cleanup(env, {number, head, base}) {
   }
   const {repo, gh, graph, status} = client(env);
   const [owner, name] = repo.split('/');
-  const current = async () => {
+  const current = async (retry = false) => {
     const pr = await gh(`pulls/${number}`);
     if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main' || pr.base.sha !== base ||
         pr.head.sha !== head || pr.head.repo?.full_name !== repo || pr.user.type !== 'User') {
       throw new Error('Stale cleanup');
     }
     const latest = (await gh(`commits/${head}/status`)).statuses.find(s => s.context === context);
-    if (latest?.state !== 'pending' ||
-        latest.target_url !== `https://github.com/${repo}/actions/runs/${env.GITHUB_RUN_ID}`) {
+    if (latest?.target_url !== `https://github.com/${repo}/actions/runs/${env.GITHUB_RUN_ID}`) {
       throw new Error('Review superseded');
     }
+    if (latest.state === 'pending') return;
+    // Only at job entry can a rerun resume this run's own cleanup error.
+    // All subsequent writes still require our pending status.
+    if (!retry || latest.state !== 'error' || latest.description !== cleanupError) {
+      throw new Error('Review superseded');
+    }
+    await status(head, 'pending', 'Retrying review thread cleanup');
   };
-  await current();
+  await current(Number(env.GITHUB_RUN_ATTEMPT) > 1);
   try {
     const threads = await ownThreads(graph, {owner, name, number: Number(number)});
     for (const thread of threads) {
@@ -212,7 +219,7 @@ export async function cleanup(env, {number, head, base}) {
     // Never replace another run's status. A failed ownership check itself
     // leaves the existing status in place.
     await current();
-    await status(head, 'error', 'Thread cleanup failed. Re-run PR review from main.');
+    await status(head, 'error', cleanupError);
     throw error;
   }
 }

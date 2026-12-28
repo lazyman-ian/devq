@@ -25,7 +25,7 @@ const response = items => ({
 
 function fixture(t, overrides = {}) {
   const config = {initial: pr, latest: pr, permission: 'write', previous: [], threads: [],
-    ai: response([]), files: [file], ...overrides};
+    ai: response([]), modelCalls: 0, files: [file], ...overrides};
   const states = [], posts = [], resolved = [], dismissed = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const body = options.body && JSON.parse(options.body);
@@ -35,7 +35,7 @@ function fixture(t, overrides = {}) {
       assert.equal(body.text.format.strict, true);
       assert.equal(body.store, false);
       assert.match(body.input, /2 \+b/);
-      config.afterModel = true;
+      config.modelCalls++;
       return ok(config.ai);
     }
     assert.equal(options.headers.Authorization, 'Bearer mock');
@@ -61,14 +61,15 @@ function fixture(t, overrides = {}) {
         assert.equal(body.description, 'Outside automated review scope');
         states.push('exempt');
         return ok({});
-      case 'pulls/42': return ok(config.afterModel ? config.latest : config.initial);
+      case 'pulls/42': return ok(config.modelCalls ? config.latest : config.initial);
       case 'collaborators/author/permission': return ok({permission: config.permission});
-      case `commits/${head}/status`: return ok({statuses: [{
+      case `commits/${head}/status`: return ok({statuses: [config.status ?? {
         context: 'PR review / P0-P1', state: config.newer || 'pending',
         target_url: 'https://github.com/example/devq/actions/runs/123',
       }]});
       case `statuses/${head}`:
         assert.equal(body.context, 'PR review / P0-P1');
+        config.status = body;
         states.push(body.state);
         return ok({});
       case 'pulls/42/files?per_page=100&page=1': return ok(config.files);
@@ -165,7 +166,7 @@ test('excluded PRs skip paid review and never replace an actual failure', async 
   assert.deepEqual(states, ['exempt', 'exempt', 'exempt']);
   config.initial = {...pr, merge_commit_sha: null};
   await assert.rejects(main(env), /No test merge/);
-  assert(!config.afterModel);
+  assert(!config.modelCalls);
 });
 
 for (const [name, overrides] of Object.entries({
@@ -195,7 +196,7 @@ test('workflow_run validates its head and resolves a fork without artifacts or m
   await assert.rejects(main({...run, EXPECTED_HEAD: ''}), /Missing head/);
   await main(run);
   assert.deepEqual(states, ['exempt']);
-  assert(!config.afterModel);
+  assert(!config.modelCalls);
 });
 
 test('cleanup cannot pass a superseded, stale or forbidden review', async t => {
@@ -211,4 +212,40 @@ test('cleanup cannot pass a superseded, stale or forbidden review', async t => {
   await assert.rejects(cleanup(env, target), /permission denied/);
   assert.deepEqual(states, ['error']);
   assert.deepEqual(resolved, []);
+});
+
+test('failed cleanup can retry repeatedly without another review or model call', async t => {
+  const {config, states, posts, resolved} = fixture(t, {denied: true, threads: [{
+    id: 'bot', comments: {totalCount: 1, nodes: [{author: {login: 'github-actions'}, body: marker}]},
+  }]});
+  const target = await main(env);
+  const run = {...env, OPENAI_API_KEY: undefined, GITHUB_RUN_ATTEMPT: '1'};
+  await assert.rejects(cleanup(run, target), /permission denied/);
+  const failed = config.status;
+  await assert.rejects(cleanup(run, target), /superseded/);
+
+  run.GITHUB_RUN_ATTEMPT = '2';
+  for (const change of [
+    {target_url: 'https://github.com/example/devq/actions/runs/456'},
+    {description: 'Review incomplete. Re-run PR review from main.'},
+    {state: 'failure'}, {state: 'success'},
+  ]) {
+    config.status = {...failed, ...change};
+    await assert.rejects(cleanup(run, target), /superseded/);
+  }
+  config.status = failed;
+  config.latest = {...pr, base: {...pr.base, sha: 'new'}};
+  await assert.rejects(cleanup(run, target), /Stale/);
+  config.latest = {...pr, head: {...pr.head, sha: 'new'}};
+  await assert.rejects(cleanup(run, target), /Stale/);
+  assert.deepEqual(states, ['pending', 'error']);
+
+  config.latest = pr;
+  await assert.rejects(cleanup(run, target), /permission denied/);
+  config.denied = false;
+  await cleanup({...run, GITHUB_RUN_ATTEMPT: '3'}, target);
+  assert.deepEqual(states, ['pending', 'error', 'pending', 'error', 'pending', 'success']);
+  assert.deepEqual(resolved, ['bot']);
+  assert.equal(posts.length, 1);
+  assert.equal(config.modelCalls, 1);
 });
