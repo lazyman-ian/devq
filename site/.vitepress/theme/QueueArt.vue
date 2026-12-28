@@ -11,7 +11,7 @@ const wires = [
 </script>
 
 <template>
-  <button class="illustration" :class="{ playing }" aria-controls="demo">
+  <button class="illustration" :class="{ playing, full: slots.length === 8 }" aria-controls="demo">
     <svg viewBox="0 0 660 440" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
       <g v-for="(job, i) in jobs" :key="job" :data-job="i" :transform="'translate(0 ' + (i * 130) + ')'">
         <g fill="none">
@@ -35,8 +35,20 @@ const wires = [
         </text>
       </g>
       <image :href="withBase('/queue.webp')" x="230" width="440" height="440" />
-      <path fill="#81f595" d="M354 134h9v8h9v8h9v9h-9v8h-9v8h-9v-9h9v-8h8v-7h-8v-8h-9Z"/>
-      <path class="cursor" fill="#81f595" d="M382 166h30v9h-30z"/>
+      <path v-if="playing" class="beacon" fill="#ff9b24" d="M442 1h6v11h-6zM415 8h6v5h5v6h-6v-5h-5zM475 8h-6v5h-5v6h6v-5h5z"/>
+      <g v-if="playing !== null">
+        <g v-for="(_, i) in jobs" :key="i" :data-job="i" :transform="'translate(' + (428 + i * 22.5) + ' 365)'">
+          <path class="led" :fill="!slots.length ? '#81f595' : cores[i] ? 'var(--job-color)' : '#454663'"
+            stroke="#201c30" stroke-width="2" d="M-4-7h8v3h3v8h-3v3h-8v-3h-3v-8h3Z"/>
+          <path v-if="cores[i] || !slots.length" fill="#fff" d="M-3-4h4v3h-4z"/>
+        </g>
+      </g>
+      <path v-if="!slots.length" class="complete" fill="#81f595" d="M354 148h8v8h8v8h8v-8h8v-8h8v-8h8v-8h8v16h-8v8h-8v8h-8v8h-8v8h-8v-8h-8v-8h-8Z"/>
+      <path v-else-if="playing === false" class="paused" fill="#ffcc62" d="M363 137h12v36h-12zm24 0h12v36h-12z"/>
+      <g v-else fill="#81f595">
+        <path d="M354 134h9v8h9v8h9v9h-9v8h-9v8h-9v-9h9v-8h8v-7h-8v-8h-9Z"/>
+        <path class="cursor" d="M382 166h30v9h-30z"/>
+      </g>
       <text x="549" y="171" text-anchor="end" font-size="24" fill="#e7e9fe">CPU {{ slots.length }}/8</text>
       <rect v-for="n in 8" :key="n" class="core" :data-job="slots[n - 1]" :x="354 + (n - 1) * 24.5" y="198" width="19" height="23" />
     </svg>
@@ -63,13 +75,18 @@ const wires = [
   opacity: .23;
 }
 .illustration svg { width: 100% }
-.core { fill: var(--job-color, #454663); transition: fill .25s }
+.core { fill: var(--job-color, #454663) }
+.core, .led { transition: fill .25s }
 .signal { stroke-dasharray: 16 24 }
 @media (prefers-reduced-motion: no-preference) {
-  .cursor { animation: blink 1.1s steps(1) 3 }
-  .signal { animation: send .7s linear infinite paused }
+  .illustration:not(.playing) .cursor { animation: breathe 2.2s ease-in-out 2 }
+  .beacon { animation: breathe 1.6s ease-in-out infinite }
+  .complete { animation: confirm .36s steps(3) }
+  .signal { animation: send .9s linear infinite paused }
+  .full .signal { animation-duration: .6s }
   .playing .signal { animation-play-state: running }
-  @keyframes blink { 50% { opacity: 0 } }
+  @keyframes breathe { 50% { opacity: .4 } }
+  @keyframes confirm { from { transform: translateY(6px); opacity: .4 } }
   @keyframes send { to { stroke-dashoffset: -40 } }
 }
 @media (max-width: 59.99rem) {
