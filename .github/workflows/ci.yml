@@ -16,28 +16,25 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  # A superseded branch build can hold the only macOS runner for minutes.
-  # Keep release builds independent and never cancel a tag build.
+  # Supersede older pushes, but keep trials and late retries out of the new head's queue.
+  group: ci-${{ github.workflow }}-${{ inputs.trial && 'trial' || 'default' }}-${{ github.run_attempt == '1' && github.ref || github.run_id }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
+env:
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+
 jobs:
-  macos:
-    # A manual trial can run on the PR head. Keep its results distinct from required checks.
-    name: ${{ inputs.trial && 'macOS 26 trial' || 'macOS' }} / ${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ${{ inputs.trial && 'macos-26' || 'macos-15' }}
-            target: aarch64-apple-darwin
-          - runner: ${{ inputs.trial && 'macos-26-intel' || 'macos-15-intel' }}
-            target: x86_64-apple-darwin
-    runs-on: ${{ matrix.runner }}
+  apple:
+    name: Apple Silicon (primary)
+    runs-on: &apple-image ${{ inputs.trial && 'macos-26' || github.ref_type == 'tag' && 'macos-15' || 'xcode-27' }}
     timeout-minutes: 20
+    continue-on-error: ${{ !inputs.trial && github.ref_type != 'tag' }}
     env:
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-    steps:
+      TARGET: aarch64-apple-darwin
+      IMAGE: *apple-image
+    outputs:
+      passed: ${{ steps.verified.outputs.passed }}
+    steps: &native-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -65,9 +62,9 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-          key: cargo-v2-${{ matrix.runner }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          key: cargo-v2-${{ env.IMAGE }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
-            cargo-v2-${{ matrix.runner }}-${{ steps.rust.outputs.version }}-
+            cargo-v2-${{ env.IMAGE }}-${{ steps.rust.outputs.version }}-
       - name: Run formatting, Clippy, unit and process tests
         id: checks
         run: |
@@ -80,16 +77,17 @@ jobs:
           ./scripts/package.sh
           echo "finished=$(date +%s)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: archive
         with:
-          name: devq-${{ matrix.target }}
-          path: dist/devq-*-${{ matrix.target }}.tar.gz
+          overwrite: ${{ github.job == 'apple-fallback' }}
+          name: devq-${{ env.TARGET }}
+          path: dist/devq-*-${{ env.TARGET }}.tar.gz
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
       - name: Summarize verification
         if: always()
         env:
-          TARGET: ${{ matrix.target }}
           GH_TOKEN: ${{ github.token }}
           CACHE: ${{ steps.cargo.outputs.cache-hit }}
           PACK_START: ${{ steps.package.outputs.started }}
@@ -102,6 +100,7 @@ jobs:
             echo "### $TARGET"
             echo "| Stage | Result |"
             echo "| --- | --- |"
+            echo "| Runner | $IMAGE (macOS $(sw_vers -productVersion), $(uname -m)) |"
             echo "| Exact Cargo cache hit | ${CACHE:-no exact match or disabled} |"
             if [[ -n "$PACK_START" && -n "$STARTED" ]]; then
               echo "| Test time | $(( PACK_START - STARTED )) s |"
@@ -110,7 +109,7 @@ jobs:
               echo "| Packaging time | $(( PACK_END - PACK_START )) s |"
             fi
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" |
-              jq -r --arg suffix " / $TARGET" '.jobs[] | select(.name | endswith($suffix)) |
+              jq -r --arg image "$IMAGE" '.jobs[] | select(.labels | index($image)) |
                 "| Runner wait | \((.started_at|fromdateiso8601)-(.created_at|fromdateiso8601)) s |"' ||
               echo "| Runner wait | unavailable |"
             echo "| Formatting, Clippy, unit and process tests | $CHECKS |"
@@ -123,3 +122,56 @@ jobs:
               du -h dist/devq-*-"$TARGET".tar.gz
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      # A missed assignment never reaches this step. A tolerated failure is
+      # not evidence of a working binary either.
+      - id: verified
+        if: success() && steps.checks.outcome == 'success' && steps.package.outcome == 'success' && steps.archive.outcome == 'success'
+        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+
+  apple-fallback:
+    name: Apple Silicon (fallback)
+    needs: apple
+    if: >-
+      !cancelled() && !inputs.trial && github.ref_type != 'tag' &&
+      needs.apple.outputs.passed != 'true'
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      TARGET: aarch64-apple-darwin
+      IMAGE: macos-26
+    outputs:
+      passed: ${{ steps.verified.outputs.passed }}
+    steps: *native-steps
+
+  apple-result:
+    # Keep the ruleset name stable and reject a skipped or unassigned pair.
+    name: ${{ inputs.trial && 'macOS 26 trial' || 'macOS' }} / aarch64-apple-darwin
+    needs: [apple, apple-fallback]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    env:
+      PRIMARY: ${{ needs.apple.outputs.passed }}
+      FALLBACK: ${{ needs.apple-fallback.outputs.passed }}
+    steps:
+      - name: Require a complete native Apple Silicon check
+        run: |
+          if [[ "$PRIMARY" == true ]]; then
+            echo "Apple Silicon passed on the primary runner." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$FALLBACK" == true ]]; then
+            echo "::warning::The primary check did not complete successfully. macOS 26 passed."
+            echo "Apple Silicon passed on the macOS 26 fallback." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::No Apple Silicon runner completed the checks, package and upload."
+            exit 1
+          fi
+
+  intel:
+    name: ${{ inputs.trial && 'macOS 26 trial' || 'macOS' }} / x86_64-apple-darwin
+    runs-on: &intel-image ${{ inputs.trial && 'macos-26-intel' || 'macos-15-intel' }}
+    timeout-minutes: 20
+    env:
+      TARGET: x86_64-apple-darwin
+      IMAGE: *intel-image
+    steps: *native-steps
