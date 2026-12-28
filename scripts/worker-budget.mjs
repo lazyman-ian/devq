@@ -8,5 +8,5 @@ if (!Number.isSafeInteger(requested) || requested < 1) {
   console.error('Expected a positive integer worker cap');
   process.exit(2);
 }
-const workers = Math.min(cores, workers);
+const workers = Math.min(cores, requested);
 console.log(workers);
