@@ -29,7 +29,7 @@ jobs:
       matrix:
         include:
           # Keep tagged release builds on the same image as the Homebrew tests.
-          - runner: ${{ (inputs.trial || github.ref_type != 'tag') && 'macos-26' || 'macos-15' }}
+          - runner: ${{ inputs.trial && 'macos-26' || github.ref_type == 'tag' && 'macos-15' || 'macos-latest' }}
             target: aarch64-apple-darwin
           - runner: ${{ inputs.trial && 'macos-26-intel' || 'macos-15-intel' }}
             target: x86_64-apple-darwin
@@ -37,6 +37,7 @@ jobs:
     timeout-minutes: 20
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
+      IMAGE: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,6 +53,9 @@ jobs:
           rustc --version --verbose
           cargo --version
           echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+          # Keep the cache scoped to the resolved OS when macos-latest moves.
+          major=$(sw_vers -productVersion | cut -d. -f1)
+          echo "image=${IMAGE/latest/$major}" >> "$GITHUB_OUTPUT"
       - name: Cache Cargo dependencies for branch and PR checks
         id: cargo
         if: "!startsWith(github.ref, 'refs/tags/')"
@@ -64,9 +68,9 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-          key: cargo-v2-${{ matrix.runner }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          key: cargo-v2-${{ steps.rust.outputs.image }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
           restore-keys: |
-            cargo-v2-${{ matrix.runner }}-${{ steps.rust.outputs.version }}-
+            cargo-v2-${{ steps.rust.outputs.image }}-${{ steps.rust.outputs.version }}-
       - name: Run formatting, Clippy, unit and process tests
         id: checks
         run: |
@@ -89,7 +93,6 @@ jobs:
         if: always()
         env:
           TARGET: ${{ matrix.target }}
-          IMAGE: ${{ matrix.runner }}
           GH_TOKEN: ${{ github.token }}
           CACHE: ${{ steps.cargo.outputs.cache-hit }}
           PACK_START: ${{ steps.package.outputs.started }}
@@ -102,7 +105,7 @@ jobs:
             echo "### $TARGET"
             echo "| Stage | Result |"
             echo "| --- | --- |"
-            echo "| Runner image | $IMAGE |"
+            echo "| Runner | $IMAGE (macOS $(sw_vers -productVersion), $(uname -m)) |"
             echo "| Exact Cargo cache hit | ${CACHE:-no exact match or disabled} |"
             if [[ -n "$PACK_START" && -n "$STARTED" ]]; then
               echo "| Test time | $(( PACK_START - STARTED )) s |"

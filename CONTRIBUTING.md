@@ -60,10 +60,11 @@ download a language pack and never overwrites the Chinese source.
 
 ## macOS checks
 
-PR and main builds run on macOS 26 for Apple Silicon and macOS 15 for
+PR and main builds use `macos-latest` for Apple Silicon and macOS 15 for
 Intel. Tagged releases use macOS 15 for both, matching the Homebrew tests.
 The manual CI trial checks both architectures on macOS 26 under separate
-job names. The job summary lists the image, runner wait and build timings.
+job names. The job summary lists the runner label, actual macOS version,
+architecture, runner wait and build timings.
 
 If GitHub reports that it could not assign a runner, CI retries the missed
 jobs once on the current main commit or an open in-repository PR to main.
