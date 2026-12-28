@@ -2,10 +2,12 @@
 
 [中文路线图](ROADMAP.zh-CN.md) · [Milestones](https://github.com/lazyman-ian/devq/milestones) · [Open pull requests](https://github.com/lazyman-ian/devq/pulls)
 
-devq helps terminals and coding agents share one Mac across projects. Keep
-commands in the foreground, preserve their streams, signals and exit status,
-and coordinate without a daemon. Future versions are planning targets.
-See the [changelog](CHANGELOG.md) for shipped features.
+Keep one Mac responsive when several coding agents work across projects.
+Let them read and plan in parallel. Coordinate the expensive steps they
+start, including work in another process or VM. Keep foreground commands,
+streams, signals and exit status intact without a scheduling daemon.
+Future versions are planning targets. See the [changelog](CHANGELOG.md)
+for shipped features.
 
 ## Released · 2.2 · Explain and bound queue waits
 
@@ -43,18 +45,94 @@ timing records. After an interrupted wait the next eligible job must start.
   A new user should be able to spot a mismatched binary and confirm which
   checks join the queue without changing client trust settings.
 
-## Candidate · 2.4 · Shorten waits under contention
+## Candidate · 2.4 · Keep the Mac responsive under concurrent agents
 
-Build repeatable workloads around the [admission decision](docs/architecture.md)
-and check them with real competing processes. Include short checks arriving
-during a long build, a busy host with an empty pool, memory pressure, shared
-locks and cancellation at the head of the queue.
+A single agent can launch eight test workers. Eight more agents might
+only read files. A [report about parallel transcription and video jobs](https://github.com/anthropics/claude-code/issues/99267)
+illustrates why a session count alone misses the load.
 
-Compare wait percentiles by workload, oldest wait, jobs that never started,
-time to finish the whole batch and pressure events. The existing
-[reservation replay](examples/replay.rs) measures running jobs only.
-Change defaults only if short checks benefit without starving older jobs,
-weakening resource protection or materially slowing the batch.
+1. **Show what the queue can see.** In `why` and `status`, distinguish
+   launch control, worker limits and measured usage. Flag incomplete
+   process trees, a busy host with an empty pool and work that may outlive
+   its launcher. Unknown usage must stay visible. Avoid guessing which
+   agent caused host pressure.
+2. **Test bursts across sessions.** Submit eight unfamiliar heavy jobs to
+   an idle Mac before the first usage sample. Compare today's
+   [admission policy](docs/architecture.md) with staggered starts. Test
+   delaying new heavy work as memory pressure, swap activity or process
+   counts rise, then restoring concurrency as the host recovers. Where a
+   client can reliably group jobs, test whether limiting one caller's burst
+   helps others use spare capacity. Nested commands share the outer budget.
+3. **Test recovery.** Mix one, two, four and eight agents with a long build,
+   short checks, competing locks and unqueued load. Cancel the oldest
+   waiter, interrupt a running job and retry after pressure subsides.
+   A queue timeout must start nothing. Check separately for
+   [children surviving a tool timeout](https://github.com/anthropics/claude-code/issues/68647).
+
+Compare identical batches and cache states. Record time under memory
+pressure, swap-outs, peak process count and the P95 latency of a small
+foreground probe. Also compare wait percentiles by workload, oldest wait,
+unstarted jobs, failures and batch time. Require less time under pressure
+or faster interactive responses without worsening the other, starving
+older jobs or materially slowing the batch. Use real competing processes.
+[Reservation replay](examples/replay.rs) covers running jobs only.
+
+## Proposed pilots · Work outside the foreground process tree
+
+These pilots depend on the measurements above. Both start with an explicit
+opt-in. Neither changes agent permissions or stops unrelated processes.
+
+### First · Local containers
+
+Today `devq -- docker run --rm test-image make test` can queue the Docker
+client. The [Docker Desktop VM](https://docs.docker.com/desktop/settings-and-maintenance/settings/)
+can be busy while that client is quiet. The current wrapper cannot infer
+container usage or enforce a container quota from the client's process tree.
+
+- Start with a finite, attached [Docker run](https://docs.docker.com/engine/containers/run/)
+  on a confirmed local engine. Hold a conservative reservation when guest
+  usage is unknown. Never learn a cheap profile from an idle client or
+  count the VM and its containers twice. Preserve stricter user limits.
+- Run two such jobs alongside a native build. Test a cancelled wait, lost
+  client connection and missing metrics. If exit cannot be verified,
+  report it as unknown and recheck host pressure before admitting more
+  work. `--rm` alone cannot establish that the container stopped.
+- Evaluate [Compose dependencies](https://docs.docker.com/reference/cli/docker/compose/run/),
+  `exec` in a shared container and [Buildx builders](https://docs.docker.com/build/builders/)
+  separately. Detached services, remote builders and unknown targets need
+  explicit coverage labels. A local CLI exit does not prove the work stopped.
+  Compare OrbStack, Podman and Apple container before reusing this model.
+
+### Second · Computer Use and browser automation
+
+The [shell hook](docs/agents.md) cannot hold a desktop lock across tool
+calls. Start with a browser or [Computer Use driver](https://developers.openai.com/api/docs/guides/tools-computer-use/)
+that controls execution and cleanup.
+
+- Budget browser launches and resident memory separately from access to
+  shared input. Serialize a short observe–act–verify sequence on the same
+  desktop. Respect the [persistent profile lock](https://playwright.dev/docs/api/class-browsertype#browser-type-launch-persistent-context)
+  for the browser's lifetime. Isolated browsers may overlap within budget.
+- Test two agents and a human takeover. A cancelled wait sends no input.
+  Yield control while waiting for approval, then read the screen again
+  before acting. Never log screenshots, keystrokes or tool payloads.
+- Verify each client's [hook coverage](https://developers.openai.com/codex/hooks/)
+  and native locks first. [Claude Code CLI](https://code.claude.com/docs/en/computer-use#one-session-at-a-time)
+  holds its own Computer Use lock from the first action until session exit.
+  Report unsupported paths and leave those locks intact.
+
+## Other workloads to test
+
+Reports below suggest test cases. They do not establish prevalence or
+imply a bug persists in current releases.
+
+| Workload | Experiment |
+| --- | --- |
+| [MCP servers](https://github.com/openai/codex/issues/21984) and [language servers](https://github.com/anthropics/claude-code/issues/64536) | Stagger cold starts and indexing. Measure idle memory separately. Keep session state private and release startup slots when ready. |
+| [Browser helpers](https://github.com/microsoft/playwright/pull/40709) and [desktop helpers](https://github.com/openai/codex/issues/38760) | Reproduce simultaneous launches, retries and disconnects. Track peak processes and leftovers. The browser race has an upstream fix. |
+| [Worktree setup](https://github.com/anthropics/claude-code/issues/92078), package installs and [build caches](https://github.com/rust-lang/cargo/issues/16804) | Compare simultaneous and staggered writes on one volume. Check free space and foreground latency. Leave user files intact. |
+| Test databases, simulators and local servers | Budget startup bursts. Test port, device and database conflicts independently of CPU. Avoid holding a worker for the lifetime of a server. |
+| [Local models](https://docs.ollama.com/faq), transcription and media encoding | Measure model residency, concurrent requests and unified memory pressure. Count local work separately from remote inference. |
 
 ## Open questions
 
@@ -69,9 +147,9 @@ weakening resource protection or materially slowing the batch.
   exposing command arguments or mistaking a missing reading for an idle Mac?
 - Can two devices be scheduled independently when different selectors may
   refer to the same device? Keep group locks when identity is uncertain.
-- What workloads would benefit from Linux support? First establish how to
-  measure available CPU and memory inside a container and how to isolate
-  queues across users. macOS remains the supported platform.
+- Running devq inside Linux is a separate question from queuing a container
+  on macOS. How should cgroup limits, user isolation and an existing host
+  reservation interact? macOS remains the supported platform.
 
 ## Completed · Project launch
 
@@ -83,5 +161,7 @@ verification are in place.
 
 Share a workload in [Discussions](https://github.com/lazyman-ian/devq/discussions)
 or [open a feature request](https://github.com/lazyman-ian/devq/issues/new?template=feature.yml).
-Include the platform, example commands, expected behavior under contention
-and trade-offs. Use synthetic paths and omit private logs.
+Include the platform, number of sessions, a synthetic example, where the
+work runs and what stays alive after cancellation. Compare one run with
+concurrent runs and describe which work should still proceed under pressure.
+Omit private logs, paths and screenshots.
