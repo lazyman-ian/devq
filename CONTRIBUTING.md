@@ -12,6 +12,28 @@ For a small fix, open a pull request directly. For a new scheduling rule or
 a change to a default, describe the workload in an issue first so others can
 check how the change would affect their projects.
 
+## Automated PR review
+
+For a non-draft PR to main from a human with write access on a branch in
+this repository, each push triggers a review of the current PR diff. The
+required `PR review / P0-P1` status belongs to that head commit. Forks,
+bots and authors without write access receive an explicit exemption.
+
+- P0 (critical) and P1 (serious) findings request changes with inline
+  comments and fail the status. Push a fix for a fresh review. Resolving
+  a thread alone does not pass the check.
+- A clean review dismisses earlier change requests from this workflow and
+  resolves its unanswered threads. Finish discussions with replies manually.
+  P2 and P3 suggestions appear in the summary and do not block merging.
+- For a timeout, quota error or incomplete response, use Actions → PR review
+  → Run workflow from main with the PR number after the problem clears.
+  An unavailable review blocks eligible PRs. The workflow sends text patches
+  to the OpenAI Responses API, up to six batches of 64,000 bytes. Split
+  changes that exceed the limit or have missing text patches.
+
+Run `node --test .github/test_review.mjs` on Node.js 24 for offline tests.
+Only the trusted workflow and scripts on main run with credentials.
+
 ## Documentation
 
 Use Node.js 24. In `site/`, run `npm ci --ignore-scripts` followed by
@@ -59,8 +81,6 @@ cargo build --locked
 The `why` command explains the scheduling decision without starting the job.
 Use `cargo test --locked` for quick Rust feedback while iterating. Run the full
 check script before opening your pull request and note any checks you skipped.
-If changing the advisory review workflow, run `node --test .github/test_review.mjs`
-from the repository root. This test mocks all API requests.
 
 ## Test behavior
 

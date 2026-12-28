@@ -1,9 +1,9 @@
 name: PR review
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, ready_for_review, synchronize]
+  workflow_run:
+    workflows: [Request PR review]
+    types: [completed]
   workflow_dispatch:
     inputs:
       pr:
@@ -14,22 +14,21 @@ on:
 permissions:
   contents: read
   pull-requests: write
-
-concurrency:
-  group: pr-review-${{ github.event.pull_request.number || inputs.pr }}
-  cancel-in-progress: true
+  statuses: write
 
 jobs:
   review:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'pull_request_target' &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       !github.event.pull_request.draft &&
-       github.event.pull_request.user.type == 'User' &&
-       github.event.sender.type == 'User')
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.path == '.github/workflows/review-request.yml' &&
+       github.event.workflow_run.display_title == 'Request head review' &&
+       github.event.workflow_run.conclusion == 'success')
+    concurrency:
+      group: pr-review-${{ github.event.workflow_run.head_sha || inputs.pr }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 16
     steps:
       # Always run trusted base code. Never check out or execute the PR.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,6 +37,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/review.mjs
+            .github/findings.mjs
             AGENTS.md
           sparse-checkout-cone-mode: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -47,7 +47,7 @@ jobs:
       - name: Review changed lines via the Responses API
         env:
           GH_TOKEN: ${{ github.token }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          OPENAI_API_KEY: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.head_repository.full_name == github.repository) && secrets.OPENAI_API_KEY || '' }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number || inputs.pr }}
+          EXPECTED_HEAD: ${{ github.event.workflow_run.head_sha }}
         run: node .github/review.mjs
