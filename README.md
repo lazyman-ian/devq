@@ -1,6 +1,9 @@
 <h1 align="center">
   <a id="devq" href="https://lazyman-ian.github.io/devq/">
-    <img src="https://lazyman-ian.github.io/devq/banner.png" width="100%" alt="devq — One build and test queue for macOS">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="https://lazyman-ian.github.io/devq/banner.png">
+      <img src="https://lazyman-ian.github.io/devq/banner.gif" width="100%" alt="devq — Three terminals sharing a build and test queue for macOS">
+    </picture>
   </a>
 </h1>
 
@@ -15,6 +18,7 @@
   <a href="https://lazyman-ian.github.io/devq/"><strong>Website</strong></a> &nbsp;·&nbsp;
   <a href="https://lazyman-ian.github.io/devq/zh/">中文网站</a> &nbsp;·&nbsp;
   <a href="https://lazyman-ian.github.io/devq/#demo">Interactive demo</a> &nbsp;·&nbsp;
+  <a href="https://lazyman-ian.github.io/devq/#comparison">Real build comparison</a> &nbsp;·&nbsp;
   <a href="ROADMAP.md">Roadmap</a> &nbsp;·&nbsp;
   <a href="https://github.com/lazyman-ian/devq/discussions">Discussions</a>
 </p>
@@ -99,6 +103,35 @@ On your Mac, use `devq status --watch` to follow queue occupancy and resource
 pressure. While pnpm waits, run `devq status --json` and look in `waiting.jobs`
 for the reason. Timing and reservations vary with load, available memory and
 past runs. Worker limits stay fixed once a job starts.
+
+## Three simultaneous Cargo builds, with and without devq
+
+In both rounds, devq lowered peak memory use and ran fewer compiler processes
+at once. **The full batch took longer.** All 12 builds succeeded.
+
+[Watch the first round with terminal output and memory charts](https://lazyman-ian.github.io/devq/#comparison) · [Download all four runs (JSON)](https://lazyman-ian.github.io/devq/builds.json)
+
+| Round | Launch | Batch time | Longest queue wait | Peak RSS | Peak `rustc` count |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Direct | 6.141 s | — | 5,641 MiB | 54 |
+| 1 | devq | 20.404 s | 2.213 s | 1,885 MiB | 11 |
+| 2 | devq | 9.975 s | 2.212 s | 2,159 MiB | 12 |
+| 2 | Direct | 6.103 s | — | 5,838 MiB | 54 |
+
+The third build waited about 2.2 seconds in both devq runs. It started
+with one worker in round one and three in round two. These results apply
+to this workload on one Mac.
+
+Each batch launched `cargo build --locked --offline` in three copies of
+[the same revision](https://github.com/lazyman-ian/devq/tree/1f63bade8b943ffc8ef8101255ecad8b663d3c48827c886acad9c85006500513),
+with or without the `devq --` prefix. Each copy started with an empty
+`target` and shared the cached crates. The launch order reversed in round two.
+
+The same 18-core Apple silicon Mac ran macOS 27.3.1 and Cargo 1.100.1.
+A devq 2.2.0 debug build used `--features fixtures` to isolate queue locks.
+Each batch had a fresh home directory and no timing history. Sensors read
+actual host load. We sampled the summed RSS of the three process trees about
+every 200 ms. Shared pages can count more than once.
 
 ## Command reference
 

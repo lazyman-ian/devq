@@ -68,7 +68,7 @@
 }
 .lead em { font-style: normal; color: var(--accent) }
 :lang(zh-CN) .lead h1 { letter-spacing: -.035em; line-height: 1.15 }
-.lead p, .jump p { color: var(--vp-c-text-2); line-height: 1.6; text-wrap: pretty }
+.lead p, .jump p, .comparison p { color: var(--vp-c-text-2); line-height: 1.6; text-wrap: pretty }
 .lead p { text-wrap: balance; max-width: 465px; font-size: clamp(17px, 1.5vw, 19px); letter-spacing: -.015em }
 [data-job="0"] { --job-color: #ff834e }
 [data-job="1"] { --job-color: #77abff }
@@ -121,6 +121,41 @@
 .start a:active { transform: scale(.97) }
 .start a:not(.primary):hover { color: var(--vp-c-brand-1) }
 .start .glyph { width: 18px; height: 18px; stroke-width: 2 }
+.comparison {
+  display: grid;
+  grid-template-columns: 36% 58%;
+  gap: 6%;
+  align-items: center;
+  padding: clamp(54px, 6vw, 86px) 0;
+  border-bottom: 1px solid var(--vp-c-divider);
+  scroll-margin-top: var(--vp-nav-height);
+}
+.comparison h2 {
+  margin: 14px 0;
+  font-size: clamp(26px, 3vw, 36px);
+  line-height: 1.15;
+  font-weight: 680;
+  letter-spacing: -.04em;
+  text-wrap: balance;
+}
+.comparison p a { color: var(--vp-c-brand-1); white-space: nowrap }
+.comparison table { width: 100%; margin: 20px 0; font-size: 15px; font-variant-numeric: tabular-nums }
+.comparison th, .comparison td { padding: 8px 0; text-align: right }
+.comparison th { color: var(--vp-c-text-2); font-weight: 500 }
+.comparison th:first-child { text-align: left }
+.comparison td { font-weight: 600 }
+.comparison tbody tr { border-top: 1px solid var(--vp-c-divider) }
+.comparison video {
+  width: 100%;
+  height: auto;
+  border-radius: 18px;
+  background: #18191f;
+  box-shadow: 0 14px 30px -18px #16172550;
+}
+.downloads { display: flex; gap: 10px 22px; flex-wrap: wrap }
+.downloads a { display: inline-flex; gap: 5px; align-items: center; font-size: 14px; font-weight: 550; color: var(--vp-c-brand-1) }
+.comparison a:hover { text-decoration: underline; text-underline-offset: 4px }
+.downloads .glyph { width: 16px; height: 16px }
 .jump {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -154,6 +189,7 @@
   .lead { display: flex; flex-direction: column; align-items: center; text-align: center }
   .lead h1 { font-size: clamp(36px, 9.8vw, 64px) }
   .lead p:lang(zh-CN) { word-break: auto-phrase }
+  .comparison { grid-template-columns: 1fr; gap: 30px; padding: 50px 0 }
   .jump { gap: 28px; padding: 54px 0 }
   .jump h2 { font-size: 18px }
   .jump h2 .glyph { display: none }
@@ -171,6 +207,7 @@
   .install button { margin: 0; padding: 11px }
   .start { font-size: 14px; gap: 20px }
   .start .primary { padding: 0 18px; gap: 7px }
+  .comparison video { border-radius: 12px }
   .jump { grid-template-columns: 1fr; padding: 20px 0 38px; gap: 0 }
   .jump a { position: relative; padding: 24px 0 24px 46px }
   .jump a + a { border-top: 1px solid var(--vp-c-divider) }
