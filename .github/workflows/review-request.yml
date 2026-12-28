@@ -1,0 +1,17 @@
+name: Request PR review
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, ready_for_review, synchronize, edited]
+
+# No checkout, secrets, or artifacts. GitHub supplies the PR head to workflow_run.
+permissions: {}
+run-name: ${{ github.event.action == 'edited' && github.event.changes.base == null && 'Metadata only' || 'Request head review' }}
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Requested review of the current PR head'
