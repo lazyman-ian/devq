@@ -16,9 +16,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  # A superseded branch build can hold the only macOS runner for minutes.
-  # Keep release builds independent and never cancel a tag build.
+  # Supersede older pushes, but keep trials and late retries out of the new head's queue.
+  group: ci-${{ github.workflow }}-${{ inputs.trial && 'trial' || 'default' }}-${{ github.run_attempt == '1' && github.ref || github.run_id }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
@@ -29,7 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ${{ inputs.trial && 'macos-26' || 'macos-15' }}
+          # Keep tagged release builds on the same image as the Homebrew tests.
+          - runner: ${{ (inputs.trial || github.ref_type != 'tag') && 'macos-26' || 'macos-15' }}
             target: aarch64-apple-darwin
           - runner: ${{ inputs.trial && 'macos-26-intel' || 'macos-15-intel' }}
             target: x86_64-apple-darwin
@@ -89,6 +89,7 @@ jobs:
         if: always()
         env:
           TARGET: ${{ matrix.target }}
+          IMAGE: ${{ matrix.runner }}
           GH_TOKEN: ${{ github.token }}
           CACHE: ${{ steps.cargo.outputs.cache-hit }}
           PACK_START: ${{ steps.package.outputs.started }}
@@ -101,6 +102,7 @@ jobs:
             echo "### $TARGET"
             echo "| Stage | Result |"
             echo "| --- | --- |"
+            echo "| Runner image | $IMAGE |"
             echo "| Exact Cargo cache hit | ${CACHE:-no exact match or disabled} |"
             if [[ -n "$PACK_START" && -n "$STARTED" ]]; then
               echo "| Test time | $(( PACK_START - STARTED )) s |"

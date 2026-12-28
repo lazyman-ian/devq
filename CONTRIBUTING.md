@@ -58,9 +58,19 @@ of the published website. On browsers with the Translator API, the optional
 local translation button translates added lines for reference. It may
 download a language pack and never overwrites the Chinese source.
 
-The manual CI workflow offers a macOS 26 trial for both architectures.
-Check the runner wait, cache, test and package timings in the job summary.
-The default PR and release jobs continue to use macOS 15 during the trial.
+## macOS checks
+
+PR and main builds run on macOS 26 for Apple Silicon and macOS 15 for
+Intel. Tagged releases use macOS 15 for both, matching the Homebrew tests.
+The manual CI trial checks both architectures on macOS 26 under separate
+job names. The job summary lists the image, runner wait and build timings.
+
+If GitHub reports that it could not assign a runner, CI retries the missed
+jobs once on the current main commit or an open in-repository PR to main.
+The retry workflow runs from main and checks the job annotations. It leaves
+test failures and user cancellations alone. If capacity is still unavailable,
+use **Re-run failed jobs** on the latest commit once the queue clears.
+Run `node --test .github/test_retry_macos.mjs` to check the retry rules offline.
 
 ## Set up a checkout
 
