@@ -10,21 +10,65 @@ before changing the executable. The hook command and event format are unchanged.
 
 ## Connect an agent
 
+With devq 2.3 or later, preview the registration before adding it.
+Earlier versions can use the manual steps below.
+
+```sh
+devq init --dry-run
+devq init
+devq doctor
+```
+
+By default, both commands look for existing Codex and Claude Code configuration
+directories. Add `--codex`, `--claude` or both to select clients explicitly.
+For example, `devq init --codex` can create a missing Codex directory.
+Use absolute paths for `CODEX_HOME` and `CLAUDE_CONFIG_DIR` if you override
+the defaults. Add `--json` to either command for machine-readable output.
+
+`init --dry-run` shows the proposed command, matcher and destination without
+writing files. Run the installed `devq` on your PATH. New hooks use its
+absolute path and keep the symlink stable across upgrades. Repeating `init`
+leaves matching registrations untouched, including a `dev-limit` alias
+pointing to the same executable. If a file is invalid or a hook conflicts,
+review it before retrying. Each file is replaced atomically after all selected
+clients pass preflight. The commands only manage JSON. Check any inline
+Codex hooks in `config.toml` separately to avoid duplicates.
+
+If both clients link to the same JSON file, run `devq init --claude` once.
+Its matcher covers both `Bash` and `bash`. Then run `devq doctor` to verify
+both clients. When multiple versions are installed, the registered executable
+must resolve to the one running the check.
+
+`doctor` checks user-level JSON registrations, devq configuration and the
+built-in hook handler without running external commands. Confirm trust and
+actual hook execution in each client separately. Use `devq -- init` or
+`devq -- doctor` to run an external program with either name.
+Both commands exit with 0 on success, 1 when the report needs attention
+and 64 for invalid options. In JSON output, check `ok`, `clients` and `errors`.
+
+### Manual setup
+
 Merge the `PreToolUse` group in [agent-hook.json](../examples/agent-hook.json)
 into your existing hooks. Keep other groups and settings intact. If the
 client cannot find `devq` on its PATH, use the absolute executable path from
 `command -v devq` in the hook command.
 
-- **Claude Code** uses `~/.claude/settings.json`. The matcher `^[Bb]ash$`
+- **Claude Code** uses `$CLAUDE_CONFIG_DIR/settings.json`, normally
+  `~/.claude/settings.json`. The matcher `^[Bb]ash$`
   covers Claude Code's `Bash` and the lowercase `bash` used by DSH.
   See the [Claude Code hook reference](https://code.claude.com/docs/en/hooks).
 - **DSH Desktop** can reuse that file when its Claude Code hooks plugin
-  points to it. Restart Desktop after editing the matcher so the plugin reads
-  the new configuration. Other profiles need their own bridge configuration.
+  points to it. `init` leaves DSH settings untouched. Restart Desktop after
+  editing the matcher so the plugin reads the new configuration. Other profiles
+  need their own bridge configuration.
 - **Codex** reads `$CODEX_HOME/hooks.json`, normally `~/.codex/hooks.json`.
-  Review the exact command in `/hooks` and trust it if it matches your
-  intended setup. New or changed user hooks are skipped until reviewed.
+  Set the example's matcher to `^Bash$`.
+  After either setup method, review the exact command in `/hooks` and trust
+  it if it matches your intended setup. Codex skips new or changed user hooks
+  until reviewed.
   See [Codex hook trust](https://developers.openai.com/codex/hooks).
+
+### Verify the hook
 
 Test the Rust handler without running a build.
 
@@ -34,7 +78,7 @@ printf '%s\n' '{"tool_name":"bash","tool_input":{"command":"devq -- cargo test"}
 ```
 
 Expect a denial with retry instructions, then `{}` for no decision.
-The [handler](../src/commands/hook.rs) also accepts `exec_command` with
+The [handler](../src/clients.rs) also accepts `exec_command` with
 `tool_input.cmd`. Test the client separately to confirm it invokes the hook.
 For compound checks, keep the shell expression together, for example
 `devq -- bash -lc 'cargo check && cargo test'`. Run Git and publishing steps

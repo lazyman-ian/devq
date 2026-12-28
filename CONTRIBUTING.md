@@ -27,7 +27,7 @@ and run `npm run test:browser` after building.
 
 The Documentation run summary lists changed source pairs and links a
 seven-day preview. For a trusted PR, unzip it and run
-`python3 -m http.server --bind 127.0.0.1 8080` from the extracted directory.
+`npx --yes http-server@14.1.1 -a 127.0.0.1 -p 8080` from the extracted directory.
 Visit `http://127.0.0.1:8080/devq/` for the site and `/review.html` for
 the translation worksheet. Review the English diff, edit the Chinese
 Markdown, save it to the indicated source path and commit it through the PR.
@@ -42,8 +42,11 @@ The default PR and release jobs continue to use macOS 15 during the trial.
 
 ## Set up a checkout
 
-Use macOS with the Xcode Command Line Tools, stable Rust with Cargo, rustfmt
-and Clippy, and Python 3.11 or newer. Fork the repository, clone your fork,
+Use macOS with the Xcode Command Line Tools and stable Rust with Cargo,
+rustfmt and Clippy. The full process tests use Node.js 24 built-ins and
+the system `/usr/bin/lockf` utility. They require no npm packages.
+The native CLI and agent hook run without a script interpreter.
+Fork the repository, clone your fork,
 and run these commands from its root. You can work directly with the binary
 Cargo builds without installing devq.
 
@@ -56,6 +59,8 @@ cargo build --locked
 The `why` command explains the scheduling decision without starting the job.
 Use `cargo test --locked` for quick Rust feedback while iterating. Run the full
 check script before opening your pull request and note any checks you skipped.
+If changing the advisory review workflow, run `node --test .github/test_review.mjs`
+from the repository root. This test mocks all API requests.
 
 ## Test behavior
 

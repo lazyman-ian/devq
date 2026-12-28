@@ -1,9 +1,7 @@
 //! Native flags are only added to recognized launchers. Opaque scripts receive
 //! environment defaults and retain their original arguments.
-use super::{
-    executable, finite_segment, first, has, history_runner, is_bounded, node_entry,
-    skip_assignments,
-};
+mod launcher;
+use super::{finite_segment, first, has, history_runner, is_bounded};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -25,8 +23,7 @@ fn positive(value: &str) -> Option<usize> {
 fn number(value: &str, workers: usize) -> Option<usize> {
     let count = if let Some(percent) = value.strip_suffix('%') {
         let pct = percent.trim().parse::<f64>().ok()?;
-        // SAFETY: sysconf reads a fixed numeric property without pointers.
-        let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1);
+        let cores = crate::platform::online_cpus();
         let jobs = (cores as f64 * pct / 100.0).ceil();
         if !jobs.is_finite() {
             return None;
@@ -149,8 +146,7 @@ fn playwright_jobs(prefix: &[String], args: &mut Vec<String>, workers: usize) {
         return;
     }
     let mut explicit = false;
-    // SAFETY: sysconf reads the online CPU count without pointers.
-    let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
+    let cores = crate::platform::online_cpus();
     let mut i = 1;
     while i < end {
         let arg = args[i].as_str();
@@ -259,58 +255,28 @@ fn vitest_workers(env: &Env, workers: usize) -> usize {
     configured(env, "VITEST_MAX_FORKS", workers).min(configured(env, "VITEST_MAX_THREADS", workers))
 }
 
-pub(super) fn cap_command(argv: &[String], mut workers: usize, env: &Env) -> Vec<String> {
-    // Peel only the executable prefix. Preserve every original wrapper word.
-    let mut inner = argv;
-    let (name, extra) = loop {
-        let Some((program, args)) = inner.split_first() else {
-            return argv.to_vec();
-        };
-        let name = executable(program);
-        match name {
-            "env" => inner = skip_assignments(args),
-            name if name.starts_with("python") => {
-                let rest = super::python_args(args);
-                if !matches!(rest, [flag, module, ..] if flag == "-m" && module == "pytest") {
-                    return argv.to_vec();
-                }
-                inner = &rest[1..];
-            }
-            "pnpm" | "npm" | "yarn" | "bun" => {
-                let Some(index) = args.iter().position(|s| s == "exec") else {
-                    return argv.to_vec();
-                };
-                inner = &args[index + 1..];
-                if first(inner) == "--" {
-                    inner = &inner[1..];
-                }
-            }
-            "npx" => {
-                inner = args;
-                while matches!(first(inner), "--yes" | "-y") {
-                    inner = &inner[1..];
-                }
-            }
-            "xcrun" if first(super::mobile::xcrun_tool(args)) == "xcodebuild" => {
-                inner = super::mobile::xcrun_tool(args);
-            }
-            "node" => match node_entry(first(args)) {
-                "vitest" => break ("vitest", 2),
-                "jest" | "jest-cli" => break ("jest", 2),
-                _ => break (name, 1),
-            },
-            _ => break (name, 1),
-        }
+pub(super) fn cap_command(argv: &[String], workers: usize, env: &Env) -> Vec<String> {
+    let Some(launch) = launcher::resolve(argv) else {
+        return argv.to_vec();
     };
-    workers = match name {
+    let mut result = argv[..argv.len() - launch.args.len()].to_vec();
+    result.extend(tool_args(launch, workers, env));
+    result
+}
+
+// Each adapter receives only its tool's arguments. Keep the original command
+// for finite-job checks, and wrapper options for project configuration lookup.
+fn tool_args(launch: launcher::Launch<'_>, workers: usize, env: &Env) -> Vec<String> {
+    let name = launch.name;
+    let workers = match name {
         "jest" => configured(env, "JEST_MAX_WORKERS", workers),
         "vitest" => vitest_workers(env, workers),
         "turbo" => configured(env, "TURBO_CONCURRENCY", workers),
         _ => workers,
     };
-    let mut args = inner[extra..].to_vec();
+    let mut args = launch.args.to_vec();
     match name {
-        "xcodebuild" if finite_segment(inner, 0) => {
+        "xcodebuild" if finite_segment(launch.command, 0) => {
             if has(
                 &args,
                 &[
@@ -340,7 +306,9 @@ pub(super) fn cap_command(argv: &[String], mut workers: usize, env: &Env) -> Vec
                 );
             }
         }
-        "swift" if matches!(first(&args), "test" | "build") && finite_segment(inner, 0) => {
+        "swift"
+            if matches!(first(&args), "test" | "build") && finite_segment(launch.command, 0) =>
+        {
             let mut rest = args.split_off(1);
             cap_jobs(&mut rest, &["--jobs", "-j"], workers, true);
             if args[0] == "test" && has(&rest, &["--parallel"]) && !has(&rest, &["--no-parallel"]) {
@@ -363,13 +331,13 @@ pub(super) fn cap_command(argv: &[String], mut workers: usize, env: &Env) -> Vec
             cap_jobs(&mut args, &["-j", "--parallel"], workers, false)
         }
         "ctest" => cap_jobs(&mut args, &["-j", "--parallel"], workers, false),
-        "turbo" if finite_segment(inner, 0) => {
+        "turbo" if finite_segment(launch.command, 0) => {
             args = bound_flag(&args, &["--concurrency"], workers, false)
         }
         "playwright" if first(&args) == "test" => {
-            playwright_jobs(&argv[..argv.len() - inner.len()], &mut args, workers);
+            playwright_jobs(launch.wrappers, &mut args, workers);
         }
-        "vitest" if finite_segment(inner, 0) => {
+        "vitest" if finite_segment(launch.command, 0) => {
             args = bound_flag(&args, &["--maxWorkers", "--max-workers"], workers, false)
         }
         "jest" => {
@@ -393,9 +361,7 @@ pub(super) fn cap_command(argv: &[String], mut workers: usize, env: &Env) -> Vec
         }
         _ => {}
     }
-    let mut result = argv[..argv.len() - inner.len() + extra].to_vec();
-    result.extend(args);
-    result
+    args
 }
 
 pub fn prepare(args: &[String], env: &mut Env, workers: usize, kind: &str) -> Vec<String> {

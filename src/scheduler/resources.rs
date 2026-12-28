@@ -1,9 +1,11 @@
-use crate::{host, monotonic};
+use crate::{
+    host::{self, Ticks},
+    monotonic,
+};
 use anyhow::Result;
 use serde_json::Value as V;
 use std::{fs::File, io, os::unix::fs::FileExt};
 
-pub(super) type Ticks = [u32; 4];
 pub(super) type Point = (f64, Ticks);
 
 fn baselines(gate: &File, now: f64) -> Vec<Point> {

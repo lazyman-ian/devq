@@ -2,21 +2,24 @@
 //! Darwin per-user lock directory, independent of HOME, cwd and sandbox TMPDIR.
 mod argv;
 mod child;
+mod clients;
 mod commands;
 mod history;
 mod host;
+mod platform;
 mod plugins;
 mod scheduler;
+mod setup;
 mod status;
 
 use anyhow::{ensure, Context, Result};
 use child::capture;
+use platform::monotonic;
 use serde_json::{json, Value as V};
 use std::{
     collections::HashMap,
     env, fs,
     io::{self, Write},
-    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -70,16 +73,6 @@ fn wall() -> f64 {
         .unwrap_or_default()
         .as_secs_f64()
 }
-fn monotonic() -> f64 {
-    // CLOCK_UPTIME_RAW uses the same uptime as CPython's mach_absolute_time.
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut t) };
-    assert_eq!(rc, 0);
-    t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
-}
 fn check_cancel() -> Result<()> {
     ensure!(child::received().is_none(), "interrupted");
     Ok(())
@@ -90,32 +83,7 @@ fn lock_path() -> Result<PathBuf> {
     if let Some(path) = env::var_os("DEVQ_FIXTURE_LOCK") {
         return Ok(path.into());
     }
-    let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
-    let n = unsafe {
-        libc::confstr(
-            libc::_CS_DARWIN_USER_TEMP_DIR,
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-        )
-    };
-    if n > 1 && n <= buf.len() {
-        buf.truncate(n - 1)
-    } else {
-        buf = capture(
-            &["/usr/bin/getconf".into(), "DARWIN_USER_TEMP_DIR".into()],
-            3,
-            None,
-        )?;
-        while buf.last() == Some(&b'\n') {
-            buf.pop();
-        }
-    }
-    let root = PathBuf::from(std::ffi::OsString::from_vec(buf));
-    ensure!(
-        root.is_absolute(),
-        "cannot resolve the canonical per-user temporary directory"
-    );
-    Ok(root.join("dev-limit-admission.lock"))
+    Ok(platform::queue_dir()?.join("dev-limit-admission.lock"))
 }
 
 struct Policy {
@@ -529,8 +497,12 @@ fn parse_max_wait(value: &str) -> Result<u64> {
         .context(error)
 }
 
-fn cli() -> Result<i32> {
-    let mut argv = env::args_os();
+fn cli(
+    mut argv: impl Iterator<Item = std::ffi::OsString>,
+    home: impl Fn() -> PathBuf,
+    input: impl io::Read,
+    emit: impl FnOnce(&V) -> Result<i32>,
+) -> Result<i32> {
     let short = argv
         .next()
         .is_some_and(|arg| Path::new(&arg).file_name().is_some_and(|s| s == "devq"));
@@ -545,6 +517,9 @@ fn cli() -> Result<i32> {
     if a == ["--help"] || a == ["-h"] || (short && a == ["help"]) {
         print!("{}", include_str!("help.txt"));
         return Ok(0);
+    }
+    if short && (first(a, "init") || first(a, "doctor")) {
+        return setup::run(a, &home());
     }
     if a == ["--version"] || a == ["-V"] {
         println!("devq {}", env!("CARGO_PKG_VERSION"));
@@ -574,8 +549,12 @@ fn cli() -> Result<i32> {
         return Ok(0);
     }
     if a == ["--hook"] {
-        let payload = serde_json::from_reader(io::stdin().lock()).unwrap_or(V::Null);
-        return emit(&commands::hook_result(&payload, &registry));
+        let payload = serde_json::from_reader(io::BufReader::new(input)).unwrap_or(V::Null);
+        return emit(&clients::pre_tool_use(
+            &payload,
+            &registry,
+            Path::new("devq"),
+        ));
     }
     let policy = Policy::load()?;
     let base = lock_path()?;
@@ -695,7 +674,7 @@ fn cli() -> Result<i32> {
 }
 
 fn main() {
-    let code = match cli() {
+    let code = match cli(env::args_os(), home, io::stdin(), emit) {
         Ok(code) => code,
         Err(e)
             if e.downcast_ref::<io::Error>()
@@ -714,6 +693,45 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "fixtures"))]
+    #[test]
+    fn hook_dispatch_reads_user_rules_and_ignores_malformed_input() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let plugins = root.path().join(".config/devq/plugins.d");
+        fs::create_dir_all(&plugins)?;
+        fs::write(
+            plugins.join("example.json"),
+            r#"{"version":1,"name":"example","rules":[{"command":"verify-example","hook":true}]}"#,
+        )?;
+        for (input, denied) in [
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"verify-example"}}"#,
+                true,
+            ),
+            (r#"{"tool_name":"Bash","tool_input":"#, false),
+        ] {
+            let args = ["devq", "--hook"].into_iter().map(Into::into);
+            let mut response = V::Null;
+            let code = cli(
+                args,
+                || root.path().to_owned(),
+                input.as_bytes(),
+                |value| {
+                    response = value.clone();
+                    Ok(0)
+                },
+            )?;
+            assert_eq!(code, 0);
+            if denied {
+                assert_eq!(response["hookSpecificOutput"]["permissionDecision"], "deny");
+            } else {
+                assert_eq!(response, json!({}));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn unified_jobs_ignore_old_counts_and_keep_locks() -> Result<()> {
         let dir = tempfile::tempdir()?;

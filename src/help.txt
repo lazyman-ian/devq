@@ -4,6 +4,8 @@ Usage
   devq [--single|--exclusive] [--max-wait DURATION] [--] command [args...]
   devq why [--single|--exclusive] [--max-wait DURATION] [--] command [...]
   devq status [--watch] [--json]                  Show the pool and pressure, optionally every 2s
+  devq init [--dry-run] [--codex] [--claude] [--json]  Register user hooks
+  devq doctor [--codex] [--claude] [--json]       Check settings and hooks without writing
   devq --explain -- command [...]                 Print the decision as JSON
   devq --show-policy                              Print effective settings and paths
   devq --queue-review | --queue-status            Update or read a local queue summary
@@ -25,7 +27,9 @@ Device queries share the CPU and memory pool. Finite actions serialize per group
 (ios-simulator, ios-device, android-device). Recognized interactive debugging
 and live logs run directly without a slot or lock unless explicitly queued.
 
-Use -- before a command named why, plugins or status. Keep Git and publishing separate.
+init and doctor detect existing client directories by default. Review Codex hooks in /hooks.
+DSH Desktop can share the Claude Code hook via its plugin.
+Use -- before a command named init, doctor, why, plugins or status. Keep Git and publishing separate.
 --single caps workers at one. --exclusive requests the machine lock. Both use the same pool.
 --max-wait limits queue time across locks and pool admission. Use a positive whole
 duration such as 250ms, 30s or 2m. Default unlimited. On expiry devq reports

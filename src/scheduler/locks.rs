@@ -1,9 +1,9 @@
-use crate::{check_cancel, commands};
+use crate::{check_cancel, commands, platform::Watch};
 use anyhow::{Context, Result};
 use std::{
     ffi::CString,
     fs::{File, OpenOptions},
-    io, mem,
+    io,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, fs::OpenOptionsExt},
@@ -243,87 +243,11 @@ impl<'a> Resources<'a> {
 
 // Notifications are hints. Arm before trying the locks, then retry all of
 // them on wake or timeout, including when using a runner that never notifies.
-struct Watch {
-    queue: File,
-    _files: Vec<File>,
-}
-
-impl Watch {
-    fn register(paths: &[PathBuf]) -> io::Result<Self> {
-        // SAFETY: kqueue takes no arguments and returns a fresh descriptor.
-        let fd = unsafe { libc::kqueue() };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let queue = unsafe { File::from_raw_fd(fd) };
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let files = paths
-            .iter()
-            .map(|p| open_lock(p, false))
-            .collect::<io::Result<Vec<_>>>()?;
-        let events: Vec<libc::kevent> = files
-            .iter()
-            .map(|f| libc::kevent {
-                ident: f.as_raw_fd() as _,
-                filter: libc::EVFILT_VNODE,
-                flags: libc::EV_ADD | libc::EV_CLEAR,
-                fflags: libc::NOTE_ATTRIB,
-                data: 0,
-                udata: ptr::null_mut(),
-            })
-            .collect();
-        // SAFETY: events and their monitored files live throughout registration.
-        if unsafe {
-            libc::kevent(
-                fd,
-                events.as_ptr(),
-                events.len() as _,
-                ptr::null_mut(),
-                0,
-                ptr::null(),
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            queue,
-            _files: files,
-        })
-    }
-
-    fn wait(&self, duration: Duration) -> io::Result<bool> {
-        let timeout = libc::timespec {
-            tv_sec: duration.as_secs() as _,
-            tv_nsec: duration.subsec_nanos() as _,
-        };
-        let mut event = mem::MaybeUninit::<libc::kevent>::uninit();
-        // SAFETY: kevent writes at most one event. We need only the count.
-        let count = unsafe {
-            libc::kevent(
-                self.queue.as_raw_fd(),
-                ptr::null(),
-                0,
-                event.as_mut_ptr(),
-                1,
-                &timeout,
-            )
-        };
-        if count < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(count > 0)
-        }
-    }
-}
-
 pub(super) struct ReleaseEvents(Option<Watch>);
 
 impl ReleaseEvents {
     pub(super) fn new(paths: &[PathBuf]) -> Self {
-        Self(Watch::register(paths).ok())
+        Self(Watch::register(paths.iter().map(|p| open_lock(p, false))).ok())
     }
 
     pub(super) fn wait(&mut self, timeout: f64, fallback: f64) -> Result<bool> {
@@ -377,6 +301,7 @@ mod tests {
     }
     #[test]
     fn wake_is_only_a_hint_and_lock_ownership_survives_watcher_close() -> Result<()> {
+        let _guard = crate::child::TEST_PROCESS_FDS.read().unwrap();
         let dir = tempfile::tempdir()?;
         let base = dir.path().join("dev-limit-pool-1.lock");
         let paths = slot_paths(&base, 3);
@@ -394,8 +319,17 @@ mod tests {
     }
 
     #[test]
+    fn watcher_setup_failure_keeps_polling_available() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut events = ReleaseEvents::new(&[dir.path().join("missing/slot")]);
+        assert!(!events.wait(0., 0.)?);
+        Ok(())
+    }
+
+    #[test]
     fn mobile_lock_denied_keeps_exclusive_machine_protection() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::child::TEST_PROCESS_FDS.read().unwrap();
         let dir = tempfile::tempdir()?;
         let base = dir.path().join("dev-limit-pool-1.lock");
         let machine = dir.path().join(commands::MACHINE);

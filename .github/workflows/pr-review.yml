@@ -37,13 +37,17 @@ jobs:
           ref: refs/heads/main
           persist-credentials: false
           sparse-checkout: |
-            .github/review.py
+            .github/review.mjs
             AGENTS.md
           sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
       - name: Review changed lines via the Responses API
         env:
           GH_TOKEN: ${{ github.token }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: python3 -I .github/review.py
+        run: node .github/review.mjs
