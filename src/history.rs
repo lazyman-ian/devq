@@ -1,7 +1,6 @@
 //! Private local forecasts. Queue time never influences resource estimates.
 use anyhow::{ensure, Result};
 use serde_json::{json, Value as V};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -72,7 +71,7 @@ pub fn profile_key(cwd: &Path, args: &[String], kind: &str) -> String {
         json
     };
     if json.as_bytes().iter().all(|&c| c < 0x7f) {
-        return format!("{:x}", Sha256::digest(json.as_bytes()));
+        return crate::sha256_hex(json.as_bytes());
     }
     let mut ascii = String::with_capacity(json.len());
     for unit in json.encode_utf16() {
@@ -82,7 +81,7 @@ pub fn profile_key(cwd: &Path, args: &[String], kind: &str) -> String {
             write!(ascii, "\\u{unit:04x}").unwrap();
         }
     }
-    format!("{:x}", Sha256::digest(ascii.as_bytes()))
+    crate::sha256_hex(ascii.as_bytes())
 }
 
 // Missing/non-numeric values fail ordered comparisons. Validate before learning.

@@ -4,7 +4,6 @@ use super::{
 };
 use regex::Regex;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -50,7 +49,7 @@ pub(super) fn reviewed_helper(cwd: &Path, args: &[String], policy: &Value) -> bo
             let Some(bytes) = read_small(&cwd.join(script), 256 * 1024) else {
                 return false;
             };
-            return rule["sha256"] == format!("{:x}", Sha256::digest(bytes));
+            return rule["sha256"] == crate::sha256_hex(&bytes);
         }
     }
     false

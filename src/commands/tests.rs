@@ -161,7 +161,7 @@ fn bounded_files_and_standalone_history() {
 fn reviewed_helper_must_match_argv_and_contents() {
     let dir = tempdir().unwrap();
     let script = dir.path().join("helper.py");
-    let digest = format!("{:x}", Sha256::digest(b"pass"));
+    let digest = "d74ff0ee8da3b9806b18c877dbf29bbde50b5bd8e4dad7a3a725000feb82e8f1";
     let config =
         json!({"reviewed_python":[{"file":"helper.py","args":["--check"],"sha256":digest}]});
     fs::write(&script, b"pass").unwrap();
