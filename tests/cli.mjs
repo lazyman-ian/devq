@@ -98,6 +98,34 @@ test('explicit init works in an empty home and preview and doctor never create f
   assert.ok(!existsSync(join(home, '.claude')))
 })
 
+test('quoted hook flags keep the original registration', t => {
+  const { home, call } = clientHome(t)
+  const path = join(home, '.codex/hooks.json')
+  const hook = { type: 'command', command: 'devq --"hook"' }
+  writeJson(path, { hooks: { PreToolUse: [{ matcher: '^Bash$', hooks: [hook] }] } })
+  const before = readFileSync(path)
+  call(['init'])
+  assert.deepEqual(readFileSync(path), before)
+  call(['doctor'])
+})
+
+test('client configuration must be a regular file, including symlink targets', t => {
+  const { home, call } = clientHome(t)
+  const env = { CODEX_HOME: home, CLAUDE_CONFIG_DIR: home }
+  const pipe = join(home, 'pipe')
+  execFileSync('mkfifo', [pipe])
+  for (const file of ['config.toml', 'hooks.json', 'settings.json']) {
+    const path = join(home, file)
+    symlinkSync(pipe, path)
+    for (const args of [['doctor'], ['init', '--dry-run'], ['init']]) {
+      const report = JSON.parse(call([...args, '--json'], { env, code: 1 }))
+      assert.ok(report.clients.some(client => client.error?.includes('regular file')))
+      assert.equal(readlinkSync(path), pipe)
+    }
+    unlinkSync(path)
+  }
+})
+
 test('automatic init preserves unrelated settings and leaves an installed hook untouched', t => {
   const { home, call } = clientHome(t)
   const settings = join(home, '.claude/settings.json')

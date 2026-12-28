@@ -69,9 +69,6 @@ fn executable(program: &str, search: Option<&OsStr>) -> Result<PathBuf> {
 }
 
 fn mentions_hook(s: &str) -> bool {
-    if !s.contains("--hook") {
-        return false;
-    }
     // Other tools also support --hook. Compare the program name, not the
     // enclosing directory. Keep ambiguous shell wrappers for manual review.
     const OPERATORS: &[char] = &[';', '|', '&', '(', ')', '{', '}', '<', '>', '`'];
@@ -80,7 +77,10 @@ fn mentions_hook(s: &str) -> bool {
             return is_devq(Path::new(program));
         }
     }
-    s.split(|c: char| c.is_ascii_whitespace() || matches!(c, '\'' | '"') || OPERATORS.contains(&c))
+    s.contains("--hook")
+        && s.split(|c: char| {
+            c.is_ascii_whitespace() || matches!(c, '\'' | '"') || OPERATORS.contains(&c)
+        })
         .any(|word| is_devq(Path::new(word)))
 }
 
@@ -199,6 +199,16 @@ struct Change {
     after: String,
 }
 
+fn read_settings(path: &Path) -> io::Result<String> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    fs::read_to_string(path)
+}
+
 impl Change {
     fn save(&self, path: &Path) -> Result<()> {
         let parent = path.parent().unwrap();
@@ -210,7 +220,7 @@ impl Change {
             temp.as_file()
                 .set_permissions(fs::metadata(path)?.permissions())?;
             ensure!(
-                fs::read_to_string(path)? == *before,
+                read_settings(path)? == *before,
                 "settings changed, rerun init"
             );
             temp.persist(path)?;
@@ -246,7 +256,7 @@ impl Registration {
         if client.flag == CODEX.flag {
             let toml = self.path.with_file_name("config.toml");
             if toml.try_exists()? {
-                let text = fs::read_to_string(&toml).context("read config.toml")?;
+                let text = read_settings(&toml).context("read config.toml")?;
                 let config = toml::from_str::<toml::Table>(&text)
                     .map_err(|_| anyhow::anyhow!("invalid Codex config.toml"))?;
                 ensure!(
@@ -264,7 +274,7 @@ impl Registration {
                 .canonicalize()
                 .context("resolve settings symlink")?;
         }
-        let before = match fs::read_to_string(&self.path) {
+        let before = match read_settings(&self.path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
