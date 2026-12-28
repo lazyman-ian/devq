@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {batches, buildReview, findings, marker} from './findings.mjs';
 import {main} from './review.mjs';
 
@@ -46,6 +49,9 @@ function fixture(t, overrides = {}) {
     }
     const path = url.split('/repos/example/devq/')[1];
     switch (path) {
+      case `commits/${'a'.repeat(40)}/pulls?per_page=100&page=1`: return ok(config.matches);
+      case `commits/${'a'.repeat(40)}/statuses?per_page=100&page=1`: return ok([]);
+      case `statuses/${'a'.repeat(40)}`: states.push(body.state); return ok({});
       case 'pulls/42': return ok(config.afterModel ? config.latest : config.initial);
       case 'collaborators/author/permission': return ok({permission: config.permission});
       case 'statuses/abc':
@@ -157,4 +163,20 @@ for (const [name, overrides] of Object.entries({
   await assert.rejects(main(env), error => !error.message.includes('private'));
   assert.deepEqual(states, ['pending', 'error']);
   if (name !== 'publication') assert.deepEqual(posts, []);
+});
+
+test('workflow_run validates its head and resolves a fork without artifacts or model access', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'devq-event-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const event = join(dir, 'event.json');
+  const sha = 'a'.repeat(40);
+  writeFileSync(event, JSON.stringify({workflow_run: {head_repository: {id: 10}, head_branch: 'fix'}}));
+  const fork = {...pr, number: 42, head: {sha, repo: {id: 10, full_name: 'fork/devq'}, ref: 'fix'}};
+  const {states, config} = fixture(t, {initial: fork, matches: [{...pr, number: 7}, fork]});
+  const run = {...env, PR_NUMBER: '', GITHUB_EVENT_NAME: 'workflow_run',
+    EXPECTED_HEAD: sha, GITHUB_EVENT_PATH: event, OPENAI_API_KEY: ''};
+  await assert.rejects(main({...run, EXPECTED_HEAD: ''}), /Missing head/);
+  await main(run);
+  assert.deepEqual(states, ['success']);
+  assert(!config.afterModel);
 });

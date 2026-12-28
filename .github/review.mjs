@@ -72,8 +72,7 @@ async function analyze(files, key, current) {
 }
 
 export async function main(env) {
-  const {GITHUB_REPOSITORY: repo, PR_NUMBER: number, GH_TOKEN: token} = env;
-  if (!/^[1-9]\d*$/.test(number)) throw new Error('Invalid PR number');
+  const {GITHUB_REPOSITORY: repo, GH_TOKEN: token} = env;
   const root = `https://api.github.com/repos/${repo}/`;
   const gh = (path, data, method) => request(root + path, token, data, method);
   const graph = async (query, variables) => {
@@ -81,6 +80,21 @@ export async function main(env) {
     if (result.errors?.length || !result.data) throw new Error('Review thread API failed');
     return result.data;
   };
+  // GitHub omits workflow_run.pull_requests for forks. Resolve the PR using
+  // GitHub metadata only. Never download or execute PR-produced artifacts.
+  let number = env.PR_NUMBER;
+  if (env.GITHUB_EVENT_NAME === 'workflow_run') {
+    if (!/^[a-f0-9]{40,64}$/.test(env.EXPECTED_HEAD)) throw new Error('Missing head SHA');
+    if (!number) {
+      const {workflow_run: run} = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+      const matches = (await pages(gh, `commits/${env.EXPECTED_HEAD}/pulls`)).filter(p =>
+        p.state === 'open' && p.base.ref === 'main' && p.head.sha === env.EXPECTED_HEAD &&
+        p.head.repo?.id === run.head_repository.id && p.head.ref === run.head_branch);
+      if (!matches.length) return;
+      number = String(matches[0].number);
+    }
+  }
+  if (!/^[1-9]\d*$/.test(number)) throw new Error('Invalid PR number');
   const path = `pulls/${number}`;
   const pr = await gh(path);
   const head = pr.head.sha;
@@ -91,7 +105,7 @@ export async function main(env) {
     if (!eligible(latest) || latest.base.sha !== pr.base.sha) throw new Error('Stale PR. Retry on latest head.');
   };
 
-  // pull_request_target runs on the base ref. Bind the required result to the
+  // workflow_run runs on the base ref. Bind the required result to the
   // exact PR head, never to GITHUB_SHA. Pending also covers cancellations.
   const status = (state, description) => gh(`statuses/${head}`, {context, state, description,
     target_url: `https://github.com/${repo}/actions/runs/${env.GITHUB_RUN_ID}`});
