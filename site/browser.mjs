@@ -14,29 +14,114 @@ try {
     page.on('response', r => {
       if (r.url().startsWith(base) && r.status() >= 400) errors.push(r.url())
     })
+    const button = name => page.getByRole('button', { name, exact: true })
+    async function checkCopy(name, success, denied) {
+      await page.evaluate(() => {
+        navigator.clipboard.writeText = async text => { window.copied = text }
+      })
+      const status = page.locator('.install').getByRole('status')
+      await button(name).click()
+      assert.equal(await page.evaluate(() => window.copied), 'brew install lazyman-ian/goku/devq')
+      assert.equal(await status.innerText(), success)
+      await page.evaluate(() => {
+        navigator.clipboard.writeText = async () => { throw new DOMException('Denied', 'NotAllowedError') }
+      })
+      await button(name).click()
+      assert.equal(await status.innerText(), denied)
+      await page.clock.fastForward(3000)
+      assert.equal(await status.innerText(), '')
+    }
+    async function checkCores(counts, unit = 'cores') {
+      const demo = page.getByRole('figure')
+      const total = counts.reduce((sum, n) => sum + n, 0)
+      assert.equal(await demo.locator('.capacity span').innerText(), total + ' / 8 ' + unit)
+      assert.deepEqual(await demo.locator('.job span:last-child').allInnerTexts(),
+        counts.map(n => n ? n + ' ' + unit : '—'))
+      const colors = nodes => nodes.map(node => getComputedStyle(node).backgroundColor)
+      const labels = await demo.locator('.name i').evaluateAll(colors)
+      const slots = await demo.locator('.meter i').evaluateAll(colors)
+      assert.equal(slots.length, 8)
+      if (await page.locator('.illustration').count()) {
+        const cores = await page.locator('.illustration .core').evaluateAll(nodes => nodes.map(node => getComputedStyle(node).fill))
+        assert.deepEqual(cores.slice(0, total), slots.slice(0, total))
+        assert.equal(await page.locator('.signal').count(), counts.filter(Boolean).length)
+        assert.equal(await page.locator('.illustration text').last().textContent(), 'CPU ' + total + '/8')
+      }
+      assert.deepEqual(labels.map(label => slots.filter(color => color === label).length), counts)
+    }
+
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.clock.install()
     await page.goto(base)
-    await page.getByRole('button', { name: /Play/ }).click()
+    await page.clock.pauseAt(Date.now() + 60000)
+    await checkCopy('Copy install command', 'Copied', 'Select and copy manually')
+    assert.deepEqual(await page.locator('.demo .job .name').allInnerTexts(), ['cargo test', 'swift build', 'pnpm test'])
+    await checkCores([5, 3, 0])
+    await button('Queue animation · Play demo').click()
+    await checkCores([5, 3, 0])
+    await page.clock.fastForward(3100)
     await page.getByText('Cargo finishes.', { exact: false }).waitFor()
+    await button('Pause').click()
+    await page.clock.fastForward(4000)
+    await checkCores([0, 3, 4])
+    await button('Play demo').click()
+    await page.clock.fastForward(3100)
+    await checkCores([0, 0, 0])
+    await button('Replay').click()
+    await checkCores([5, 3, 0])
+    await button('Step 2').click()
+    await page.clock.fastForward(4000)
+    assert.equal(await button('Step 2').getAttribute('aria-pressed'), 'true')
+    await checkCores([0, 3, 4])
+    await button('Step 1').click()
+    await button('Play demo').click()
+    await page.clock.runFor(6100)
+    await button('Replay').waitFor()
+    await checkCores([0, 0, 0])
+    await page.clock.resume()
     await page.getByRole('button', { name: 'Change language' }).hover()
     await page.getByRole('link', { name: '简体中文' }).click()
     await page.waitForURL(base + 'zh/')
     await page.setViewportSize({ width: 375, height: 812 })
-    await page.getByRole('button', { name: /播放/ }).click()
+    await checkCopy('复制安装命令', '已复制', '请选中命令手动复制')
+    await button('播放演示').click()
+    await page.clock.fastForward(3100)
     await page.getByText(/Cargo 完成/).waitFor()
+    await button('调度动画 · 暂停').click()
+    await checkCores([0, 3, 4], '核')
+    await button('第 3 步').click()
+    await button('重播').click()
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     await page.locator('.VPNavBarSearchButton').click()
     await page.locator('input[type="search"], .VPLocalSearchBox input').first().fill('调度')
     await page.locator('.VPLocalSearchBox a[href*="/zh/"]').first().click()
     await page.waitForURL(/\/devq\/zh\/.+\.html/)
     for (const prefix of ['', 'zh/']) {
-      for (const route of ['', 'guide.html']) {
+      for (const route of ['', 'guide.html', 'architecture.html']) {
         await page.goto(base + prefix + route)
         await page.locator('h1').first().waitFor()
-        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), page.url())
+        if (route === 'guide.html') {
+          await page.locator('details summary').click()
+          await page.locator('details').getByText(/brew trust --formula/).first().waitFor()
+        }
+        if (route === 'architecture.html') {
+          await button(prefix ? '播放演示' : 'Play demo').click()
+          await page.clock.fastForward(3100)
+          await checkCores([0, 3, 4], prefix ? '核' : 'cores')
+        }
+        for (const width of [375, 320]) {
+          await page.setViewportSize({ width, height: 812 })
+          if (!route) {
+            const command = page.locator('.install code')
+            assert(await command.evaluate(el => el.offsetHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1),
+              'Install command wrapped at ' + width)
+          }
+          assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), page.url() + ' at ' + width)
+        }
       }
     }
     assert.deepEqual(errors, [])
-    console.log('Verified language switching, demos, Chinese search and mobile layouts.')
+    console.log('Verified copy feedback, CPU allocations, playback, language switching, Chinese search and mobile layouts.')
   } finally {
     server.close()
   }

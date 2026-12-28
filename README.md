@@ -1,29 +1,50 @@
-# devq
+<h1 align="center">
+  <a id="devq" href="https://lazyman-ian.github.io/devq/">
+    <img src="https://lazyman-ian.github.io/devq/banner.png" width="100%" alt="devq — One build and test queue for macOS">
+  </a>
+</h1>
 
-[Website](https://lazyman-ian.github.io/devq/) · [中文网站](https://lazyman-ian.github.io/devq/zh/) · [Discussions](https://github.com/lazyman-ian/devq/discussions) · [Roadmap](ROADMAP.md)
+<p align="center">
+  <a href="https://github.com/lazyman-ian/devq/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/lazyman-ian/devq?labelColor=212331&amp;color=E84D19"></a>
+  <a href="https://github.com/lazyman-ian/devq/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/lazyman-ian/devq/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/lazyman-ian/devq/actions/workflows/quality.yml"><img alt="Code quality" src="https://github.com/lazyman-ian/devq/actions/workflows/quality.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-212331"></a>
+</p>
 
-[![CI](https://github.com/lazyman-ian/devq/actions/workflows/ci.yml/badge.svg)](https://github.com/lazyman-ian/devq/actions/workflows/ci.yml)
-[![Code quality](https://github.com/lazyman-ian/devq/actions/workflows/quality.yml/badge.svg)](https://github.com/lazyman-ian/devq/actions/workflows/quality.yml)
-[![Release](https://img.shields.io/github/v/release/lazyman-ian/devq)](https://github.com/lazyman-ian/devq/releases/latest)
-[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+<p align="center">
+  <a href="https://lazyman-ian.github.io/devq/"><strong>Website</strong></a> &nbsp;·&nbsp;
+  <a href="https://lazyman-ian.github.io/devq/zh/">中文网站</a> &nbsp;·&nbsp;
+  <a href="https://lazyman-ian.github.io/devq/#demo">Interactive demo</a> &nbsp;·&nbsp;
+  <a href="ROADMAP.md">Roadmap</a> &nbsp;·&nbsp;
+  <a href="https://github.com/lazyman-ian/devq/discussions">Discussions</a>
+</p>
 
 <!-- devq-guide:start -->
-**One build and test queue for all your macOS projects.** Run a Swift build,
-a Rust test suite and a coding agent in different terminals. Each devq process
-checks the same per-user budget before it starts work. New jobs share available CPU
-and memory according to current pressure and past measurements.
+**devq shares your Mac’s CPU and memory across builds, tests and coding agents.**
+Put `devq --` before a command in any terminal. Jobs under the same macOS user
+share a queue, even across projects. devq uses current load and past runs to
+decide when each job can start and how many workers it gets.
+
+The scheduler and agent hook run in Rust on Apple Silicon and Intel Macs.
+No daemon, account or initial configuration required.
+
+## Install and run
+
+Already on 1.x? Let all running and queued jobs finish, then follow the
+[migration guide](docs/upgrading.md) before switching versions.
 
 ```sh
 brew install lazyman-ian/goku/devq
-devq -- cargo test
-devq why -- swift build
-devq status --watch
+devq --version
+devq -- /usr/bin/printf 'hello from devq\n'
 ```
 
-No daemon, account or initial configuration. Available for Apple Silicon and
-Intel Macs. The scheduler and agent hook run in Rust.
+The last line runs a job through the queue from any directory.
 
-If Homebrew reports an untrusted tap, review the [formula](https://github.com/lazyman-ian/homebrew-goku/blob/master/Formula/devq.rb)
+<details>
+<summary>Homebrew reports an untrusted tap</summary>
+
+Review the [formula](https://github.com/lazyman-ian/homebrew-goku/blob/master/Formula/devq.rb)
 first. On Homebrew versions with [explicit trust](https://docs.brew.sh/Homebrew-Package-Policies),
 you can grant access to just devq and retry the install.
 
@@ -32,20 +53,19 @@ brew trust --formula lazyman-ian/goku/devq
 brew install lazyman-ian/goku/devq
 ```
 
-[中文指南](docs/zh-CN.md) · [Plugins](docs/plugins.md) · [Scheduling](docs/scheduling.md) · [Architecture](docs/architecture.md) · [Agent setup](docs/agents.md) · [Releases](docs/releasing.md)
-
-## Upgrading from 1.x
-
-**Wait for all 1.x jobs, including queued jobs, to finish before upgrading.**
-Version 2 uses a single resource pool with different slot locks. Update
-wrappers that pass `--light` or `--heavy` and check for an old `workers` cap.
-The [migration guide](docs/upgrading.md) covers configuration, agent
-sandboxes and status consumers.
+</details>
 
 ## Try it in two terminals
 
-In a Rust checkout, run `devq -- cargo test`. While it is running, switch
-to another project and use the commands below. Only the last one starts a job.
+**Terminal 1** · In a Rust project, preview the scheduling decision and start the tests.
+
+```sh
+devq why -- cargo test
+devq -- cargo test
+```
+
+**Terminal 2** · While the tests run, open a project that uses pnpm.
+Inspect the queue, preview the scheduling decision, then submit the second job.
 
 ```sh
 devq status
@@ -53,10 +73,15 @@ devq why -- pnpm test
 devq -- pnpm test
 ```
 
+Run `devq status --watch` to follow the queue. Press Ctrl-C to stop watching.
+For a Swift project, try `devq why -- swift build` to preview a build without starting it.
+
 devq keeps the working directory, terminal streams and child exit code.
 Diagnostics go to stderr. Ctrl-C interrupts a waiting job or signals its child.
 Use it for finite work. Leave servers, interactive shells, watch mode and
 publishing outside the queue. Commands started without devq use no slots.
+
+## Command reference
 
 | Command | What it does |
 | --- | --- |
@@ -70,11 +95,28 @@ publishing outside the queue. Commands started without devq use no slots.
 | `devq --show-policy` | Show active settings, sensors and local paths |
 | `devq --hook` | Evaluate a PreToolUse JSON event from stdin |
 
+### Queue deadlines
+
 Starting in 2.2, `--max-wait` limits time in the queue. Waiting
 messages on stderr identify the lock or compare requested and
 available resources. A [queue timeout](docs/scheduling.md#limit-queue-time)
 returns 124 with “command not started”. A child can also return 124, so
 check the diagnostic before retrying. By default the queue has no deadline.
+
+## How the budget works
+
+| Stage | How devq handles your job |
+| --- | --- |
+| Forecast | [Resource estimates](docs/scheduling.md) use recent successful runs by default. Timing records stay on your Mac. |
+| Start | The shared budget scales with online cores and physical RAM. devq sets worker limits at launch. |
+| Run | As each process tree uses more or less CPU and memory, devq adjusts its reservation. The worker limit stays fixed. |
+
+Swift, Xcode, Go, Cargo, Jest, Vitest, Playwright and Node test runners receive
+flags or environment defaults. Tools can ignore environment hints. devq
+does not impose kernel-level limits.
+
+An [optional agent hook](docs/agents.md) asks coding agents to retry recognized
+build and test commands through devq. Installing devq leaves agent settings untouched.
 
 ## Debug mobile apps
 
@@ -128,17 +170,13 @@ them before copying the ones you need into the user directory.
 ls "$(brew --prefix lazyman-ian/goku/devq)/share/devq/examples/plugins"
 ```
 
-## How the budget works
+## Upgrading from 1.x
 
-- A single pool tracks CPU and memory across jobs. Defaults scale with online
-  cores and physical RAM. devq sets worker limits at launch, then adjusts
-  reservations as each running process tree uses more or less CPU and memory.
-- Supported tools receive flags or environment defaults. These include Swift,
-  Xcode, Go, Cargo, Jest, Vitest, Playwright and Node test runners. Programs can
-  ignore environment hints. devq does not impose kernel-level limits.
-- [Resource estimates](docs/scheduling.md) use recent successful runs by default. Local timing records stay on the Mac.
-- Add the [optional hook](docs/agents.md) to ask coding agents to retry recognized
-  build and test commands through devq. No agent settings are changed on install.
+**Wait for all 1.x jobs, including queued jobs, to finish before upgrading.**
+Version 2 uses a single resource pool with different slot locks. Update
+wrappers that pass `--light` or `--heavy` and check for an old `workers` cap.
+The [migration guide](docs/upgrading.md) covers configuration, agent
+sandboxes and status consumers.
 
 ## Install without Homebrew
 
@@ -156,8 +194,12 @@ cp assets/dev_limit_jest.cjs target/release/
 ./target/release/devq --version
 ```
 
+## Further reading
+
+[中文指南](docs/zh-CN.md) · [Scheduling](docs/scheduling.md) · [Architecture](docs/architecture.md) · [Agent setup](docs/agents.md) · [Plugins](docs/plugins.md) · [Releases](docs/releasing.md)
+
 <!-- devq-guide:end -->
 
 ## Project
 
-[Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [MIT license](LICENSE)
