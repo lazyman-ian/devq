@@ -1,9 +1,13 @@
-use crate::{child, history, host, monotonic, scheduler, wall, Policy};
+use crate::{
+    child, history, host, monotonic,
+    output::{text, wait_reason, Style},
+    scheduler, wall, Policy,
+};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value as V};
 use std::{
     fs::OpenOptions,
-    io::{self, ErrorKind, IsTerminal, Write},
+    io::{self, ErrorKind, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
     time::Duration,
@@ -65,13 +69,6 @@ fn view(base: &Path, policy: &Policy, report: &V) -> V {
     }
     v
 }
-fn text(v: &V) -> String {
-    match v {
-        V::Null => "?".into(),
-        V::String(s) => s.clone(),
-        _ => v.to_string(),
-    }
-}
 
 fn coverage(window: &V) -> &'static str {
     if window["limited"] == true {
@@ -100,6 +97,13 @@ fn wait_details(window: &V, buf: &mut String) {
                 reasons["preflight"], reasons["interrupted"], reasons["timeout"], reasons["other"]
             );
         }
+        if parts["partial"] != true
+            && ["lock_ms", "pressure_ms", "memory_ms", "fairness_ms"]
+                .iter()
+                .all(|field| parts[*field] == 0)
+        {
+            continue;
+        }
         let partial = if parts["partial"] == true {
             " (partial attribution)"
         } else {
@@ -110,11 +114,127 @@ fn wait_details(window: &V, buf: &mut String) {
     }
 }
 
-fn human(v: &V) -> String {
+// Keep each historical metric together on narrow terminals, including
+// the swap component of memory time. These rows contain no ANSI codes.
+fn wait_rows(window: &V, buf: &mut String, columns: usize) {
+    let mut rows = String::new();
+    wait_details(window, &mut rows);
+    for row in rows.lines().filter(|s| !s.is_empty()) {
+        let mut fields = row.split("   ");
+        let label = fields.next().unwrap();
+        buf.push('\n');
+        buf.push_str(label);
+        let mut width = label.chars().count();
+        for field in fields {
+            let n = field.chars().count();
+            if width + 3 + n > columns {
+                *buf += "\n    ";
+                width = 4;
+            } else {
+                *buf += "   ";
+                width += 3;
+            }
+            *buf += field;
+            width += n;
+        }
+    }
+}
+
+fn meter(style: Style, used: &V, total: &V) -> String {
+    let (Some(value), Some(capacity)) = (used.as_f64(), total.as_f64().filter(|n| *n > 0.)) else {
+        return String::new();
+    };
+    const WIDTH: usize = 12;
+    let n = ((value / capacity).clamp(0., 1.) * WIDTH as f64).round() as usize;
+    let filled = "█".repeat(n);
+    let empty = "░".repeat(WIDTH - n);
+    format!("{}{}   ", style.title(&filled), style.muted(&empty))
+}
+
+fn pressure(style: Style, level: &str) -> String {
+    match level {
+        "nominal" | "normal" => style.ok(level),
+        "critical" => style.error(level),
+        "warning" | "serious" | "fair" => style.warn(level),
+        _ => style.muted(level),
+    }
+}
+
+fn duration(value: &V) -> String {
+    match value.as_u64() {
+        Some(ms) if ms >= 60_000 => format!("{}m {:02}s", ms / 60_000, ms / 1000 % 60),
+        Some(ms) if ms >= 1000 => format!("{:.1}s", ms as f64 / 1000.),
+        Some(ms) => format!("{ms}ms"),
+        None => "—".into(),
+    }
+}
+
+fn human(v: &V, style: Style, columns: usize) -> String {
+    let pool = &v["pool"];
+    let waiting = &v["waiting"];
+    let active = format!("{} active", text(&pool["busy"]));
+    let pending = format!("{} waiting", text(&waiting["count"]));
+    let active = if pool["busy"].is_number() {
+        style.ok(&active)
+    } else {
+        style.muted(&active)
+    };
+    let pending = if waiting["count"].as_u64().is_some_and(|n| n > 0) {
+        style.warn(&pending)
+    } else {
+        style.muted(&pending)
+    };
+    let mut buf = format!("{}   {active}   {pending}", style.title("devq   pool"));
+    let gap = if columns < 58 { "\n  " } else { "   " };
+    let indent = if columns < 58 {
+        "\n                "
+    } else {
+        "   "
+    };
+    buf += &format!("{gap}workers ≤{}", text(&v["workers"]));
+    if let Some(head) = waiting["jobs"].get(0) {
+        buf += &format!(
+            "\n  Oldest        {}   {}\n  Need / room   {} / {} cores{indent}{} / {} MiB",
+            duration(&head["wait_ms"]),
+            style.warn(wait_reason(head["reason"].as_str().unwrap_or("?"))),
+            text(&head["required_cores"]),
+            text(&head["room_cores"]),
+            text(&head["request_mib"]),
+            text(&head["room_mib"])
+        );
+    }
+
+    let bar = |used: &V, total: &V| {
+        if style.terminal && columns >= 72 {
+            meter(style, used, total)
+        } else {
+            String::new()
+        }
+    };
+    buf += &format!(
+        "\n\n{}\n  CPU           {}{} / {} cores\n  RAM           {}{} / {} MiB{indent}room {} MiB",
+        style.title("Reserved / host capacity"),
+        bar(&pool["reserved_cores"], &pool["cores"]),
+        text(&pool["reserved_cores"]),
+        text(&pool["cores"]),
+        bar(&v["reserved_mib"], &pool["ram_mib"]),
+        text(&v["reserved_mib"]),
+        text(&pool["ram_mib"]),
+        text(&v["room_mib"])
+    );
+    let memory = v["memory"]
+        .as_str()
+        .or_else(|| v["memory_source"].as_str())
+        .unwrap_or("?");
+    buf += &format!(
+        "\n  Pressure      thermal {}{indent}memory {}",
+        pressure(style, v["thermal"].as_str().unwrap_or("?")),
+        pressure(style, memory)
+    );
     let lock = |key: &str| match v[key].as_bool() {
-        Some(true) => "busy",
-        Some(false) => "free",
-        _ => "unknown",
+        Some(true) => style.warn("busy"),
+        Some(false) => "free".into(),
+        _ => style.muted("unknown"),
     };
     let machine = if v["machine_lock"] == false
         && (v["machine_shared"] == true
@@ -122,45 +242,18 @@ fn human(v: &V) -> String {
                 .iter()
                 .any(|(scope, _)| v["mobile_locks"][scope] == true))
     {
-        "shared"
+        "shared".into()
     } else {
         lock("machine_lock")
     };
-    let pool = &v["pool"];
-    let queue = format!(
-        "pool {} active   CPU {} of {} cores reserved   RAM {} MiB",
-        text(&pool["busy"]),
-        text(&pool["reserved_cores"]),
-        pool["cores"],
-        pool["ram_mib"]
+    buf += &format!(
+        "\n  Locks         admission {}{indent}machine {machine}",
+        lock("admitting")
     );
-    let memory = v["memory"]
-        .as_str()
-        .or_else(|| v["memory_source"].as_str())
-        .unwrap_or("?");
-    let mut buf=format!("devq   {queue}   workers ≤{}\nLocks  admission {}   machine {}\nHost   thermal {}   memory {}   reserved {} MiB   room {} MiB",
-        v["workers"],lock("admitting"),machine,text(&v["thermal"]),memory,text(&v["reserved_mib"]),text(&v["room_mib"]));
     for (scope, _) in crate::commands::mobile::SCOPES {
         if v["mobile_locks"][scope] == true {
-            buf += &format!("\nMobile  {scope} busy");
+            buf += &format!("\n  Mobile        {scope} {}", style.warn("busy"));
         }
-    }
-    let waiting = &v["waiting"];
-    if let Some(n) = waiting["count"].as_u64() {
-        buf += &format!("\nPool waiters  {n}");
-        if let Some(head) = waiting["jobs"].get(0) {
-            buf += &format!(
-                "   oldest {}ms ({})   need / room  {} / {} cores   {} / {} MiB",
-                head["wait_ms"],
-                text(&head["reason"]),
-                head["required_cores"],
-                text(&head["room_cores"]),
-                head["request_mib"],
-                text(&head["room_mib"])
-            );
-        }
-    } else {
-        buf += "\nPool waiters  ?";
     }
     if let Some(stamp) = v["timestamp"].as_f64() {
         use chrono::TimeZone;
@@ -168,56 +261,63 @@ fn human(v: &V) -> String {
             .timestamp_opt(stamp as i64, 0)
             .unwrap()
             .format("%H:%M:%S");
-        let val = |k: &str, s: &str| {
+        let val = |k: &str, unit: &str| {
             if v[k].is_null() {
-                "?".to_string()
+                "?".to_owned()
             } else {
-                format!("{}{s}", v[k])
+                format!("{}{unit}", v[k])
             }
         };
         buf += &format!(
-            "\n{clock}   CPU {}   swap out {}",
+            "\n  {clock}      CPU {}{indent}swap out {}",
             val("cpu_pct", "%"),
             val("swapout_mib_s", " MiB/s")
-        )
+        );
     }
+
     let fresh = &v["recent_hour"];
     if let Some(n) = fresh["started"]["count"].as_u64() {
-        let qualifier = coverage(fresh);
-        let ms = |n: &V| {
-            n.as_u64()
-                .map_or_else(|| "—".to_string(), |x| format!("{x}ms"))
-        };
         buf += &format!(
-            "\nLast hour{qualifier}  started {n}   wait P95 {}   max {}   quiet {}",
-            ms(&fresh["started"]["p95_ms"]),
-            ms(&fresh["max_ms"]),
-            fresh["quiet_jobs"]
+            "\n\n{}{}   {n} started",
+            style.title("Last hour"),
+            coverage(fresh)
         );
-        wait_details(fresh, &mut buf);
+        if n > 0 {
+            buf += &format!(
+                "{gap}wait P95 {}   max {}",
+                duration(&fresh["started"]["p95_ms"]),
+                duration(&fresh["max_ms"])
+            );
+            if let Some(quiet) = fresh["quiet_jobs"].as_u64().filter(|&n| n > 0) {
+                buf += &format!("{gap}{quiet} quiet");
+            }
+        }
+        wait_rows(fresh, &mut buf, columns);
     }
     let report = &v["latest_review"];
-    let last = &report["last_24h"]["pool"];
-    if let Some(n) = last["count"].as_u64() {
-        let wait = last["p95_ms"]
+    let last = &report["last_24h"];
+    if let Some(n) = last["pool"]["count"].as_u64() {
+        let wait = last["pool"]["p95_ms"]
             .as_f64()
             .map_or_else(|| "—".to_owned(), |ms| format!("{}s", ms / 1000.));
         buf += &format!(
-            "\nReview {}{}   prior 24h wait P95   pool {wait} (n={n})",
+            "\n\n{} {}{}   prior 24h\n  Wait P95      pool {wait} (n={n})",
+            style.title("Review"),
             text(&report["date"]),
-            coverage(&report["last_24h"])
+            coverage(last)
         );
     }
-    for category in ["started", "started_after_locks", "unstarted"] {
-        let group = &report["last_24h"][category];
-        if let Some(n) = group["count"].as_u64() {
-            let p95 = group["p95_ms"]
-                .as_u64()
-                .map_or_else(|| "—".to_owned(), |v| format!("{v}ms"));
-            buf += &format!("   {category} {p95} (n={n})");
+    for (key, label) in [
+        ("started", "Started"),
+        ("started_after_locks", "After locks"),
+        ("unstarted", "Unstarted"),
+    ] {
+        let group = &last[key];
+        if let Some(n) = group["count"].as_u64().filter(|&n| n > 0) {
+            buf += &format!("\n  {label:<14}{} (n={n})", duration(&group["p95_ms"]));
         }
     }
-    wait_details(&report["last_24h"], &mut buf);
+    wait_rows(last, &mut buf, columns);
     buf
 }
 struct Reading {
@@ -252,10 +352,9 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
     if watch {
         child::install_handlers()?
     }
-    let clear = watch
-        && !json
-        && io::stdout().is_terminal()
-        && std::env::var("TERM").as_deref() != Ok("dumb");
+    let json = json || crate::output::agent();
+    let style = Style::for_stream(&io::stdout());
+    let clear = watch && !json && style.terminal;
     let mut last = None;
     let (mut deadline, mut review) = (0., V::Null);
     let mut recent = V::Null;
@@ -290,7 +389,11 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
         if clear {
             write!(stdout, "\x1b[H\x1b[J")?
         }
-        writeln!(stdout, "{}", if json { v.to_string() } else { human(&v) })?;
+        if json {
+            writeln!(stdout, "{v}")?;
+        } else {
+            writeln!(stdout, "{}", human(&v, style, style.columns()))?;
+        }
         stdout.flush()?;
         if !watch {
             break;
@@ -306,76 +409,150 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+fn preview(v: &V, style: Style) -> String {
+    let direct = v["lane"] == "direct";
+    let mut line = format!(
+        "{}   {}   {}",
+        style.title("devq   why"),
+        style.ok(&text(&v["lane"])),
+        text(&v["kind"])
+    );
+    if let Some(tool) = v["tool"]
+        .as_str()
+        .filter(|&s| s != "other" && v["kind"] != s)
+    {
+        line += &format!("   {tool}");
+    }
+    let reason = match v["reason"].as_str().unwrap_or("?") {
+        "git-direct" => "Git operation bypasses the pool",
+        "interactive-debug" => "Interactive debugging bypasses the pool",
+        "load-balanced" => "Balance workers against current load",
+        "resource-history" => "Resource use in previous runs",
+        "family-history" => "History from similar commands",
+        "operation-history" => "History for this operation",
+        "repository-history" => "History from this repository",
+        "tool-history" => "History for this tool",
+        other => other,
+    };
+    line += &format!("\n  Reason        {reason}");
+    if direct {
+        return line;
+    }
+    line += &format!("\n  Limits        workers ≤{}", text(&v["worker_ceiling"]));
+    if let Some(ms) = v["max_wait_ms"].as_u64() {
+        line += &format!("   max wait {ms}ms");
+    }
+    if let Some(locks) = v["locks"].as_array().filter(|l| !l.is_empty()) {
+        line += &format!(
+            "\n  Locks         {}",
+            style.warn(&locks.iter().map(text).collect::<Vec<_>>().join(" then "))
+        );
+    }
+    if let Some(names) = v["plugins"].as_array().filter(|names| !names.is_empty()) {
+        line += &format!(
+            "\n  Plugins       {}",
+            names.iter().map(text).collect::<Vec<_>>().join(", ")
+        );
+    }
+    if v["pressure_test"] == true {
+        line += &format!(
+            "\n  Pressure test {}",
+            style.warn("Wait for an empty pool and reserve all pool CPU")
+        );
+    }
+    if let Some(p) = v.get("prediction") {
+        let unit = if v["required_cores"] == 1 {
+            "core"
+        } else {
+            "cores"
+        };
+        line += &format!(
+            "\n  CPU           {} {unit} at arrival",
+            text(&v["required_cores"])
+        );
+        if p["scaled_workers"].is_number() {
+            line += &format!(
+                "   {} after 2s at lower parallelism",
+                text(&v["settled_cores"])
+            );
+        } else if v["required_cores"] != v["settled_cores"] {
+            line += &format!(
+                "   {} after 4s   {} observed burst",
+                text(&v["settled_cores"]),
+                text(&p["demand_cores"])
+            );
+        }
+        line += &format!(
+            "\n  RAM           {} MiB requested   {} MiB protected",
+            text(&v["request_mib"]),
+            text(&v["reserve_mib"])
+        );
+        let unit = if p["samples"] == 1 { "run" } else { "runs" };
+        line += &format!("\n  History       {} {unit}", text(&p["samples"]));
+        if let Some(source) = p["prior_source"].as_str() {
+            line += &format!("   {source} prior (n={})", text(&p["prior_samples"]));
+        }
+        if p["samples"].as_u64().is_some_and(|n| n > 0) {
+            line += &format!(
+                "   {} MiB peak   {} cores   {}s",
+                text(&p["peak_mib"]),
+                text(&p["cpu_cores"]),
+                text(&p["seconds"])
+            );
+        }
+    }
+    if let Some(cores) = v.get("cores") {
+        line += &format!(
+            "\n  Host          {cores} cores   {} MiB RAM",
+            text(&v["ram_mib"])
+        );
+    }
+    line
+}
+
 pub fn decision(v: &V, human: bool) -> Result<i32> {
     if !human {
         return crate::emit(v);
     }
-    let mut line = format!("{}   {}", text(&v["lane"]), text(&v["kind"]));
-    if v["reason"] != v["kind"] {
-        line += &format!("   {}", text(&v["reason"]))
-    }
-    if !v["worker_ceiling"].is_null() {
-        line += &format!("   workers ≤{}", v["worker_ceiling"])
-    }
-    if let Some(ms) = v["max_wait_ms"].as_u64() {
-        line += &format!("   max wait {ms}ms")
-    }
-    if let Some(names) = v["plugins"].as_array().filter(|names| !names.is_empty()) {
-        line += &format!(
-            "\nPlugins  {}",
-            names.iter().map(text).collect::<Vec<_>>().join(", ")
-        );
-    }
-    if let Some(locks) = v["locks"].as_array().filter(|l| !l.is_empty()) {
-        line += &format!(
-            "\nLocks  {}",
-            locks.iter().map(text).collect::<Vec<_>>().join(" then ")
-        );
-    }
-    if v["pressure_test"] == true {
-        line += "\nPressure test   waits for the pool to drain and reserves its full CPU budget"
-    }
-    if let Some(cores) = v.get("cores") {
-        line += &format!("\nHost   {cores} cores   {} MiB RAM", v["ram_mib"]);
-    }
-    if let Some(p) = v.get("prediction") {
-        line += &format!(
-            "\nMemory {} MiB requested   {} MiB protected\nHistory {} runs",
-            v["request_mib"], v["reserve_mib"], p["samples"]
-        );
-        if let Some(source) = p["prior_source"].as_str() {
-            line += &format!("   {source} prior (n={})", p["prior_samples"])
-        }
-        if p["samples"] != 0 {
-            line += &format!(
-                "   {} MiB peak   {} cores   {}s",
-                p["peak_mib"], p["cpu_cores"], p["seconds"]
-            )
-        }
-        if p["scaled_workers"].is_number() {
-            line += &format!(
-                "\nCPU    {} cores at arrival, {} for observed lower parallelism after 2s",
-                v["required_cores"], v["settled_cores"]
-            );
-        } else if v["required_cores"] != v["settled_cores"] {
-            line += &format!(
-                "\nCPU    {} cores at arrival, {} after 4s, {} observed burst",
-                v["required_cores"], v["settled_cores"], p["demand_cores"]
-            );
-        }
-    }
-    writeln!(io::stdout().lock(), "{line}")?;
+    let mut stdout = io::stdout().lock();
+    let style = Style::for_stream(&stdout);
+    writeln!(stdout, "{}", preview(v, style))?;
     Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn human(v: &V) -> String {
+        super::human(v, Style::default(), 80)
+    }
     #[test]
     fn a_missing_snapshot_does_not_look_like_an_empty_queue() {
         let busy_gate = json!({"waiting":null,"pool":{"busy":null},"admitting":true});
-        assert!(human(&busy_gate).contains("Pool waiters  ?"));
-        assert!(human(&json!({"waiting":{"count":0}})).contains("Pool waiters  0"));
+        assert!(human(&busy_gate).contains("? waiting"));
+        assert!(human(&json!({"waiting":{"count":0}})).contains("0 waiting"));
+    }
+
+    #[test]
+    fn reservations_show_known_fractions_and_leave_missing_readings_blank() {
+        let plain = Style::default();
+        assert_eq!(meter(plain, &json!(2.5), &json!(10)), "███░░░░░░░░░   ");
+        assert_eq!(meter(plain, &json!(0), &json!(8)), "░░░░░░░░░░░░   ");
+        assert_eq!(meter(plain, &V::Null, &json!(8)), "");
+        assert_eq!(meter(plain, &json!(0), &json!(0)), "");
+    }
+
+    #[test]
+    fn oldest_wait_and_unknown_room_are_visible_before_the_resource_summary() {
+        let report = json!({"waiting":{"count":2,"jobs":[
+            {"reason":"cpu-wait","wait_ms":65000,"required_cores":3,"room_cores":null,
+            "request_mib":2048,"room_mib":3000}]}});
+        let compact = super::human(&report, Style::default(), 44);
+        let (head, _) = compact.split_once("Reserved / host").unwrap();
+        assert!(head.contains("2 waiting"));
+        assert!(head.contains("1m 05s   CPU budget"));
+        assert!(head.contains("3 / ? cores\n                2048 / 3000 MiB"));
+        assert!(compact.lines().all(|s| s.chars().count() <= 44));
     }
 
     #[test]

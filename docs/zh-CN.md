@@ -90,9 +90,9 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 
 | 命令 | 用途 |
 | --- | --- |
-| `devq` 或 `devq status --json` | 查看运行和排队情况、资源压力及最近一小时的等待时间 |
+| `devq` 或 `devq status` | 查看运行和排队情况、资源压力及最近一小时的等待时间 |
 | `devq status --watch` | 每两秒刷新队列和主机压力 |
-| `devq --explain -- cargo test` | 以 JSON 格式输出调度决策，不执行命令 |
+| `devq why -- cargo test` | 预览调度决策，不执行命令 |
 | `devq --exclusive -- ./reset-simulator.sh` | 申请整机独占锁 |
 | `devq --single -- ./quick-check` | 为短任务申请一个工作进程 |
 | `devq --max-wait 30s -- cargo test` | 最多排队 30 秒，测试本身可以运行更久 |
@@ -106,6 +106,19 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 从 2.3 起，可用 `--codex` 或 `--claude` 指定客户端。新增 Codex 钩子后，
 请在 `/hooks` 中核对命令并确认信任。详见[接入编程助手](agents.md)。
 若要运行名为 `init` 或 `doctor` 的外部程序，请在程序名前加 `--`，例如 `devq -- init`。
+
+### 终端与编程助手的输出
+
+在开发版中，终端宽度足够时，`devq status` 用条形图显示 CPU 和内存预留量占整机容量的比例。
+颜色沿用终端的 ANSI 配色。设置 `NO_COLOR=1` 或 `CLICOLOR=0` 可关闭颜色。
+通过管道输出或设置 `TERM=dumb` 时默认使用纯文本。
+
+脚本可用 `devq status --json` 查看队列，或用 `devq --explain -- cargo test` 预览调度决策。开发版还支持等价写法 `devq why --json -- cargo test`。
+在编程助手的环境中设置 `DEVQ_OUTPUT=agent`，`devq`、`status`、`why`、`plugins`、`doctor` 和 `init` 就会默认输出 JSON。
+例如，`DEVQ_OUTPUT=agent devq status --watch` 每次刷新输出一行 JSON。
+
+运行 `devq -- cargo test` 时，编程助手模式会省略常规的入队和名额分配提示，等待原因、超时和错误仍以纯文本写入标准错误流。
+子进程的输入输出和退出码保持不变，`--hook` 的行为也不变。
 
 ### 限制排队时间
 

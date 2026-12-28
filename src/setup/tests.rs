@@ -20,7 +20,7 @@ fn inspect(home: &Path, words: &str) -> Report {
 
 fn render(r: &Report, words: &str) -> String {
     let mut output = Vec::new();
-    let code = r.write(&args(words), &mut output).unwrap();
+    let code = r.write(&args(words), &mut output, false).unwrap();
     assert_eq!(code, i32::from(!r.ok));
     String::from_utf8(output).unwrap()
 }
@@ -485,7 +485,7 @@ fn settings_io_and_entry_errors_are_actionable() {
     for line in ["Codex", "Preview missing"] {
         let mut buf = vec![0; output.find(line).unwrap()];
         assert!(reported
-            .write(&args("doctor"), &mut buf.as_mut_slice())
+            .write(&args("doctor"), &mut buf.as_mut_slice(), false)
             .is_err());
     }
     assert!(inspect(home, "init --codex").ok);
@@ -493,7 +493,7 @@ fn settings_io_and_entry_errors_are_actionable() {
     let output = render(&reported, "doctor");
     let mut buf = vec![0; output.find("Policy, plugins").unwrap()];
     assert!(reported
-        .write(&args("doctor"), &mut buf.as_mut_slice())
+        .write(&args("doctor"), &mut buf.as_mut_slice(), false)
         .is_err());
     let unexpected = json!({"hookSpecificOutput":{"permissionDecision":"allow"}});
     assert!(validate_decision(&unexpected, "devq -- cargo test", false).is_err());

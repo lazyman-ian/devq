@@ -217,7 +217,8 @@ impl<'a> Resources<'a> {
                     registration.withdraw();
                     let scope = commands::lock_scope(item.name);
                     eprintln!(
-                        "devq: waiting for {scope} lock, waited={}ms, no worker slot held",
+                        "{} for {scope} lock, waited={}ms, no worker slot held",
+                        crate::output::waiting(),
                         wait.elapsed_ms()
                     );
                     let start = super::monotonic();

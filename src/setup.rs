@@ -408,39 +408,57 @@ impl Report {
         }
     }
 
-    fn write(&self, args: &[String], out: &mut dyn Write) -> Result<i32> {
-        if args.iter().any(|arg| arg == "--json") {
+    fn write(&self, args: &[String], out: &mut dyn Write, agent: bool) -> Result<i32> {
+        if agent || args.iter().any(|arg| arg == "--json") {
             writeln!(out, "{}", serde_json::to_string(self)?)?;
         } else {
+            let style = crate::output::Style::for_stream(&io::stdout());
+            let title = if args.iter().any(|a| a == "--dry-run") {
+                "devq   init (dry run)"
+            } else if args[0] == "init" {
+                "devq   init"
+            } else {
+                "devq   doctor"
+            };
+            let status = if self.ok {
+                style.ok("OK")
+            } else {
+                style.error("Needs attention")
+            };
+            writeln!(out, "{}   {status}", style.title(title))?;
             for error in &self.errors {
-                writeln!(out, "{error}")?;
+                writeln!(out, "  {}   {error}", style.error("Error"))?;
             }
             for item in &self.clients {
+                let state = match item.status {
+                    "configured" | "added" => style.ok(item.status),
+                    "error" => style.error(item.status),
+                    _ => style.warn(item.status),
+                };
                 writeln!(
                     out,
-                    "{}  {}  {}",
+                    "\n  {:<12} {state}   {}",
                     item.client,
-                    item.status,
                     item.path.display()
                 )?;
                 if let Some(command) = &item.command {
-                    writeln!(out, "  PreToolUse {}  {command}", item.matcher)?;
+                    writeln!(out, "  PreToolUse   {}   {command}", item.matcher)?;
                 }
                 if let Some(error) = &item.error {
-                    writeln!(out, "  {error}")?;
+                    writeln!(out, "  {}   {error}", style.error("Error"))?;
                 }
-                writeln!(out, "  {}", item.note)?;
+                writeln!(out, "  {}", style.muted(item.note))?;
             }
             if args[0] == "doctor" {
                 if self.ok {
                     writeln!(
                         out,
-                        "Policy, plugins and native hook passed. Client activation is not tested."
+                        "\nPolicy, plugins and native hook passed. Client activation is not tested."
                     )?;
                 } else if self.clients.iter().any(|c| c.status == "missing") {
                     writeln!(
                         out,
-                        "Preview missing hooks with devq init --dry-run and the same client flags."
+                        "\nPreview missing hooks with devq init --dry-run and the same client flags."
                     )?;
                 }
             }
@@ -534,8 +552,11 @@ fn check(
 }
 
 pub fn run(args: &[String], home: &Path) -> Result<i32> {
-    check(args, home, Policy::load(), &|key| env::var_os(key))?
-        .write(args, &mut io::stdout().lock())
+    check(args, home, Policy::load(), &|key| env::var_os(key))?.write(
+        args,
+        &mut io::stdout().lock(),
+        crate::output::agent(),
+    )
 }
 
 #[cfg(test)]

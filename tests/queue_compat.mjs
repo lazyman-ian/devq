@@ -1,5 +1,6 @@
 // Lifecycle probes for the fixture binary with isolated locks, sensors and HOME.
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { cpus } from 'node:os'
 import { join } from 'node:path'
@@ -16,6 +17,36 @@ const hold = [node, '-e', `
   fs.writeFileSync(process.argv[1], process.env.DEV_LIMIT_WORKERS + process.env.VITEST_MAX_FORKS)
   const poll = setInterval(() => { if (fs.existsSync(process.argv[2])) clearInterval(poll) }, 10)
 `]
+
+test('terminal colors use the ANSI palette and never decorate machine reports', t => {
+  const q = queue(t)
+  // Short subcommands depend on argv[0]. The fixture may have another name.
+  const cli = join(q.root, 'devq')
+  symlinkSync(devq, cli)
+  q.sensor(95, { thermal: 'serious', memory: 'critical' })
+  function terminal(args, extra = {}, cols = 90) {
+    const env = { ...q.env, TERM: 'xterm-256color', ...extra }
+    // BSD script can echo the input EOF as ^D followed by two backspaces.
+    return execFileSync('/usr/bin/script', [
+      '-q', '/dev/null', '/bin/sh', '-c', 'stty cols "$1"; shift; exec "$@"',
+      'sh', String(cols), cli, ...args,
+    ], { cwd: q.root, env, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 5000 })
+      .replace(/^\^D\x08\x08/, '')
+  }
+  const status = terminal(['status'])
+  assert.match(status, /\x1b\[1;36mdevq/)
+  assert.match(status, /\x1b\[32m0 active/)
+  assert.match(status, /\x1b\[33mserious/)
+  assert.match(status, /\x1b\[31mcritical/)
+  assert.match(status, /░{12}/)
+  assert.doesNotMatch(terminal(['status'], {}, 48), /[█░]/)
+  for (const extra of [{ NO_COLOR: '1' }, { CLICOLOR: '0' }, { TERM: 'dumb' }]) {
+    assert.doesNotMatch(terminal(['status'], extra), /\x1b/)
+  }
+  assert.doesNotMatch(invoke(['status'], { program: cli, cwd: q.root, env: q.env }), /[\x1b█░]/)
+  assert.equal(JSON.parse(terminal(['status', '--json'])).memory, 'critical')
+  assert.equal(JSON.parse(terminal(['why', '--', 'cargo', 'test'], { DEVQ_OUTPUT: 'agent' })).lane, 'pool')
+})
 
 test('exclusive honors CPU history for the same command', async t => {
   const q = queue(t)

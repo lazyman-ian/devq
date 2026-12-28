@@ -137,9 +137,9 @@ every 200 ms. Shared pages can count more than once.
 
 | Command | What it does |
 | --- | --- |
-| `devq` or `devq status --json` | Inspect active slots, waiters, resource pressure and last-hour wait times |
+| `devq` or `devq status` | Inspect active slots, waiters, resource pressure and last-hour wait times |
 | `devq status --watch` | Refresh queue occupancy and host pressure every two seconds |
-| `devq --explain -- cargo test` | Get a machine-readable decision without running the command |
+| `devq why -- cargo test` | Preview the scheduling decision without running the command |
 | `devq --exclusive -- ./reset-simulator.sh` | Request exclusive access to the machine-wide shared resource |
 | `devq --single -- ./quick-check` | Request one worker for a short independent helper |
 | `devq --max-wait 30s -- cargo test` | Allow up to 30 seconds for admission. The test can run longer |
@@ -154,6 +154,23 @@ Starting in 2.3, use `--codex` or `--claude` to select a client. Review new
 Codex hooks in `/hooks`. See [agent setup](docs/agents.md) for trust and
 verification. To run an external program named `init` or `doctor`, put
 `--` before its name, for example `devq -- init`.
+
+### Terminal and agent output
+
+In the development build, `devq status` in a wide terminal shows CPU and memory reservations as bars
+relative to your Mac’s total capacity. Colors follow your terminal’s ANSI palette.
+Use `NO_COLOR=1` or `CLICOLOR=0` to disable color. Pipes and `TERM=dumb` get plain text.
+
+Scripts can read the queue with `devq status --json` and preview a decision
+with `devq --explain -- cargo test`. The development build also accepts
+`devq why --json -- cargo test`.
+Set `DEVQ_OUTPUT=agent` in the agent’s environment to make JSON the default
+for `devq`, `status`, `why`, `plugins`, `doctor` and `init`. For example,
+`DEVQ_OUTPUT=agent devq status --watch` emits one line of JSON per refresh.
+
+When running `devq -- cargo test`, agent mode skips routine queue and slot
+messages. Wait reasons, timeouts and errors still go to stderr as plain
+text. The child’s streams and exit code stay intact. `--hook` is unchanged.
 
 ### Queue deadlines
 

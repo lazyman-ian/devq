@@ -12,8 +12,8 @@ const stepMs = 3500
 const frames = [
   { cores: [5], text: 'Cargo starts its tests and reserves five of eight cores.', cn: 'Cargo 开始测试，从 8 核预算中预留 5 核。' },
   { cores: [5, 3], text: 'Swift takes the other three cores. Both jobs run together.', cn: 'Swift 用剩下的 3 核开始构建，两个任务并行运行。' },
-  { cores: [5, 3, null], text: 'pnpm joins the queue. All eight cores are reserved.', cn: 'pnpm 提交测试。8 核已全部预留，测试进入队列等待。' },
-  { cores: [3, 3, null], text: 'Cargo frees two cores. This pnpm run needs four to start.', cn: 'Cargo 释放 2 核。这次 pnpm 需要 4 核才能启动，继续等待。' },
+  { cores: [5, 3, null], wait: 0, text: 'pnpm joins the queue. All eight cores are reserved.', cn: 'pnpm 提交测试。8 核已全部预留，测试进入队列等待。' },
+  { cores: [3, 3, null], wait: stepMs, text: 'Cargo frees two cores. This pnpm run needs four to start.', cn: 'Cargo 释放 2 核。这次 pnpm 需要 4 核才能启动，继续等待。' },
   { cores: [2, 2, 4], text: 'Cargo and Swift each free one more core. All three jobs run together.', cn: 'Cargo 和 Swift 又各释放 1 核。pnpm 启动，三个任务同时运行。' },
   { cores: [0, 2, 4], text: 'Cargo finishes. Swift and pnpm continue on six cores.', cn: 'Cargo 测试完成，Swift 和 pnpm 继续运行，共预留 6 核。' },
   { cores: [0, 0, 4], text: 'The Swift build finishes. Only pnpm is still running.', cn: 'Swift 构建完成，只剩 pnpm 在跑测试，预留 4 核。' },
@@ -23,6 +23,17 @@ const frames = [
 const index = ref(null)
 const frame = computed(() => frames[index.value ?? 2])
 const slots = computed(() => frame.value.cores.flatMap((n, i) => Array(n ?? 0).fill(i)))
+const views = [['queue', 'Queue', '队列'], ['terminal', 'Terminal', '终端'], ['agent', 'Agent JSON', 'Agent JSON']]
+const view = ref('queue')
+// The example host has a ten-core CPU and an eight-core scheduling budget.
+const pool = computed(() => ({
+  busy: frame.value.cores.filter(Boolean).length, cores: 10, reserved_cores: slots.value.length
+}))
+const waiter = computed(() => frame.value.cores.includes(null) ? {
+  reason: 'cpu-wait', required_cores: 4, room_cores: 8 - slots.value.length, wait_ms: frame.value.wait
+} : null)
+const waiting = computed(() => waiter.value ? { count: 1, jobs: [waiter.value] } : { count: 0, jobs: [] })
+const filled = computed(() => Math.round(12 * pool.value.reserved_cores / pool.value.cores))
 const finished = computed(() => index.value === frames.length - 1)
 const timer = ref(null)
 const action = computed(() => {
@@ -59,14 +70,17 @@ onUnmounted(pause)
   <figure id="demo" class="demo" :aria-label="zh ? '调度演示' : 'Queue demo'">
     <div class="bar">
       <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
-      <span>devq status --watch</span>
+      <div class="views" role="group" :aria-label="zh ? '输出视图' : 'Output view'">
+        <button v-for="[id, en, cn] in views" :key="id" :aria-pressed="view === id"
+          @click="view = id">{{ zh ? cn : en }}</button>
+      </div>
       <button class="play" @click="toggle">
         <Icon :name="timer ? 'pause' : finished ? 'replay' : 'play'" />
         {{ action }}
       </button>
     </div>
     <div class="screen">
-      <div class="jobs">
+      <div v-if="view === 'queue'" class="jobs">
         <div v-for="(job, i) in jobs" :key="job" class="job" :data-job="i">
           <span class="name"><i></i>{{ job }}</span>
           <span v-if="frame.cores[i] === undefined">{{ zh ? '未提交' : 'Idle' }}</span>
@@ -76,8 +90,27 @@ onUnmounted(pause)
           <span>{{ frame.cores[i] ? frame.cores[i] + (zh ? ' 核' : ' cores') : '—' }}</span>
         </div>
       </div>
+      <div v-else class="output">
+        <div class="command"><span aria-hidden="true">$ </span>devq status --watch{{ view === 'agent' ? ' --json' : '' }}</div>
+        <template v-if="view === 'terminal'">
+          <div class="terminal" role="code">
+            <div><b>devq   pool</b> <span class="running">{{ pool.busy }} active</span> <span :class="{ waiting: waiter }">{{ waiting.count }} waiting</span></div>
+            <template v-if="waiter">
+              <div><span class="label">Oldest</span>{{ waiter.wait_ms ? waiter.wait_ms / 1000 + 's' : '0ms' }} <span class="waiting">CPU budget</span></div>
+              <div><span class="label">Need / room</span>{{ waiter.required_cores }} / {{ waiter.room_cores }} cores</div>
+            </template>
+            <div><b>Reserved / host capacity</b></div>
+            <div><span class="label">CPU</span><span class="gauge"><b>{{ '█'.repeat(filled) }}</b>{{ '░'.repeat(12 - filled) }}</span>{{ pool.reserved_cores }} / {{ pool.cores }} cores</div>
+          </div>
+          <div class="note">{{ zh ? '开发版输出节选 · 实际颜色跟随终端的 ANSI 配色。' : 'Development preview · Colors follow your terminal’s ANSI palette.' }}</div>
+        </template>
+        <template v-else>
+          <div class="json" role="code">{{ JSON.stringify({ pool, waiting }) }}</div>
+          <div class="note">{{ zh ? '每次刷新输出一行 JSON，此处仅展示部分字段。开发版可用 DEVQ_OUTPUT=agent 默认开启。' : 'One JSON line per refresh, shown here with selected fields. Set DEVQ_OUTPUT=agent in the development build to make this the default.' }}</div>
+        </template>
+      </div>
       <div class="budget">
-        <div class="capacity">{{ zh ? 'CPU 预留' : 'CPU reserved' }} <span>{{ slots.length }} / 8 {{ zh ? '核' : 'cores' }}</span></div>
+        <div class="capacity">{{ zh ? '已用 CPU 预算' : 'CPU budget used' }} <span>{{ slots.length }} / 8 {{ zh ? '核' : 'cores' }}</span></div>
         <div class="meter" aria-hidden="true"><i v-for="n in 8" :key="n" :data-job="slots[n - 1]" :style="{ '--slot': n - 1 }" /></div>
         <div class="timeline" :class="{ playing: !!timer }" :style="{ '--step-time': stepMs + 'ms' }">
           <span aria-live="polite">{{ zh ? frame.cn : frame.text }}</span>
@@ -119,6 +152,15 @@ onUnmounted(pause)
 .lights i:nth-child(2) { background: #ffbd44 }
 .lights i:last-child { background: #32c758 }
 .demo button { cursor: pointer; color: white }
+.demo .views { display: flex; padding: 3px; background: #181920; border-radius: 12px }
+.demo .views button {
+  padding: 7px 13px;
+  color: #c5c6d1;
+  font: 560 13px/18px var(--vp-font-family-base);
+  border-radius: 9px;
+}
+.demo .views button:hover { color: white }
+.demo .views [aria-pressed="true"] { color: white; background: #434551 }
 .demo .play {
   margin-left: auto;
   background: #ffffff14;
@@ -132,9 +174,18 @@ onUnmounted(pause)
 .demo .play:hover { background: #ffffff26 }
 .demo .glyph { width: 15px; height: 15px; stroke-width: 2 }
 .demo .play .glyph { width: 13px }
-.demo .screen { display: grid; grid-template-columns: 1fr 1fr; padding: 26px 0; align-items: center }
-.demo .jobs, .demo .budget { padding: 0 4cqi }
-.demo .jobs { border-right: 1px solid var(--rule) }
+.demo .screen { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 26px 0; align-items: center }
+.demo .jobs, .demo .output, .demo .budget { padding: 0 4cqi }
+.demo .jobs, .demo .output { border-right: 1px solid var(--rule) }
+.demo .output { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere }
+.demo .command { margin-bottom: 10px; color: white }
+.demo .command span, .demo .terminal b { color: #7adce9 }
+.demo .terminal { color: #c5c6d1 }
+.demo .terminal .label { display: inline-block; width: 16ch; padding-left: 2ch }
+.demo .terminal .running, .demo .terminal .waiting, .demo .gauge { margin-right: 2ch }
+.demo .terminal > div:first-child b { margin-right: 2ch }
+.demo .terminal, .demo .json { min-height: 8em }
+.demo .note { margin-top: 10px; color: #bec0cd; font: 13px/1.5 var(--vp-font-family-base) }
 .demo .job {
   display: grid;
   grid-template-columns: 1.5fr 1fr auto;
@@ -183,15 +234,18 @@ onUnmounted(pause)
   @keyframes progress { from { background-position-x: 100% } }
 }
 @container (max-width: 850px) {
-  .demo .screen { grid-template-columns: 1fr; padding: 0 6cqi }
-  .demo .jobs, .demo .budget { padding: 20px 0; border: 0 }
-  .demo .jobs { border-bottom: 1px solid var(--rule) }
+  .demo .screen { grid-template-columns: minmax(0, 1fr); padding: 0 6cqi }
+  .demo .jobs, .demo .output, .demo .budget { padding: 20px 0; border: 0 }
+  .demo .jobs, .demo .output { border-bottom: 1px solid var(--rule) }
   .demo .job span:last-child { width: auto }
   .demo .job { grid-template-columns: 1.45fr 1fr .8fr }
 }
-@container (max-width: 475px) {
+@container (max-width: 530px) {
   .demo .lights { display: none }
-  .demo .bar { padding: 10px 5cqi; gap: 4px; font-size: 12px }
+  .demo .bar { padding: 10px 4cqi; gap: 4px; flex-wrap: wrap }
+  .demo .views button { padding: 7px 2.2cqi; font-size: 12px }
+  .demo .output { font-size: 12px }
+  .demo .gauge { display: none }
   .demo .play { padding: 7px 10px; font-size: 12px }
   .demo .job { height: 36px; font-size: 12px }
   .demo .job .name { font-size: 13px; gap: 7px }
@@ -201,5 +255,11 @@ onUnmounted(pause)
   .demo .timeline button { padding-block: 16px }
   .demo .meter { gap: 4px; margin: 10px 0 }
   .demo .meter i { height: 24px; border-radius: 4px }
+}
+@container (max-width: 345px) {
+  .demo .play { padding: 7px; font-size: 0; gap: 0 }
+  .demo .views button { padding-inline: 1.8cqi }
+  .demo .terminal .label { width: 13ch; padding-left: 0 }
+  .demo .terminal .running, .demo .terminal .waiting, .demo .terminal > div:first-child b { margin-right: 0 }
 }
 </style>
