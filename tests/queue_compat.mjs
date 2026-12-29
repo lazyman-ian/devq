@@ -88,6 +88,28 @@ test('interactive status samples live pressure and restores the terminal on q an
   }
 })
 
+test('detached status cannot take over an inherited terminal', async t => {
+  const q = queue(t)
+  const cli = join(q.root, 'devq')
+  symlinkSync(devq, cli)
+  // Retain the TTY descriptors but run devq in a different session.
+  const term = q.terminal([node, '-e', `
+    const { spawnSync } = require('node:child_process')
+    for (const flags of [[], ['--watch']]) {
+      const result = spawnSync(process.argv[1], ['status', ...flags], {
+        detached: true, stdio: 'inherit', killSignal: 'SIGINT', timeout: 3000,
+      })
+      console.log(flags.length ? 'stream' : 'snapshot', result.error?.code ?? result.status)
+    }
+  `, cli], { NO_COLOR: '1' })
+  term.child.stdin.end()
+  const out = await term.finish(0, 10000)
+  assert.match(out, /snapshot 0/)
+  assert.match(out, /stream ETIMEDOUT/)
+  assert.ok(out.match(/active/g)?.length >= 3)
+  assert.doesNotMatch(out, /\x1b\[\?1049h|\x1b\[\?25l/)
+})
+
 test('exclusive honors CPU history for the same command', async t => {
   const q = queue(t)
   const helper = join(q.root, 'budget.cjs')

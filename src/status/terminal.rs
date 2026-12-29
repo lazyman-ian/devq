@@ -2,6 +2,7 @@
 use crate::child;
 use std::{
     io::{self, Write},
+    os::fd::RawFd,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -16,14 +17,17 @@ pub(super) struct Terminal {
     previous: Option<libc::sigaction>,
 }
 
-// tcgetpgrp requires the caller's controlling terminal. Both descriptors
-// must refer to it, and devq must own the foreground, before reading keys.
+// A detached process can inherit a TTY without owning it. An unknown
+// foreground group must never grant screen or keyboard access.
+pub(super) fn foreground(fd: RawFd) -> bool {
+    unsafe { libc::tcgetpgrp(fd) == libc::getpgrp() }
+}
+
 fn enable_keys() -> Option<libc::termios> {
+    if !foreground(libc::STDIN_FILENO) || !foreground(libc::STDOUT_FILENO) {
+        return None;
+    }
     unsafe {
-        let group = libc::getpgrp();
-        if libc::tcgetpgrp(0) != group || libc::tcgetpgrp(1) != group {
-            return None;
-        }
         let mut saved = std::mem::zeroed();
         if libc::tcgetattr(0, &mut saved) != 0 {
             return None;
@@ -44,11 +48,6 @@ fn screen(sequence: &[u8]) -> io::Result<()> {
 }
 
 impl Terminal {
-    pub(super) fn background() -> bool {
-        let owner = unsafe { libc::tcgetpgrp(1) };
-        owner > 0 && owner != unsafe { libc::getpgrp() }
-    }
-
     pub(super) fn enter() -> io::Result<Self> {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         let mut previous = unsafe { std::mem::zeroed() };
@@ -90,7 +89,7 @@ impl Terminal {
                 // Restore the shell before stopping, and repaint on fg.
                 self.leave();
                 unsafe { libc::raise(libc::SIGTSTP) };
-                if Self::background() || child::received().is_some() {
+                if !foreground(libc::STDOUT_FILENO) || child::received().is_some() {
                     return Ok(true);
                 }
                 *self = Self::enter()?;

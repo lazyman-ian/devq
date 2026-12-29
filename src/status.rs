@@ -10,7 +10,7 @@ use anyhow::{ensure, Result};
 use serde_json::{json, Value as V};
 use std::{
     fs::OpenOptions,
-    io::{self, ErrorKind, IsTerminal, Write},
+    io::{self, ErrorKind, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
     time::Duration,
@@ -402,12 +402,13 @@ fn options(flags: &[String], interactive: bool, agent: bool) -> Result<(bool, bo
 
 pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
     let style = Style::for_stream(&io::stdout());
-    let interactive = style.terminal && io::stdin().is_terminal() && !Terminal::background();
+    let owns_screen = style.terminal && terminal::foreground(libc::STDOUT_FILENO);
+    let interactive = owns_screen && terminal::foreground(libc::STDIN_FILENO);
     let (watch, json) = options(flags, interactive, crate::output::agent())?;
     if watch {
         child::install_handlers()?
     }
-    let mut terminal = (watch && !json && style.terminal)
+    let mut terminal = (watch && !json && owns_screen)
         .then(Terminal::enter)
         .transpose()?;
     let mut trends = dashboard::Trends::default();
