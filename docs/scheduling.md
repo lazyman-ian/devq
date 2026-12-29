@@ -2,8 +2,9 @@
 
 Every queued foreground invocation competes for the same macOS user's slots across
 terminals, projects, and agents. File locks coordinate the processes without a
-daemon. A nested invocation inherits the active budget. Long-running servers
-and watch commands hold a slot until they exit.
+daemon. A nested invocation inherits the active budget. Servers and file
+watchers launched as queued jobs hold a slot until they exit. Inspecting
+the queue with `devq status` takes no slot.
 
 ## Follow one job
 
@@ -15,7 +16,9 @@ devq -- swift test
 Run the first command in the intended working directory. It reports the execution route,
 worker ceiling, and any exclusive locks without starting the tests. The second
 command waits for admission and runs the tests. In another terminal, use
-`devq status --watch` to see occupancy and pressure every two seconds.
+`devq status` in the current source build to follow the queue and host
+pressure every two seconds. Press `q` or Ctrl-C to quit. On 2.5.0, use
+`devq status --watch` and Ctrl-C.
 `devq --explain -- swift test` and `devq status --json` give machine-readable
 snapshots. Actual admission can change as other jobs finish.
 
@@ -56,8 +59,9 @@ The `recent_hour` summary covers jobs that finished in the last hour. It
 reports wait percentiles for starts, exits before admission, lock and pressure
 time, fairness delays, backfills and jobs blocked by host load in an empty
 pool. Status reads at most 256 KiB per timing log and refreshes this summary
-every ten seconds in watch mode. Check `limited` for incomplete tail coverage.
-The dated daily review remains available separately.
+every ten seconds while watching. Check `limited` for incomplete tail coverage.
+In the current source build, run `devq status --once` for the detailed wait
+breakdown, lock conflicts and latest dated daily review when available.
 
 Both `recent_hour` and the daily `last_24h` group completed records by
 finish time. New records use `finished_at` so a job that spans system

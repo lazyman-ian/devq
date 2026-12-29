@@ -38,14 +38,15 @@ devq -- cargo test
 ```
 
 **终端二** · 趁测试还在运行，打开一个使用 pnpm 的项目。查看队列、预览调度决策，最后提交第二个任务。
+当前源码版用 `--once` 查看一次报告。使用 2.5.0 版时请去掉 `--once`。
 
 ```sh
-devq status
+devq status --once
 devq why -- pnpm test
 devq -- pnpm test
 ```
 
-用 `devq status --watch` 每两秒查看一次占用情况，按 Ctrl-C 退出监控。
+当前源码版可用 `devq status` 持续观察队列，按 `q` 或 Ctrl-C 退出。2.5.0 版请用 `devq status --watch`，按 Ctrl-C 退出。
 在 Swift 项目里可以用 `devq why -- swift build` 预览构建，或用 `devq -- swift test` 直接运行测试。
 
 devq 保留工作目录、终端输入输出和子进程退出码。诊断信息写入标准错误流。
@@ -90,8 +91,9 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 
 | 命令 | 用途 |
 | --- | --- |
-| `devq` 或 `devq status` | 查看运行和排队情况、资源压力及最近一小时的等待时间 |
-| `devq status --watch` | 每两秒刷新队列和主机压力 |
+| `devq` 或 `devq status` | 在交互式终端实时观察队列（源码版） |
+| `devq status --once` | 打印一次详细报告，有记录时会列出锁等待和最近一次日报（源码版） |
+| `devq status --watch` | 每两秒刷新一次，输出到管道时也会持续刷新。加上 `--json` 可每行输出一个 JSON 对象 |
 | `devq why -- cargo test` | 预览调度决策，不执行命令 |
 | `devq --exclusive -- ./reset-simulator.sh` | 申请整机独占锁 |
 | `devq --single -- ./quick-check` | 为短任务申请一个工作进程 |
@@ -110,9 +112,13 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 
 ### 终端与编程助手的输出
 
-从 2.4 起，终端宽度足够时，`devq status` 用条形图显示 CPU 和内存预留量占整机容量的比例。
-颜色沿用终端的 ANSI 配色。设置 `NO_COLOR=1` 或 `CLICOLOR=0` 可关闭颜色。
-通过管道输出或设置 `TERM=dumb` 时默认使用纯文本。
+在前台交互式终端运行当前源码版的 `devq status` 会打开实时面板，每两秒采集一次队列和主机状态。
+面板会显示队首任务的等待时长和原因。条形图表示队列预留的 CPU 和内存占整机容量的比例。主机 CPU 使用率和内存压力反映整机负载。
+趋势图从打开面板时开始记录。最近一小时的统计来自计时日志中已结束的任务。
+
+重定向标准输入或输出、设置 `TERM=dumb` 或请求 JSON 时，默认只输出一次。要持续刷新可加 `--watch`，它与 `--once` 不能同时使用。
+通过管道输出或设置 `TERM=dumb` 时默认使用纯文本。颜色沿用终端的 ANSI 配色。设置 `NO_COLOR=1` 或 `CLICOLOR=0` 可关闭颜色。
+如果终端把线条或方块显示为双宽字符，可用 `DEVQ_ASCII=1 devq status` 切换为单列宽的 ASCII 图表。
 
 脚本可用 `devq status --json` 查看队列，或用 `devq --explain -- cargo test` 预览调度决策。2.4 还支持等价写法 `devq why --json -- cargo test`。
 在编程助手的环境中设置 `DEVQ_OUTPUT=agent`，`devq`、`status`、`why`、`plugins`、`doctor` 和 `init` 就会默认输出 JSON。

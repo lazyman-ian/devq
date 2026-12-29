@@ -29,7 +29,7 @@ impl Style {
     }
 
     // Query on each watch frame so resizing doesn't need a signal handler.
-    pub fn columns(self) -> usize {
+    pub fn size(self) -> (usize, usize) {
         let mut size = libc::winsize {
             ws_row: 0,
             ws_col: 0,
@@ -39,11 +39,20 @@ impl Style {
         // SAFETY: TIOCGWINSZ writes one winsize and does not retain the pointer.
         if self.terminal
             && unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0
-            && size.ws_col != 0
         {
-            size.ws_col as usize
+            let cols = if size.ws_col == 0 {
+                80
+            } else {
+                size.ws_col as usize
+            };
+            let rows = if size.ws_row == 0 {
+                24
+            } else {
+                size.ws_row as usize
+            };
+            (cols, rows)
         } else {
-            80
+            (80, 24)
         }
     }
 
