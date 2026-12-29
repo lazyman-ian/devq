@@ -1,6 +1,6 @@
 [package]
 name = "devq"
-version = "2.5.0"
+version = "2.6.0"
 edition = "2021"
 description = "A shared, adaptive build and test queue for macOS"
 repository = "https://github.com/lazyman-ian/devq"
@@ -19,6 +19,7 @@ sha2 = "0.10"
 memchr = "2"
 libc = "0.2"
 rusqlite = "0.37"
+rustix = { version = "1", features = ["fs"] }
 chrono = { version = "0.4", default-features=false,features=["clock"] }
 tempfile = "3"
 wait-timeout = "0.2"

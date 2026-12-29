@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.6.0 — 2026-12-29
+
+- In an interactive foreground terminal, `devq` and `devq status` now follow the queue
+  and host pressure. Compare the [last hour with the rolling 24 hours](https://github.com/lazyman-ian/devq/blob/v2.6.0/docs/scheduling.md#read-wait-totals)
+  to see whether waits have grown. Press `q` to exit or use `devq status --once`
+  for a single report. Piped output and JSON still default to one report.
+  Single reports and JSON keep the recent hour and the latest available
+  daily review. Only the dashboard shows the rolling 24-hour view.
+- Run `devq plugins check ./draft --json` to [validate a complete v1 plugin set](https://github.com/lazyman-ian/devq/blob/v2.6.0/docs/plugins.md#check-a-proposed-set)
+  before installing it, even if an installed plugin is broken. Hook checks
+  now look up the worktree only when a matching rule needs a marker.
+- With `--max-wait`, devq wakes less often during long resource lock waits.
+  After 500 ms, the retry interval can grow from 20 to 60 ms, so devq may
+  notice a release later. Retries speed up again near the deadline.
+  Untimed waits are unchanged.
+
+Existing 2.x queues and v1 plugins remain compatible.
+
 ## 2.5.0 — 2026-12-29
 
 - Run `devq why --json --rules -- swift test` to see which

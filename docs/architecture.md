@@ -15,6 +15,11 @@ the port requirement while the launch still needs the original restriction
 on history-based worker tuning. [Rule tracing](plugins.md#explain-a-match)
 explains these decisions before admission. Only the scheduler acquires locks.
 
+The [plugin loader](../src/plugins/loader.rs) validates a whole directory
+before exposing its rules. Only the installed set participates in matching.
+[`devq plugins check`](plugins.md#check-a-proposed-set) uses the same parser
+and returns a description without loading the user's current plugins.
+
 ```mermaid
 flowchart TD
     A[Classify and forecast] --> B[Acquire resource locks]

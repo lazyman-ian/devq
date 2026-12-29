@@ -11,6 +11,7 @@ From the checkout or an extracted archive, run the commands below. Choose a
 different filename if you already use `mobile.json`.
 
 ```sh
+devq plugins check examples/plugins
 mkdir -p ~/.config/devq/plugins.d
 cp -n examples/plugins/mobile.json ~/.config/devq/plugins.d/
 devq plugins --json
@@ -22,6 +23,30 @@ devq --explain -- check-app verify
 a custom verification tool. [ports.json](../examples/plugins/ports.json)
 opts specific worktrees into independent port locks. Only use the latter when
 the project already allocates distinct ports for each worktree.
+
+## Check a proposed set
+
+Put **all** the v1 files you intend to keep in a separate directory, including
+unchanged plugins. Run `devq plugins check ./draft --json` to validate them
+together. The command reads only that directory, so it works even if a broken
+installed file prevents `devq plugins` from listing your rules.
+
+Use an existing directory. Neither the directory itself nor a plugin file
+may be a symlink. A missing directory, a disallowed symlink or an invalid
+plugin causes exit code 64 and a diagnostic on stderr. The check uses
+the same filename order, size limit, duplicate-name check and rule
+validation as normal loading, including disabled files. Success prints the
+same list format as `devq plugins --json`. An empty directory yields `[]`.
+
+Each scan reads files relative to an open directory handle. The check
+compares filenames and contents across two scans. If they differ, finish
+editing and retry. Run the check again after any later edit.
+
+The check leaves the installed set untouched. It validates declarations
+without checking whether a marker exists or an application uses independent
+ports. After installation, use `devq why --json --rules` in the target worktree
+to check actual matches. Let affected jobs finish before changing isolation
+rules, since queued jobs retain their original lock requests.
 
 ## Explain a match
 

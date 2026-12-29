@@ -38,7 +38,7 @@ devq -- cargo test
 ```
 
 **终端二** · 趁测试还在运行，打开一个使用 pnpm 的项目。查看队列、预览调度决策，最后提交第二个任务。
-当前源码版用 `--once` 查看一次报告。使用 2.5.0 版时请去掉 `--once`。
+从 2.6 起，用 `--once` 查看一次报告。使用 2.5.0 版时请去掉 `--once`。
 
 ```sh
 devq status --once
@@ -46,7 +46,7 @@ devq why -- pnpm test
 devq -- pnpm test
 ```
 
-当前源码版可用 `devq status` 持续观察队列，按 `q` 或 Ctrl-C 退出。2.5.0 版请用 `devq status --watch`，按 Ctrl-C 退出。
+在前台交互式终端运行 `devq status` 可持续观察队列，按 `q` 或 Ctrl-C 退出。2.5.0 版请用 `devq status --watch`，按 Ctrl-C 退出。
 在 Swift 项目里可以用 `devq why -- swift build` 预览构建，或用 `devq -- swift test` 直接运行测试。
 
 devq 保留工作目录、终端输入输出和子进程退出码。诊断信息写入标准错误流。
@@ -91,14 +91,15 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 
 | 命令 | 用途 |
 | --- | --- |
-| `devq` 或 `devq status` | 在交互式终端实时观察队列（源码版） |
-| `devq status --once` | 打印一次详细报告，有记录时会列出锁等待和最近一次日报（源码版） |
+| `devq` 或 `devq status` | 在交互式终端实时观察队列 |
+| `devq status --once` | 打印一次详细报告，有记录时会列出锁等待和最近一次日报 |
 | `devq status --watch` | 每两秒刷新一次，输出到管道时也会持续刷新。加上 `--json` 可每行输出一个 JSON 对象 |
 | `devq why -- cargo test` | 预览调度决策，不执行命令 |
 | `devq --exclusive -- ./reset-simulator.sh` | 申请整机独占锁 |
 | `devq --single -- ./quick-check` | 为短任务申请一个工作进程 |
 | `devq --max-wait 30s -- cargo test` | 最多排队 30 秒，测试本身可以运行更久 |
 | `devq plugins` | 查看本机已启用和已停用的插件 |
+| `devq plugins check DIR [--json]` | 安装前检查目录中的整组 v1 插件 |
 | `devq --show-policy` | 查看生效的配置、传感器读数和本地路径 |
 | `devq --hook` | 从标准输入读取 PreToolUse 事件并判断是否需要排队 |
 | `devq init --dry-run` | 预览 Codex 和 Claude Code 将使用的配置文件和命令 |
@@ -111,7 +112,7 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 
 ### 终端与编程助手的输出
 
-在前台交互式终端运行当前源码版的 `devq status` 会打开实时面板，每两秒采集一次队列和主机状态。
+从 2.6 起，在前台交互式终端运行 `devq status` 会打开实时面板，每两秒采集一次队列和主机状态。
 面板会显示队首任务的等待时长和原因。条形图表示队列预留的 CPU 和内存占整机容量的比例。主机 CPU 使用率和内存压力反映整机负载。
 实时趋势从打开面板时开始记录。终端较窄或较矮时，面板会自动调整布局。按 Ctrl-L 可在下次采样时重绘全屏。
 

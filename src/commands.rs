@@ -24,12 +24,25 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use targets::bounded_target;
 
-static GATE_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(verify|validate|check|test|e2e|build|typecheck|lint|coverage|accept)(?:[:_-].*)?$",
-    )
-    .unwrap()
-});
+fn gate_script(task: &str) -> bool {
+    !task.contains('\n')
+        && matches!(
+            task.split([':', '_', '-']).next(),
+            Some(
+                "verify"
+                    | "validate"
+                    | "check"
+                    | "test"
+                    | "e2e"
+                    | "build"
+                    | "typecheck"
+                    | "lint"
+                    | "coverage"
+                    | "accept"
+            )
+        )
+}
+
 static INTEGRATION_TARGET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r"(?i)(?:^|[./_-])(?:integration|e2e|acceptance|playwright|testcontainers?|docker|maestro|simctl|push-gate|prepush|pre-push)(?:[./_-]|$)"
@@ -161,7 +174,7 @@ fn operation(args: &[String]) -> Option<usize> {
         {
             2
         }
-        task if a.len() < args.len() && GATE_SCRIPT.is_match(task) => 1,
+        task if a.len() < args.len() && gate_script(task) => 1,
         _ => return None,
     };
     // Preserve selectors such as --project and --config. Only discard
@@ -443,38 +456,31 @@ fn resolve(path: &Path) -> Option<PathBuf> {
 pub(crate) fn command_worktree(text: &str, cwd: &Path) -> Option<PathBuf> {
     static GOES_TO: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\bcd\s+([^\s;&|]+)|(?:^|\s)-C\s+([^\s;&|]+)").unwrap());
-    let mut targets: Vec<_> = GOES_TO
-        .captures_iter(text)
+    let mut targets = (text.contains("cd") || text.contains("-C"))
+        .then(|| GOES_TO.captures_iter(text))
+        .into_iter()
+        .flatten()
         .filter_map(|c| {
             c.get(1)
                 .or_else(|| c.get(2))
                 .map(|m| m.as_str().trim_matches(['\'', '"']))
-        })
-        .collect();
-    if targets.is_empty() {
-        targets.push(".");
-    }
-    let mut root = None;
-    for target in targets {
+        });
+    let worktree = |target: &str| {
         if target.contains('$') || target.starts_with(['~', '-']) {
             return None;
         }
         let path = resolve(&cwd.join(target))?;
-        let worktree = path.ancestors().find(|d| d.join(".git").exists())?;
-        if root.as_deref().is_some_and(|prior| prior != worktree) {
+        path.ancestors()
+            .find(|d| d.join(".git").exists())
+            .map(Path::to_owned)
+    };
+    let root = worktree(targets.next().unwrap_or("."))?;
+    for target in targets {
+        if worktree(target)? != root {
             return None;
         }
-        root = Some(worktree.to_owned());
     }
-    root
-}
-
-pub fn effects(
-    registry: &crate::plugins::Registry,
-    args: &[String],
-    cwd: &Path,
-) -> crate::plugins::Effects {
-    evaluate(registry, args, cwd, false)
+    Some(root)
 }
 
 pub(crate) fn evaluate(
@@ -483,14 +489,7 @@ pub(crate) fn evaluate(
     cwd: &Path,
     trace: bool,
 ) -> crate::plugins::Effects {
-    let root = (!registry.is_empty())
-        .then(|| command_worktree(&args.join(" "), cwd))
-        .flatten();
-    if trace {
-        registry.evaluate(args, root.as_deref(), true)
-    } else {
-        registry.matches(args, root.as_deref())
-    }
+    registry.evaluate(args, || command_worktree(&args.join(" "), cwd), trace)
 }
 
 pub const MACHINE: &str = "dev-limit-shared.lock";

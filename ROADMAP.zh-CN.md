@@ -11,9 +11,10 @@
 | [2.3](https://github.com/lazyman-ian/devq/pull/15) | 用 `devq init --dry-run` 预览注册内容，用 [`devq doctor`](docs/agents.md#connect-an-agent) 检查配置、插件和钩子处理器。客户端是否信任并实际调用钩子，需要在客户端里确认。 |
 | [2.4](https://github.com/lazyman-ian/devq/pull/22) | 用 `devq status --json` 查看[锁冲突和压力等待](docs/scheduling.md#read-wait-totals)。[编程助手模式](https://github.com/lazyman-ian/devq/pull/21)使用相同的报告。 |
 | [2.5](https://github.com/lazyman-ian/devq/pull/24) | 用 `devq why --json --rules -- swift test` 预览命中的规则和要申请的锁。查看 `machine_lock_rule` 可知为什么需要独占整机。 |
-| [2.5.0 之后的源码版](https://github.com/lazyman-ian/devq/pull/26) | 在交互式终端运行 `devq status` 可跟踪队列。面板[只重绘有变化的行](https://github.com/lazyman-ian/devq/pull/28)，并对比[最近一小时和过去 24 小时](https://github.com/lazyman-ian/devq/pull/29)。用 `--once` 查看一次详细报告。2.5.0 用户请用 `devq status --watch` 持续查看。 |
+| [2.6](https://github.com/lazyman-ian/devq/pull/26) | 在交互式终端运行 `devq status` 可跟踪队列。面板[只重绘有变化的行](https://github.com/lazyman-ian/devq/pull/28)，并对比[最近一小时和过去 24 小时](https://github.com/lazyman-ian/devq/pull/29)。用 `--once` 查看一次详细报告。 |
+| [2.6](https://github.com/lazyman-ian/devq/pull/27) | 运行 `devq plugins check ./draft --json` 可在安装前[检查整组 v1 插件](docs/plugins.md#check-a-proposed-set)。 |
 
-[安装前检查插件](https://github.com/lazyman-ian/devq/pull/27)的进度见该 PR。历次发布见[更新日志](CHANGELOG.md)。
+历次发布见[更新日志](CHANGELOG.md)。
 
 ## 优先找出可以避免的锁等待
 

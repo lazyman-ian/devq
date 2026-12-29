@@ -13,10 +13,10 @@ Extra CPU capacity cannot unblock a test waiting for exclusive browser access.
 | [2.3](https://github.com/lazyman-ian/devq/pull/15) | Preview registration with `devq init --dry-run`. Use [`devq doctor`](docs/agents.md#connect-an-agent) to check settings, plugins and the hook handler. Verify trust and actual invocation in the client. |
 | [2.4](https://github.com/lazyman-ian/devq/pull/22) | Inspect [lock conflicts and pressure waits](docs/scheduling.md#read-wait-totals) with `devq status --json`. [Agent output](https://github.com/lazyman-ian/devq/pull/21) uses the same reports. |
 | [2.5](https://github.com/lazyman-ian/devq/pull/24) | Preview matching rules and lock requests with `devq why --json --rules -- swift test`. Check `machine_lock_rule` for the reason behind exclusive access. |
-| [On main after 2.5.0](https://github.com/lazyman-ian/devq/pull/26) | Interactive `devq status` follows the queue with [incremental redraws](https://github.com/lazyman-ian/devq/pull/28) and compares the [last hour with the past 24 hours](https://github.com/lazyman-ian/devq/pull/29). Use `--once` for details. On 2.5.0, use `devq status --watch` to follow the queue. |
+| [2.6](https://github.com/lazyman-ian/devq/pull/26) | Interactive `devq status` follows the queue with [incremental redraws](https://github.com/lazyman-ian/devq/pull/28) and compares the [last hour with the past 24 hours](https://github.com/lazyman-ian/devq/pull/29). Use `--once` for details. |
+| [2.6](https://github.com/lazyman-ian/devq/pull/27) | Run `devq plugins check ./draft --json` to [validate a complete set of v1 plugins](docs/plugins.md#check-a-proposed-set) before installation. |
 
-[Plugin validation before installation](https://github.com/lazyman-ian/devq/pull/27)
-is tracked separately. See the [changelog](CHANGELOG.md) for release history.
+See the [changelog](CHANGELOG.md) for release history.
 
 ## First · Find avoidable lock waits
 

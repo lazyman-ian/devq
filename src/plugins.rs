@@ -1,16 +1,15 @@
 //! User-installed declarative scheduling rules. A repository can supply a
 //! marker file, but never supplies executable code or a plugin definition.
-use anyhow::{ensure, Context, Result};
-use regex::Regex;
+use anyhow::{ensure, Result};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::{
+    cell::LazyCell,
     collections::HashSet,
     fs,
-    io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-    sync::LazyLock,
+    io::Read,
+    os::fd::AsFd,
+    path::{Path, PathBuf},
 };
 
 const MAX_BYTES: u64 = 64 * 1024;
@@ -18,10 +17,48 @@ const MAX_BYTES: u64 = 64 * 1024;
 #[cfg(any(test, feature = "fixtures"))]
 pub(crate) mod proposal;
 
+mod loader;
+pub use loader::{check, load};
+
 fn valid_name(name: &str) -> bool {
-    static NAME: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").unwrap());
-    NAME.is_match(name)
+    name.len() <= 64
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+// Each optional prefix is an uppercase identifier beginning with a letter.
+fn valid_worker_key(mut key: &str) -> bool {
+    while !matches!(
+        key,
+        "WORKERS"
+            | "WORKERS_OVERRIDE"
+            | "WORKER_COUNT"
+            | "MAX_THREADS"
+            | "MAX_FORKS"
+            | "CONCURRENCY"
+            | "BUILD_JOBS"
+    ) {
+        let Some((prefix, rest)) = key.split_once('_') else {
+            return false;
+        };
+        if !prefix
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_uppercase)
+            || !prefix
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return false;
+        }
+        key = rest;
+    }
+    true
 }
 
 fn valid_marker(marker: &str) -> bool {
@@ -84,12 +121,6 @@ struct Rule {
 
 impl Rule {
     fn validate(&self) -> Result<()> {
-        static WORKER_KEY: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-                r"^(?:[A-Z][A-Z0-9]*_)*(?:WORKERS(?:_OVERRIDE)?|WORKER_COUNT|MAX_THREADS|MAX_FORKS|CONCURRENCY|BUILD_JOBS)$",
-            )
-            .unwrap()
-        });
         ensure!(
             self.command.is_some() || self.marker.is_some() || !self.args_prefix.is_empty(),
             "a command, args_prefix or marker is required"
@@ -140,7 +171,7 @@ impl Rule {
         for key in &self.worker_env {
             ensure!(
                 key.len() <= 128
-                    && WORKER_KEY.is_match(key)
+                    && valid_worker_key(key)
                     && !key.starts_with("DEV_LIMIT_")
                     && !key.starts_with("DEVQ_"),
                 "invalid worker_env variable {key:?}"
@@ -149,13 +180,18 @@ impl Rule {
         Ok(())
     }
 
-    fn matches(&self, program: &str, rest: &[String], root: Option<&Path>) -> bool {
+    fn matches<'a>(
+        &self,
+        program: &str,
+        rest: &[String],
+        root: impl FnOnce() -> Option<&'a Path>,
+    ) -> bool {
         self.command.as_deref().is_none_or(|s| s == program)
             && rest.starts_with(&self.args_prefix)
             && self
                 .marker
                 .as_ref()
-                .is_none_or(|marker| root.is_some_and(|dir| marker_present(dir, marker)))
+                .is_none_or(|marker| root().is_some_and(|dir| marker_present(dir, marker)))
     }
 }
 
@@ -172,12 +208,16 @@ pub(crate) fn marker_present(root: &Path, marker: &str) -> bool {
     path.is_file()
 }
 
+#[cfg(feature = "fixtures")]
 pub(crate) fn read_document(path: &Path) -> Result<Vec<u8>> {
+    read_document_at(rustix::fs::CWD, path)
+}
+
+fn read_document_at(dir: impl AsFd, path: &Path) -> Result<Vec<u8>> {
+    use rustix::fs::{openat, Mode, OFlags};
     // Refuse symbolic links and avoid blocking on named pipes.
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = fs::File::from(openat(dir, path, flags, Mode::empty())?);
     ensure!(file.metadata()?.is_file(), "expected a regular file");
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
@@ -185,49 +225,28 @@ pub(crate) fn read_document(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_plugin(path: &Path) -> Result<Plugin> {
-    let plugin: Plugin = serde_json::from_slice(&read_document(path)?)?;
-    ensure!(plugin.version == 1, "unsupported plugin version");
-    ensure!(valid_name(&plugin.name), "invalid plugin name");
-    ensure!(!plugin.rules.is_empty(), "empty rules");
-    for (index, rule) in plugin.rules.iter().enumerate() {
-        rule.validate()
-            .with_context(|| format!("rule {}", index + 1))?;
-    }
-    Ok(plugin)
-}
-
-pub fn load(dir: &Path) -> Result<Registry> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Registry::default()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
-    };
-    let mut paths = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            paths.push(path);
-        }
-    }
-    paths.sort_unstable();
-    let mut names = HashSet::new();
-    let mut plugins = Vec::new();
-    for path in paths {
-        let plugin = read_plugin(&path).with_context(|| format!("load {}", path.display()))?;
-        ensure!(
-            names.insert(plugin.name.clone()),
-            "duplicate plugin name {:?} in {}",
-            plugin.name,
-            path.display()
-        );
-        plugins.push(plugin);
-    }
-    Ok(Registry(plugins))
+fn command_parts(args: &[String]) -> Option<(&str, &[String])> {
+    let (program, rest) = args.split_first()?;
+    Some((Path::new(program).file_name()?.to_str()?, rest))
 }
 
 impl Registry {
-    pub fn is_empty(&self) -> bool {
+    // A hook only needs the first match. Avoid collecting scheduling effects
+    // or resolving the checkout until an applicable rule requires a marker.
+    pub fn requires_hook(&self, args: &[String], root: impl FnOnce() -> Option<PathBuf>) -> bool {
+        let Some((command, rest)) = command_parts(args) else {
+            return false;
+        };
+        let root = LazyCell::new(root);
+        self.0
+            .iter()
+            .filter(|p| p.enabled)
+            .flat_map(|p| &p.rules)
+            .any(|rule| rule.hook && rule.matches(command, rest, || root.as_deref()))
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         !self.0.iter().any(|plugin| plugin.enabled)
     }
 
@@ -238,26 +257,30 @@ impl Registry {
             .collect()
     }
 
-    pub fn matches(&self, args: &[String], root: Option<&Path>) -> Effects {
-        self.evaluate(args, root, false)
+    #[cfg(test)]
+    fn matches(&self, args: &[String], root: Option<&Path>) -> Effects {
+        self.evaluate(args, || root.map(Path::to_owned), false)
     }
 
-    pub fn evaluate(&self, args: &[String], root: Option<&Path>, trace: bool) -> Effects {
+    pub fn evaluate(
+        &self,
+        args: &[String],
+        root: impl FnOnce() -> Option<PathBuf>,
+        trace: bool,
+    ) -> Effects {
+        let root = LazyCell::new(root);
         let mut effects = Effects {
             sources: trace.then(Vec::new),
             ..Default::default()
         };
-        let Some((program, rest)) = args.split_first() else {
-            return effects;
-        };
-        let Some(command) = Path::new(program).file_name().and_then(|s| s.to_str()) else {
+        let Some((command, rest)) = command_parts(args) else {
             return effects;
         };
         let mut seen = HashSet::new();
         for plugin in self.0.iter().filter(|p| p.enabled) {
             let mut matched = false;
             for (index, rule) in plugin.rules.iter().enumerate() {
-                if !rule.matches(command, rest, root) {
+                if !rule.matches(command, rest, || root.as_deref()) {
                     continue;
                 }
                 matched = true;
@@ -303,6 +326,117 @@ mod tests {
 
     fn plugin(name: &str, rule: Value) -> Value {
         json!({"version":1,"name":name,"rules":[rule]})
+    }
+
+    #[test]
+    fn hook_resolves_only_relevant_markers_once() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("present"), "").unwrap();
+        let mut off = plugin(
+            "off",
+            json!({"command":"other","marker":"present","hook":true}),
+        );
+        off["enabled"] = json!(false);
+        fs::write(dir.path().join("off.json"), off.to_string()).unwrap();
+        let enabled = json!({"version":1,"name":"on","rules":[
+            {"marker":"present","max_workers":1},
+            {"command":"jest","args_prefix":["run"],"marker":"absent","hook":true},
+            {"command":"jest","args_prefix":["run"],"marker":"present","hook":true},
+            {"command":"build","hook":true}
+        ]});
+        fs::write(dir.path().join("on.json"), enabled.to_string()).unwrap();
+        let registry = load(dir.path()).unwrap();
+        for (args, expected, lookups) in [
+            (["other", "run"], false, 0),
+            (["jest", "running"], false, 0),
+            (["jest@1", "run"], false, 0),
+            (["build", "run"], true, 0),
+            (["/bin/jest", "run"], true, 1),
+        ] {
+            let args = args.map(String::from);
+            let mut calls = 0;
+            let hook = registry.requires_hook(&args, || {
+                calls += 1;
+                Some(dir.path().to_owned())
+            });
+            assert_eq!(hook, registry.matches(&args, Some(dir.path())).hook);
+            assert_eq!((hook, calls), (expected, lookups), "{args:?}");
+        }
+        assert!(!registry.requires_hook(&["jest", "run"].map(String::from), || None));
+        let args = ["jest", "run"].map(String::from);
+        let mut calls = 0;
+        let effects = registry.evaluate(
+            &args,
+            || {
+                calls += 1;
+                Some(dir.path().to_owned())
+            },
+            true,
+        );
+        assert_eq!(calls, 1);
+        assert!(effects.hook && effects.max_workers == Some(1));
+        let no_marker = load(tempdir().unwrap().path()).unwrap();
+        assert!(
+            !no_marker
+                .evaluate(&args, || panic!("unexpected lookup"), false)
+                .hook
+        );
+    }
+
+    #[test]
+    fn identifiers_preserve_the_v1_ascii_grammar() {
+        let names = regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").unwrap();
+        for name in [
+            "",
+            "_a",
+            ".",
+            "a.0_b-C",
+            "é",
+            "a\n",
+            &"0".repeat(64),
+            &"x".repeat(65),
+        ] {
+            assert_eq!(valid_name(name), names.is_match(name), "{name:?}");
+        }
+        let keys = regex::Regex::new(
+            r"^(?:[A-Z][A-Z0-9]*_)*(?:WORKERS(?:_OVERRIDE)?|WORKER_COUNT|MAX_THREADS|MAX_FORKS|CONCURRENCY|BUILD_JOBS)$"
+        ).unwrap();
+        for prefix in [
+            "",
+            "A_",
+            "A1_B0_",
+            "_",
+            "1A_",
+            "F__G_",
+            "é_",
+            "A_b_",
+            "DEVQ_",
+            "DEV_LIMIT_",
+            &format!("{}_", "A".repeat(120)),
+        ] {
+            for suffix in [
+                "WORKERS",
+                "WORKERS_OVERRIDE",
+                "WORKER_COUNT",
+                "MAX_THREADS",
+                "MAX_FORKS",
+                "CONCURRENCY",
+                "BUILD_JOBS",
+                "WORKERS\n",
+                "WORKER",
+                "JOBS",
+                "",
+            ] {
+                let key = format!("{prefix}{suffix}");
+                let rule: Rule =
+                    serde_json::from_value(json!({"command":"job","worker_env":[key]})).unwrap();
+                let expected = keys.is_match(&key)
+                    && key.len() <= 128
+                    && !key.starts_with("DEVQ_")
+                    && !key.starts_with("DEV_LIMIT_");
+                assert_eq!(rule.validate().is_ok(), expected, "{key:?}");
+            }
+        }
     }
 
     #[test]

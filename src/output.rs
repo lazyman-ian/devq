@@ -199,7 +199,7 @@ pub fn help() -> Result<i32> {
     Ok(0)
 }
 
-pub fn plugins(dir: &Path, list: &Value) -> Result<i32> {
+pub fn plugins(dir: &Path, list: &Value, check: bool) -> Result<i32> {
     let mut out = io::stdout().lock();
     let style = Style::for_stream(&out);
     let entries = list.as_array().unwrap();
@@ -207,7 +207,11 @@ pub fn plugins(dir: &Path, list: &Value) -> Result<i32> {
     writeln!(
         out,
         "{}   {count} of {} enabled",
-        style.title("devq   plugins"),
+        style.title(if check {
+            "devq   plugins check"
+        } else {
+            "devq   plugins"
+        }),
         entries.len()
     )?;
     writeln!(out, "  {}", dir.display())?;

@@ -15,8 +15,8 @@ devq -- swift test
 
 Run the first command in the intended working directory. It reports the execution route,
 worker ceiling, and any exclusive locks without starting the tests. The second
-command waits for admission and runs the tests. In another terminal, use
-`devq status` in the current source build to follow the queue and host
+command waits for admission and runs the tests. In another interactive
+terminal, run `devq status` to follow the queue and host
 pressure every two seconds. Press `q` or Ctrl-C to quit. On 2.5.0, use
 `devq status --watch` and Ctrl-C.
 `devq --explain -- swift test` and `devq status --json` give machine-readable
@@ -45,6 +45,11 @@ check under the gate precedes that deadline. Once granted, the job keeps
 its full runtime and exit status. The deadline does not limit startup
 overhead or the time it takes to report the outcome.
 
+With `--max-wait`, devq retries a busy resource lock every 20 ms for the
+first 500 ms. It can then wait 60 ms between retries to reduce wakeups,
+which can delay detection of a released lock. The final 100 ms use the
+shorter interval. Without a deadline, devq blocks on the lock.
+
 The submitting terminal reports lock scope or the reason for waiting,
 elapsed milliseconds and CPU and memory needs versus room on stderr.
 `?` indicates a missing reading. Ctrl-C still interrupts a wait.
@@ -55,7 +60,7 @@ Use the diagnostic and timing record before deciding to retry.
 
 ## Read wait totals
 
-In the current source build, the dashboard compares the last hour with
+Starting in 2.6, the dashboard compares the last hour with
 the rolling 24 hours ending at the latest refresh. Both windows count pool
 jobs by finish time, separating jobs that started from those that left
 before starting. P95 and maximum waits cover only jobs that started.

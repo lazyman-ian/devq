@@ -1,6 +1,6 @@
 // Plugin discovery, isolation and runtime effects with production devq.
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { installed, touch, writeJson } from './support.mjs'
@@ -42,6 +42,66 @@ test('discovery order and isolation', t => {
   writeFileSync(join(plugins, 'draft.json.bak'), '{')
   assert.deepEqual(listed(), [['zulu', false], ['alpha', true]])
   assert.deepEqual(explain('worker').plugins, ['alpha'])
+})
+
+test('plugins check reads only the candidate set, even if installed rules are broken', t => {
+  const { plugins, app, home, install, run, listed } = project(t)
+  const rule = { command: 'worker', marker: 'absent', max_workers: 2 }
+  const draft = join(app, 'new rules')
+  const args = ['plugins', 'check', 'new rules']
+  const check = () => JSON.parse(run([...args, '--json']))
+  writeJson(join(draft, '20-a.json'), { version: 1, name: 'a', rules: [rule] })
+  writeJson(join(draft, '10-z.json'), { version: 1, name: 'z', enabled: false, rules: [rule] })
+  writeFileSync(join(draft, 'ignored.json.bak'), '{')
+  const expected = [{ name: 'z', enabled: false, rules: 1 }, { name: 'a', enabled: true, rules: 1 }]
+  assert.deepEqual(check(), expected)
+  assert.equal(existsSync(plugins), false)
+  install('a', { command: 'worker', max_workers: 1 })
+  assert.deepEqual(check(), expected)
+  assert.deepEqual(listed(), [['a', true]])
+  writeFileSync(join(plugins, 'bad.json'), '{')
+  writeFileSync(join(dirname(plugins), 'config.json'), '{')
+  assert.match(run(args), /plugins check[\s\S]*new rules/)
+  assert.deepEqual(JSON.parse(run(args, { env: { DEVQ_OUTPUT: 'agent' } })), expected)
+  run(['plugins', '--json'], { code: 64 })
+  assert.equal(existsSync(join(home, '.local/state')), false)
+})
+
+test('plugins check rejects an invalid set without reporting partial success', t => {
+  const { app, run, listed } = project(t)
+  const dir = join(app, 'candidate')
+  const reject = (...args) => assert.equal(run(['plugins', 'check', ...args], { code: 64 }), '')
+  reject()
+  reject('--json')
+  reject(dir)
+  mkdirSync(dir)
+  assert.deepEqual(JSON.parse(run(['plugins', 'check', dir, '--json'])), [])
+  reject(dir, '--json', '--json')
+  reject(dir, '--', 'true')
+  const link = join(app, 'link')
+  symlinkSync(dir, link)
+  reject(link + '/')
+  const first = join(dir, 'a.json')
+  const other = join(dir, 'b.json')
+  const valid = { version: 1, name: 'demo', rules: [{ command: 'worker', max_workers: 2 }] }
+  writeJson(first, valid)
+  reject(first)
+  for (const invalid of [valid, { ...valid, name: 'other', version: 2, enabled: false },
+    { ...valid, name: 'other', rules: [{ marker: '../foo', isolated_ports: true }] }]) {
+    writeJson(other, invalid)
+    reject(dir, '--json')
+  }
+  const json = JSON.stringify({ ...valid, name: 'other' })
+  writeFileSync(other, json.padEnd(65536))
+  assert.equal(JSON.parse(run(['plugins', 'check', dir, '--json'])).length, 2)
+  writeFileSync(other, json.padEnd(65537))
+  reject(dir)
+  unlinkSync(other)
+  const external = join(app, 'external.json')
+  writeFileSync(external, json)
+  symlinkSync(external, other)
+  reject(dir)
+  assert.deepEqual(listed(), [])
 })
 
 test('matching requires all specified fields', t => {
