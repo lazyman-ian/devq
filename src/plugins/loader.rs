@@ -1,14 +1,25 @@
 //! Installed plugins and a proposed directory share one complete-set validator.
 //! Only the installed path can hand a registry to the scheduler.
-use super::{read_document, valid_name, Plugin, Registry};
+use super::{read_document_at, valid_name, Plugin, Registry};
 use anyhow::{ensure, Context, Result};
+use rustix::fs::{open, Dir, Mode, OFlags};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    fs, io,
+    ffi::OsStr,
+    io,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
+
+#[cfg(test)]
+use std::fs;
+
+fn open_directory(dir: &Path, flags: OFlags) -> io::Result<Dir> {
+    let flags = flags | OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    Ok(Dir::new(open(dir, flags, Mode::empty())?)?)
+}
 
 fn read_plugin(bytes: &[u8]) -> Result<Plugin> {
     let plugin: Plugin = serde_json::from_slice(bytes)?;
@@ -24,17 +35,20 @@ fn read_plugin(bytes: &[u8]) -> Result<Plugin> {
 
 /// Missing user configuration is normal on a fresh installation.
 pub fn load(dir: &Path) -> Result<Registry> {
-    let entries = match fs::read_dir(dir) {
+    // Existing installations may use a symlink for the plugin directory.
+    let mut entries = match open_directory(dir, OFlags::empty()) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Registry::default()),
         Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
     };
-    read_registry(entries, |_, _| {})
+    read_registry(dir, &mut entries, |_, _| {})
 }
 
 // Only explicit checks rescan. Compare file identity and contents, since the
 // displayed name, enabled flag and rule count can all survive a rule edit.
 struct Candidate {
+    // Keep this descriptor alive until the second scan to prevent inode reuse.
+    directory: Dir,
     files: Vec<(PathBuf, [u8; 32])>,
     list: Value,
 }
@@ -46,8 +60,15 @@ pub fn check(dir: &Path) -> Result<Value> {
 impl Candidate {
     fn confirm(self, dir: &Path) -> Result<Value> {
         const CHANGED: &str = "plugin set changed during validation, retry the check";
+        let mut entries = candidate_entries(dir)?;
+        let first = self.directory.stat()?;
+        let second = entries.stat()?;
+        ensure!(
+            first.st_dev == second.st_dev && first.st_ino == second.st_ino,
+            CHANGED
+        );
         let mut files = self.files.into_iter();
-        read_documents(candidate_entries(dir)?, |path, bytes| {
+        read_documents(dir, &mut entries, |path, bytes| {
             let (expected, digest) = files.next().context(CHANGED)?;
             ensure!(
                 path == expected && Sha256::digest(bytes)[..] == digest,
@@ -60,52 +81,59 @@ impl Candidate {
     }
 }
 
-fn candidate_entries(dir: &Path) -> Result<fs::ReadDir> {
-    // Strip trailing separators so a final symlink cannot masquerade as a directory.
+fn candidate_entries(dir: &Path) -> Result<Dir> {
+    // Check the final component at open time, including for "draft/" and "draft/.".
     let path: PathBuf = dir.components().collect();
-    let meta = fs::symlink_metadata(&path).with_context(|| format!("inspect {}", dir.display()))?;
-    ensure!(
-        meta.is_dir(),
-        "expected a plugin directory: {}",
-        dir.display()
-    );
-    fs::read_dir(&path).with_context(|| format!("read {}", dir.display()))
+    open_directory(&path, OFlags::NOFOLLOW).with_context(|| format!("read {}", dir.display()))
 }
 
 fn candidate(dir: &Path) -> Result<Candidate> {
     let mut files = Vec::new();
-    let registry = read_registry(candidate_entries(dir)?, |path, bytes| {
+    let mut directory = candidate_entries(dir)?;
+    let registry = read_registry(dir, &mut directory, |path, bytes| {
         files.push((path.to_owned(), Sha256::digest(bytes).into()));
     })?;
     Ok(Candidate {
+        directory,
         files,
         list: registry.describe(),
     })
 }
 
 fn read_documents(
-    entries: fs::ReadDir,
+    dir: &Path,
+    entries: &mut Dir,
     mut visit: impl FnMut(&Path, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let mut paths = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            paths.push(path);
+    let mut names = Vec::new();
+    for entry in entries.by_ref() {
+        let entry = entry?;
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if Path::new(name).extension().is_some_and(|ext| ext == "json") {
+            names.push(name.to_owned());
         }
     }
-    paths.sort_unstable();
-    for path in paths {
-        let bytes = read_document(&path).with_context(|| format!("load {}", path.display()))?;
+    names.sort_unstable();
+    // Resolve every entry against the enumerated directory. The joined path is
+    // only for reporting, even if the directory is renamed during a scan.
+    let fd = entries.fd()?;
+    for name in names {
+        let path = dir.join(&name);
+        let bytes = read_document_at(fd, Path::new(&name))
+            .with_context(|| format!("load {}", path.display()))?;
         visit(&path, &bytes)?;
     }
     Ok(())
 }
 
-fn read_registry(entries: fs::ReadDir, mut record: impl FnMut(&Path, &[u8])) -> Result<Registry> {
+fn read_registry(
+    dir: &Path,
+    entries: &mut Dir,
+    mut record: impl FnMut(&Path, &[u8]),
+) -> Result<Registry> {
     let mut names = HashSet::new();
     let mut plugins = Vec::new();
-    read_documents(entries, |path, bytes| {
+    read_documents(dir, entries, |path, bytes| {
         let plugin = read_plugin(bytes).with_context(|| format!("load {}", path.display()))?;
         record(path, bytes);
         ensure!(
@@ -152,5 +180,63 @@ fn recheck_detects_edits_that_keep_the_same_plugin_summary() -> Result<()> {
     let before_remove = candidate(root.path())?;
     fs::remove_file(extra)?;
     assert!(before_remove.confirm(root.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn scan_keeps_reading_the_open_directory() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("draft");
+    let moved = temp.path().join("moved");
+    let other = temp.path().join("other");
+    fs::create_dir(&path)?;
+    fs::create_dir(&other)?;
+    fs::write(path.join("a.json"), "first")?;
+    fs::write(path.join("b.json"), "second")?;
+    fs::write(other.join("b.json"), "different")?;
+
+    let mut rows = Vec::new();
+    read_documents(&path, &mut candidate_entries(&path)?, |_, bytes| {
+        rows.push(bytes.to_vec());
+        if rows.len() == 1 {
+            fs::rename(&path, &moved)?;
+            symlink(&other, &path)?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(rows, [b"first".to_vec(), b"second".to_vec()]);
+    assert!(candidate_entries(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn recheck_rejects_a_different_directory_with_identical_files() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("draft");
+    fs::create_dir(&path)?;
+    let original = candidate(&path)?;
+    fs::rename(&path, temp.path().join("original"))?;
+    fs::create_dir(&path)?;
+    assert!(original.confirm(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn installed_directory_alias_and_unicode_names_still_load() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let real = temp.path().join("real");
+    let alias = temp.path().join("installed");
+    fs::create_dir(&real)?;
+    symlink(&real, &alias)?;
+    fs::write(
+        real.join("测试 插件.json"),
+        r#"{"version":1,"name":"test","rules":[{"command":"build","max_workers":1}]}"#,
+    )?;
+    assert_eq!(load(&alias)?.describe(), check(&real)?);
+    assert_eq!(check(&real)?[0]["name"], "test");
+    assert!(check(&alias.join(".")).is_err());
     Ok(())
 }

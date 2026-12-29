@@ -31,14 +31,16 @@ unchanged plugins. Run `devq plugins check ./draft --json` to validate them
 together. The command reads only that directory, so it works even if a broken
 installed file prevents `devq plugins` from listing your rules.
 
-Use an existing directory. A missing directory, a symlink in its place, or
-an invalid plugin causes exit code 64 and a diagnostic on stderr. The check
-uses the same filename order, size limit, duplicate-name check and rule
+Use an existing directory. Neither the directory itself nor a plugin file
+may be a symlink. A missing directory, a disallowed symlink or an invalid
+plugin causes exit code 64 and a diagnostic on stderr. The check uses
+the same filename order, size limit, duplicate-name check and rule
 validation as normal loading, including disabled files. Success prints the
 same list format as `devq plugins --json`. An empty directory yields `[]`.
 
-The check compares filenames and contents across two reads. If they differ,
-finish editing and retry. Run the check again after any later edit.
+Each scan reads files relative to an open directory handle. The check
+compares filenames and contents across two scans. If they differ, finish
+editing and retry. Run the check again after any later edit.
 
 The check leaves the installed set untouched. It validates declarations
 without checking whether a marker exists or an application uses independent

@@ -70,7 +70,7 @@ devq -- cargo test
 
 **Terminal 2** · While the tests run, open a project that uses pnpm.
 Inspect the queue, preview the scheduling decision, then submit the second job.
-The current source build uses `--once` for a single report. On 2.5.0, omit `--once`.
+Starting in 2.6, use `--once` for a single report. On 2.5.0, omit `--once`.
 
 ```sh
 devq status --once
@@ -78,7 +78,7 @@ devq why -- pnpm test
 devq -- pnpm test
 ```
 
-To follow the queue, run `devq status` in the source build and press `q`
+To follow the queue, run `devq status` in a foreground terminal and press `q`
 or Ctrl-C to quit. On 2.5.0, use `devq status --watch` and Ctrl-C.
 For a Swift project, try `devq why -- swift build` to preview a build without starting it.
 
@@ -139,8 +139,8 @@ every 200 ms. Shared pages can count more than once.
 
 | Command | What it does |
 | --- | --- |
-| `devq` or `devq status` | Follow the queue in an interactive terminal (source build) |
-| `devq status --once` | Print one detailed report, including lock waits and the latest daily review when available (source build) |
+| `devq` or `devq status` | Follow the queue in an interactive terminal |
+| `devq status --once` | Print one detailed report, including lock waits and the latest daily review when available |
 | `devq status --watch` | Refresh every two seconds, even in a pipe. Add `--json` for one JSON object per line |
 | `devq why -- cargo test` | Preview the scheduling decision without running the command |
 | `devq --exclusive -- ./reset-simulator.sh` | Request exclusive access to the machine-wide shared resource |
@@ -161,7 +161,7 @@ verification. To run an external program named `init` or `doctor`, put
 
 ### Terminal and agent output
 
-In the current source build, `devq status` opens a live dashboard in a foreground
+Starting in 2.6, `devq status` opens a live dashboard in a foreground
 terminal. Every two seconds it samples the queue and host. Check how long
 the oldest job has waited and why. Reservation bars show how much of your Mac’s CPU
 and memory the queue has claimed. Host CPU usage and memory pressure show

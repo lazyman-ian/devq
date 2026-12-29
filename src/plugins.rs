@@ -8,7 +8,7 @@ use std::{
     collections::HashSet,
     fs,
     io::Read,
-    os::unix::fs::OpenOptionsExt,
+    os::fd::AsFd,
     path::{Path, PathBuf},
 };
 
@@ -208,12 +208,16 @@ pub(crate) fn marker_present(root: &Path, marker: &str) -> bool {
     path.is_file()
 }
 
+#[cfg(feature = "fixtures")]
 pub(crate) fn read_document(path: &Path) -> Result<Vec<u8>> {
+    read_document_at(rustix::fs::CWD, path)
+}
+
+fn read_document_at(dir: impl AsFd, path: &Path) -> Result<Vec<u8>> {
+    use rustix::fs::{openat, Mode, OFlags};
     // Refuse symbolic links and avoid blocking on named pipes.
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = fs::File::from(openat(dir, path, flags, Mode::empty())?);
     ensure!(file.metadata()?.is_file(), "expected a regular file");
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
