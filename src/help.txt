@@ -30,6 +30,7 @@ Examples
 
 Status
   In a foreground terminal, devq and devq status refresh every 2s.
+  Ctrl-L redraws the full screen on the next refresh.
   Press q or Ctrl-C to quit. Pipes, TERM=dumb and JSON default to one report.
   --once              Print one detailed status report and exit.
   --watch             Keep refreshing even with redirected input/output or JSON.

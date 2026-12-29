@@ -138,6 +138,7 @@ pub(super) struct Counts {
     conflicts: super::conflicts::Conflicts,
     untraced_wait_jobs: usize,
     hourly: bool,
+    pub(super) dashboard: bool,
     started: Vec<u64>,
     after_locks: Vec<u64>,
     unstarted: Vec<u64>,
@@ -152,7 +153,8 @@ pub(super) struct Counts {
 
 pub(super) enum Observation {
     Before,
-    Counted,
+    Counted(f64),
+    Future,
     Skipped,
 }
 
@@ -207,7 +209,7 @@ impl Counts {
             return Observation::Before;
         }
         if r.queued_at > self.now || end > self.now + 1. {
-            return Observation::Skipped;
+            return Observation::Future;
         }
         if r.run_ms.is_some() {
             self.started.push(r.wait_ms);
@@ -234,6 +236,11 @@ impl Counts {
                 self.reasons.other += 1;
             }
         }
+        // The dashboard shows wait totals only. Keep record validation identical,
+        // but avoid retaining spans and pairing locks that will never be shown.
+        if self.dashboard {
+            return Observation::Counted(end);
+        }
         if r.exclusive_ms.unwrap_or_default() > 0
             && !r
                 .lock_trace
@@ -252,12 +259,17 @@ impl Counts {
                 end,
             );
         }
-        Observation::Counted
+        Observation::Counted(end)
     }
 
     // Preserve the original JSON contracts. In particular, unstarted is a
     // number in recent_hour and a distribution in last_24h.
     pub fn finish(self) -> Value {
+        if self.dashboard {
+            return json!({"as_of":self.now,"limited":self.limited,
+                "max_ms":self.started.iter().max(),"started":summary(self.started),
+                "unstarted":self.unstarted.len(),"waits":{"started":self.ran}});
+        }
         let mut view = if self.hourly {
             json!({"as_of":self.now,"max_ms":self.started.iter().max(),
                 "unstarted":self.unstarted.len(),"unstarted_wait":summary(self.unstarted),

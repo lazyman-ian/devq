@@ -72,6 +72,9 @@ test('interactive status samples live pressure and restores the terminal on q an
     if (args.length) {
       q.sensor(95, { memory: 'critical' })
       await see('critical')
+      assert.equal(term.out.split('q  Quit').length, 2, 'unchanged footer redrawn')
+      term.send('\x0c')
+      await until(() => term.out.split('q  Quit').length >= 3, 'Ctrl-L did not repaint', 8000)
     }
     term.send(args.length ? 'q' : '\x03')
     await see('\x1b[?1049l')
