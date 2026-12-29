@@ -111,10 +111,11 @@ fn chart(day: &V, s: Style, width: usize, stacked: bool) -> Vec<String> {
         }
     };
     if stacked {
-        return vec![pair(&s.muted("Starts/h"), &plot(0), width)];
+        let title = if width < 36 { "Done/h" } else { "Finished/h" };
+        return vec![pair(&s.muted(title), &plot(0), width)];
     }
     vec![
-        section(s, "Starts/h", &format!("peak {peak}"), width),
+        section(s, "Finished/h", &format!("peak {peak}"), width),
         plot(8),
         plot(0),
         format!(
@@ -186,11 +187,13 @@ mod tests {
         let mut day = json!({"buckets":bins});
         let s = Style::default();
         let full = chart(&day, s, 48, false);
+        assert!(full[0].contains("Finished/h"));
         assert!(full[1].starts_with("  ") && full[1].ends_with("██"));
         assert!(full[2].starts_with("▁▁  ") && full[2].ends_with("██"));
         assert!(full[3].starts_with("24h ago") && full[3].ends_with("now"));
         day["limited"] = json!(true);
         let small = chart(&day, s, 36, true);
+        assert!(small[0].contains("Finished/h"));
         assert!(small[0].contains("▁·") && small[0].ends_with("·█"));
     }
 

@@ -463,7 +463,7 @@ mod tests {
             "11.8s",
             "1m 20s",
             "2m 11s",
-            "Starts/h",
+            "Finished/h",
             "peak 230",
             "1h waits (partial)",
             "locks 2m 06s",

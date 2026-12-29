@@ -38,7 +38,6 @@ fn parse(line: &[u8]) -> Result<Option<Job>, ()> {
 #[derive(Default)]
 struct Log {
     version: Option<Version>,
-    covered: bool,
     malformed: bool,
     omitted_through: Option<f64>,
     jobs: VecDeque<Job>,
@@ -48,18 +47,15 @@ impl Log {
     fn refresh(&mut self, path: &Path, since: f64) -> io::Result<()> {
         let (mut file, next) = open(path)?;
         if self.version.as_ref() == Some(&next) {
-            let before = self.jobs.len();
             self.jobs.retain(|j| j.end > since);
-            self.covered |= self.jobs.len() < before;
             return Ok(());
         }
         // Rotation and in-place rewrites can preserve the last complete row.
         // Rebuild only the changed log, streaming the bounded tail once.
-        self.covered = next.len <= TAIL;
         self.malformed = false;
         self.omitted_through = None;
         self.jobs.clear();
-        let mut skipping = !self.covered;
+        let mut skipping = next.len > TAIL;
         file.seek(SeekFrom::Start(next.len.saturating_sub(TAIL)))?;
         let mut remaining = next.len.min(TAIL);
         let mut reader = BufReader::with_capacity(64 * 1024, (&file).take(remaining));
@@ -82,7 +78,7 @@ impl Log {
                 continue;
             }
             match parse(&line) {
-                Ok(Some(job)) if job.end <= since => self.covered = true,
+                Ok(Some(job)) if job.end <= since => (),
                 Ok(Some(job)) => {
                     if self.jobs.len() == MAX_JOBS {
                         let end = self.jobs.pop_front().unwrap().end;
@@ -100,12 +96,11 @@ impl Log {
     }
 
     fn limited(&self, since: f64) -> bool {
-        // Once every evicted job is old, it also proves the scan reached
-        // the beginning of the window, even for a truncated log tail.
-        let covered = self
-            .omitted_through
-            .map_or(self.covered, |end| end <= since);
-        !covered || self.malformed || self.version.is_none()
+        // Appends can arrive out of completion order. No timestamp in a
+        // truncated tail can establish what was in the omitted prefix.
+        self.version.as_ref().is_none_or(|v| v.len > TAIL)
+            || self.malformed
+            || self.omitted_through.is_some_and(|end| end > since)
     }
 }
 
@@ -314,10 +309,12 @@ mod tests {
     }
 
     #[test]
-    fn truncated_prefix_is_partial_until_coverage_reaches_the_start() -> io::Result<()> {
+    fn truncated_prefix_remains_partial_even_after_visible_jobs_expire() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let paths = [dir.path().join("log")];
         let mut file = File::create(&paths[0])?;
+        // An in-window record can precede older completions in the file.
+        writeln!(file, "{}", row(89000, 99))?;
         file.seek(SeekFrom::Start(TAIL))?;
         writeln!(file)?;
         logs::record(&paths, &row(5000, 2));
@@ -326,8 +323,11 @@ mod tests {
         assert_eq!(day.summary["limited"], true);
         assert_eq!(day.summary["started"]["count"], 1);
         day.refresh(91400.);
-        assert_eq!(day.summary["limited"], false);
+        assert_eq!(day.summary["limited"], true);
         assert_eq!(day.summary["started"]["count"], 0);
+        logs::record(&paths, &row(100, 10));
+        day.refresh(91410.);
+        assert_eq!(day.summary["limited"], true);
         Ok(())
     }
 }
