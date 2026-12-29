@@ -45,10 +45,15 @@ check under the gate precedes that deadline. Once granted, the job keeps
 its full runtime and exit status. The deadline does not limit startup
 overhead or the time it takes to report the outcome.
 
-With `--max-wait`, devq retries a busy resource lock every 20 ms for the
-first 500 ms. It can then wait 60 ms between retries to reduce wakeups,
-which can delay detection of a released lock. The final 100 ms use the
-shorter interval. Without a deadline, devq blocks on the lock.
+With `--max-wait`, a job waiting for the machine lock can retry as soon
+as macOS reports an unlock. Another reader may still hold the lock, so
+the job must acquire it before proceeding. This also works with older
+devq releases that close the same lock file.
+
+Timed resource waits still retry every 20 ms for the first 500 ms and
+up to every 60 ms thereafter, even if notifications are unavailable.
+The final 100 ms use the shorter interval. Without a deadline, devq
+blocks on the lock.
 
 The submitting terminal reports lock scope or the reason for waiting,
 elapsed milliseconds and CPU and memory needs versus room on stderr.

@@ -120,14 +120,21 @@ fn wait_with_retry(
     file: &File,
     mode: i32,
     wait: super::Wait,
-    resource_since: Option<f64>,
+    resource: Option<(&str, f64)>,
 ) -> Result<()> {
     wait.check()?;
     if let Some(deadline) = wait.deadline {
+        // Arm before rechecking, so an unlock during setup cannot be missed.
+        // One shared holder can leave while others still own the machine.
+        let mut events = ReleaseEvents(match resource {
+            Some((commands::MACHINE, _)) => Watch::unlock(file).ok(),
+            _ => None,
+        });
         while !acquire(file, mode, false)? {
             let now = super::monotonic();
-            let elapsed = resource_since.map(|start| now - start);
-            pause(retry_delay(elapsed, (deadline - now).max(0.)))?;
+            let elapsed = resource.map(|(_, start)| now - start);
+            let delay = retry_delay(elapsed, (deadline - now).max(0.));
+            events.wait(delay, delay)?;
             wait.check()?;
         }
     } else {
@@ -272,7 +279,7 @@ impl<'a> Resources<'a> {
                     );
                     let start = super::monotonic();
                     let interval = trace(true);
-                    let result = wait_with_retry(&file, item.mode, wait, Some(start));
+                    let result = wait_with_retry(&file, item.mode, wait, Some((item.name, start)));
                     drop(interval);
                     let dt = ((super::monotonic() - start) * 1000.).round() as u64;
                     let total = details["exclusive_ms"].as_u64().unwrap_or_default();
@@ -397,6 +404,31 @@ mod tests {
         assert!(project.conflicts(project));
         assert!(!project.conflicts(scopes("dev-limit-worktree-000000000000aaab.lock")));
     }
+    #[test]
+    fn machine_unlock_wakes_on_each_reader_but_only_flock_grants_access() -> Result<()> {
+        let _guard = crate::child::TEST_PROCESS_FDS.read().unwrap();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(commands::MACHINE);
+        let reader = open_lock(&path, false)?;
+        let other = read_existing(&path)?;
+        let writer = read_existing(&path)?;
+        assert!(acquire(&reader, libc::LOCK_SH, false)?);
+        assert!(acquire(&other, libc::LOCK_SH, false)?);
+        let events = Watch::unlock(&writer)?;
+        assert!(!flock(&writer, false)?);
+        drop(reader);
+        assert!(events.wait(Duration::from_secs(1))?);
+        assert!(!flock(&writer, false)?);
+        drop(other);
+        assert!(events.wait(Duration::from_secs(1))?);
+        assert!(flock(&writer, false)?);
+        drop(events);
+        assert!(try_lock(&path)?.is_none());
+        drop(writer);
+        assert!(try_lock(&path)?.is_some());
+        Ok(())
+    }
+
     #[test]
     fn wake_is_only_a_hint_and_lock_ownership_survives_watcher_close() -> Result<()> {
         let _guard = crate::child::TEST_PROCESS_FDS.read().unwrap();
