@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
+mod conflicts;
 mod logs;
 mod recent;
 pub use recent::recent;

@@ -25,6 +25,12 @@ devq --max-wait 30s -- cargo test
 - `unstarted_reasons` 区分预检失败、中断、超时和其他未启动原因。创建子进程失败归入其他未启动原因。即使退出码相同，已运行但失败的任务仍计入已启动。实时窗口保留 `unstarted` 数量，另用 `unstarted_wait` 提供等待分位数。
 - `limited` 提示日志损坏或尾部记录覆盖不足。分组的 `partial` 表示归因不完整，例如存在早于 `wait_version: 1` 的旧记录。已有日报在下次按日刷新时加入新字段。
 
+用 `devq status --json` 查看两组等待中的 `pressure_by_reason`。各项以毫秒计，合计为 `pressure_ms`。`busy` 表示 CPU 达到繁忙阈值或温度达到危急级别，`cpu-wait` 表示 CPU 余量不足，`pressure` 表示温度严重偏高或缺少 CPU、温度读数，`slots` 表示没有可用名额或尚未轮到该任务。旧记录和无法确认的时间归入 `unknown`。单条计时记录中，`blocked` 统计各原因的拒绝次数，`blocked_ms` 累计每次拒绝后的实际等待时间，`blocked_sample` 保留每种原因最后一次被拒绝时的 CPU、温度和资源余量。
+
+两个时间窗口的 `lock_contention.top` 最多列出 8 对重叠时间最长的锁冲突。用 `holder_id` 和 `waiter_id` 查找本机计时记录里的 `lock_trace.id`，即可对照完整持锁时长 `held_ms` 和阻塞期间的重叠时长 `overlap_ms`。多个共享持锁者可能同时阻塞同一个独占请求，不能将重叠时长相加估算能节省的时间。
+
+只有双方都已结束、记录都在窗口内时才能匹配。持锁者仍在运行或记录缺失时，等待区间可能找不到对应记录（`unknown_spans`），也可能只有部分时间能解释（`partial_spans`）。每个任务最多保留最长的 16 个区间，记录资源标识和锁模式，不写入路径或进程号。`truncated_traces` 统计丢弃过区间的任务数，`untraced_wait_jobs` 统计有等锁耗时却未保留等待区间的任务数。
+
 ## 并发上限 {#worker-limits}
 
 直接运行 Cargo 构建和测试时，devq 会收紧 `-j`、`--jobs` 指定的正整数，保留特殊值和 `--` 后的参数。上级进程已提供 jobserver 时不再设置 `CARGO_BUILD_JOBS` 默认值。对于 Gradle、pytest-xdist、Make、Ninja、CMake 构建和 CTest，只收紧显式正整数，保留自动值和项目默认设置。脚本内部仍可能覆盖环境提示。
@@ -42,6 +48,8 @@ CPU、可用内存、温度和历史峰值共同影响启动决策。任务启�
 ## 配置与诊断 {#configure-and-diagnose}
 
 执行 `devq --show-policy` 查看配置和日志路径。先检查 `~/.config/devq/config.json` 中的 `workers`，旧值可能限制并发。[配置示例](../examples/history.json)。
+
+将 `adaptive.history.enabled` 设为 `false` 会关闭历史学习和 CPU、内存用量轨迹存储。实时调整和计时记录仍然可用，包括锁区间和等待原因。
 
 ## 离线回放 {#evaluate-policy-changes}
 

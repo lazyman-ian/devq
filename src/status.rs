@@ -111,6 +111,33 @@ fn wait_details(window: &V, buf: &mut String) {
         };
         *buf += &format!("\n  {group} waits{partial}   lock {}ms   pressure {}ms   memory {}ms (swap {}ms)   fairness {}ms",
             text(&parts["lock_ms"]), text(&parts["pressure_ms"]), text(&parts["memory_ms"]), text(&parts["swap_ms"]), text(&parts["fairness_ms"]));
+        let split = &parts["pressure_by_reason"];
+        if split.is_object() && parts["pressure_ms"].as_u64().unwrap_or_default() > 0 {
+            *buf += &format!("\n    pressure   busy {}ms   CPU room {}ms   thermal/sensors {}ms   slots {}ms   unknown {}ms",
+                split["busy"], split["cpu-wait"], split["pressure"], split["slots"], split["unknown"]);
+        }
+    }
+    let locks = &window["lock_contention"];
+    if locks["wait_spans"].as_u64().unwrap_or_default() > 0
+        || locks["untraced_wait_jobs"].as_u64().unwrap_or_default() > 0
+        || locks["truncated_traces"].as_u64().unwrap_or_default() > 0
+    {
+        *buf += &format!(
+            "\n  Lock waits   matched {} of {} intervals ({} partial)   untraced jobs {}   truncated traces {}",
+            locks["matched_spans"], locks["wait_spans"], locks["partial_spans"],
+            locks["untraced_wait_jobs"], locks["truncated_traces"]
+        );
+        if let Some(first) = locks["top"].as_array().and_then(|a| a.first()) {
+            *buf += &format!(
+                "\n    longest overlap   {}   {} #{} held {:.1}ms   waiter #{} overlapped {:.1}ms",
+                text(&first["scope"]),
+                text(&first["holder_tool"]),
+                first["holder_id"],
+                first["held_ms"].as_f64().unwrap_or_default(),
+                first["waiter_id"],
+                first["overlap_ms"].as_f64().unwrap_or_default()
+            );
+        }
     }
 }
 
@@ -570,6 +597,31 @@ mod tests {
         assert_eq!(report.matches("preflight 1").count(), 2);
         assert_eq!(report.matches("interrupted 2").count(), 2);
         assert_eq!(report.matches("timeout 3").count(), 2);
+    }
+
+    #[test]
+    fn show_reason_totals_and_longest_conflict_without_naming_missing_holders() {
+        let mut w = json!({"waits":{"started":{"pressure_ms":12,"pressure_by_reason":
+            {"busy":1,"cpu-wait":2,"pressure":3,"slots":4,"unknown":2}}},
+            "lock_contention":{"wait_spans":1,"matched_spans":1,"untraced_wait_jobs":2,
+                "partial_spans":1,"truncated_traces":3,
+                "top":[{"scope":"machine","holder_tool":"jest","holder_id":123,"waiter_id":456,
+                "held_ms":251.25,"overlap_ms":120.}] }});
+        let mut out = String::new();
+        wait_details(&w, &mut out);
+        assert!(
+            out.contains("busy 1ms   CPU room 2ms   thermal/sensors 3ms   slots 4ms   unknown 2ms")
+        );
+        assert!(out.contains("machine   jest #123 held 251.2ms   waiter #456 overlapped 120.0ms"));
+        assert!(out.contains("matched 1 of 1 intervals (1 partial)"));
+        w["lock_contention"]["top"] = json!([]);
+        w["lock_contention"]["wait_spans"] = json!(0);
+        w["lock_contention"]["matched_spans"] = json!(0);
+        out.clear();
+        wait_details(&w, &mut out);
+        assert!(out.contains("untraced jobs 2"));
+        assert!(out.contains("truncated traces 3"));
+        assert!(!out.contains("longest overlap"));
     }
 
     #[test]

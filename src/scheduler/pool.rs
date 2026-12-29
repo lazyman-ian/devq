@@ -120,8 +120,28 @@ fn record_wait(details: &mut V, entry: &waiters::Entry, required: usize, active:
         let empty = details["busy_empty_checks"].as_u64().unwrap_or_default();
         details["busy_empty_checks"] = json!(empty + 1);
     }
+    // Admission will overwrite the host fields. Retain the last rejected
+    // sample for each reason, including unknown headroom as null.
+    details["blocked_sample"][label] = json!({
+        "cpu_pct":details["cpu_pct"],"thermal":details["thermal"],"active":active,
+        "required_cores":required,"room_cores":details["room_cores"],
+        "request_mib":entry.mib,"room_mib":entry.memory_room
+    });
     let count = details["blocked"][label].as_u64().unwrap_or_default();
     details["blocked"][label] = json!(count + 1);
+}
+
+// A failed admission check can retry immediately without waiting for a release.
+fn record_blocked_ms(details: &mut V, reason: Reason, dt: u64) {
+    if reason == Reason::RecentSwapout {
+        let total = details["swap_ms"].as_u64().unwrap_or_default();
+        details["swap_ms"] = json!(total.saturating_add(dt));
+    }
+    if dt > 0 {
+        let label = json!(reason);
+        let entry = &mut details["blocked_ms"][label.as_str().unwrap()];
+        *entry = json!(entry.as_u64().unwrap_or_default().saturating_add(dt));
+    }
 }
 
 fn attempt(
@@ -360,7 +380,7 @@ pub(super) fn admit(
     job: &mut Request,
     mut previous: Option<Point>,
     resources: &mut locks::Resources,
-) -> Result<(Slot, Vec<File>)> {
+) -> Result<(Slot, Vec<locks::Held>)> {
     let paths = slot_paths(job.base, job.budget.limits.cores);
     let mut events: Option<ReleaseEvents> = None;
     let mut registration = waiters::Registration {
@@ -409,10 +429,7 @@ pub(super) fn admit(
         let delay = job.wait.bound(RECHECK - 0.25);
         let wake = watch.wait(delay, delay);
         let dt = elapsed_ms(job.details, field, start);
-        if reason == Reason::RecentSwapout {
-            let total = job.details["swap_ms"].as_u64().unwrap_or_default();
-            job.details["swap_ms"] = json!(total.saturating_add(dt));
-        }
+        record_blocked_ms(job.details, reason, dt);
         wake?;
     }
 }
@@ -420,6 +437,39 @@ pub(super) fn admit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_durations_keep_checks_and_swap_separate() {
+        let mut details = json!({"blocked":{"busy":3}});
+        record_blocked_ms(&mut details, Reason::Busy, 0);
+        assert!(details.get("blocked_ms").is_none());
+        for (reason, dt) in [
+            (Reason::Busy, 2),
+            (Reason::CpuWait, 3),
+            (Reason::Pressure, 4),
+            (Reason::Slots, 5),
+            (Reason::MemoryWait, 6),
+            (Reason::MemoryWarning, 7),
+            (Reason::MemoryCritical, 8),
+            (Reason::MemoryUnknown, 9),
+            (Reason::RecentSwapout, 10),
+            (Reason::Fairness, 11),
+            (Reason::Busy, 12),
+            (Reason::RecentSwapout, 13),
+        ] {
+            record_blocked_ms(&mut details, reason, dt);
+        }
+        assert_eq!(details["blocked"], json!({"busy":3}));
+        assert_eq!(details["swap_ms"], 23);
+        assert_eq!(
+            details["blocked_ms"],
+            json!({
+                "busy":14, "cpu-wait":3, "pressure":4, "slots":5,
+                "memory-wait":6, "memory-warning":7, "memory-critical":8,
+                "memory-unknown":9, "recent-swapout":23, "fairness":11
+            })
+        );
+    }
 
     fn claimed_job(base: &Path, start: f64) -> Result<Admission> {
         let owner = open_lock(&slot_paths(base, 1)[0], true)?;
@@ -441,6 +491,37 @@ mod tests {
                 workers: 3,
             },
         })
+    }
+
+    #[test]
+    fn queue_timeout_retains_the_last_blocked_interval() -> Result<()> {
+        let _guard = crate::child::TEST_PROCESS_FDS.read().unwrap();
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("queue");
+        let _owner = claimed_job(&base, monotonic())?;
+        let policy = json!({"cores":1,"pool_cores":1,"ram_mib":8192,"busy_at":85,"reduce_at":70});
+        let plan = json!({
+            "need":128,
+            "cfg":{"reserve_mib":512,"swap_burst_mib":128,"swap_hold_seconds":10}
+        });
+        let mut details = json!({});
+        let result = crate::scheduler::admit(
+            &base,
+            1,
+            &mut Resources::new(&base, &[]),
+            &policy,
+            &plan,
+            &mut details,
+            Wait::new(monotonic(), Some(400)),
+        );
+        assert!(result.is_err_and(|e| e.is::<QueueTimeout>()));
+        // The only core is reserved, regardless of the sampled host load.
+        let waits = &details["blocked_ms"];
+        let total = waits["busy"].as_u64().unwrap_or_default()
+            + waits["cpu-wait"].as_u64().unwrap_or_default();
+        assert!(total > 0);
+        assert_eq!(details["pressure_ms"], total);
+        Ok(())
     }
 
     #[test]

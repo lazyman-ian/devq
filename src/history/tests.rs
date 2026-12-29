@@ -805,7 +805,7 @@ fn wait_windows_share_accounting_without_changing_legacy_fields() -> Result<()> 
         assert_eq!(
             window["waits"]["started"],
             json!({"lock_ms":11,"gate_ms":7,
-            "sample_ms":13,"pressure_ms":19,"memory_ms":33,"swap_ms":22,
+            "sample_ms":13,"pressure_ms":19,"pressure_by_reason":{"busy":0,"cpu-wait":0,"pressure":0,"slots":0,"unknown":19},"memory_ms":33,"swap_ms":22,
             "fairness_ms":10,"unattributed_ms":7,"partial":false})
         );
         assert_eq!(window["waits"]["unstarted"]["memory_ms"], 200);

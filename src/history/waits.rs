@@ -10,11 +10,13 @@ enum Lane {
     Heavy,
 }
 
-// Skip traces and unrelated forecast fields in the live view. A null run is
+// Skip usage samples and unrelated forecast fields. A null run is
 // an unstarted job, whereas a missing field is an incomplete record.
 #[derive(Deserialize)]
 pub(super) struct Timing {
     lane: Lane,
+    tool: Option<String>,
+    lock_trace: Option<crate::scheduler::contention::Trace>,
     queued_at: f64,
     finished_at: Option<f64>,
     wait_ms: u64,
@@ -25,6 +27,8 @@ pub(super) struct Timing {
     gate_ms: Option<u64>,
     sample_ms: Option<u64>,
     pressure_ms: Option<u64>,
+    #[serde(default)]
+    blocked_ms: Value,
     memory_ms: Option<u64>,
     swap_ms: Option<u64>,
     fairness_ms: Option<u64>,
@@ -38,11 +42,50 @@ pub(super) struct Timing {
 }
 
 #[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct PressureByReason {
+    busy: u64,
+    cpu_wait: u64,
+    pressure: u64,
+    slots: u64,
+    unknown: u64,
+}
+
+impl PressureByReason {
+    fn add(&mut self, counted: u64, row: &Timing) {
+        // blocked_ms also includes memory and fairness waits. Only these
+        // four reasons contribute to pressure_ms. Never infer time from counts.
+        let parts = [
+            ("busy", &mut self.busy),
+            ("cpu-wait", &mut self.cpu_wait),
+            ("pressure", &mut self.pressure),
+            ("slots", &mut self.slots),
+        ]
+        .map(|(key, total)| (row.blocked_ms[key].as_u64().unwrap_or_default(), total));
+        let known: u128 = parts.iter().map(|(ms, _)| u128::from(*ms)).sum();
+        let recorded = row.pressure_ms.unwrap_or_default();
+        let mut unknown = counted;
+        if known <= u128::from(recorded) {
+            // Independent rounding can clip the pressure budget. Keep the
+            // minimum certain time for each reason, regardless of ordering.
+            let clipped = recorded - counted;
+            for (ms, total) in parts {
+                let certain = ms.saturating_sub(clipped);
+                *total = total.saturating_add(certain);
+                unknown -= certain;
+            }
+        }
+        self.unknown = self.unknown.saturating_add(unknown);
+    }
+}
+
+#[derive(Default, Serialize)]
 struct Breakdown {
     lock_ms: u64,
     gate_ms: u64,
     sample_ms: u64,
     pressure_ms: u64,
+    pressure_by_reason: PressureByReason,
     memory_ms: u64,
     swap_ms: u64,
     fairness_ms: u64,
@@ -67,7 +110,8 @@ impl Breakdown {
         take(&mut self.lock_ms, r.exclusive_ms);
         take(&mut self.gate_ms, r.gate_ms);
         take(&mut self.sample_ms, r.sample_ms);
-        take(&mut self.pressure_ms, r.pressure_ms);
+        let pressure = take(&mut self.pressure_ms, r.pressure_ms);
+        self.pressure_by_reason.add(pressure, r);
         let memory = take(&mut self.memory_ms, r.memory_ms);
         take(&mut self.fairness_ms, r.fairness_ms);
         // Swap is part of memory time, not an additional wait.
@@ -89,6 +133,8 @@ struct Reasons {
 #[derive(Default)]
 pub(super) struct Counts {
     now: f64,
+    conflicts: super::conflicts::Conflicts,
+    untraced_wait_jobs: usize,
     hourly: bool,
     started: Vec<u64>,
     after_locks: Vec<u64>,
@@ -186,6 +232,22 @@ impl Counts {
                 self.reasons.other += 1;
             }
         }
+        if r.exclusive_ms.unwrap_or_default() > 0
+            && !r
+                .lock_trace
+                .as_ref()
+                .is_some_and(|t| t.spans.iter().any(|s| s.waiting))
+        {
+            self.untraced_wait_jobs += 1;
+        }
+        if let Some(trace) = r.lock_trace {
+            self.conflicts.add(
+                trace,
+                r.tool.as_deref().unwrap_or("other"),
+                r.queued_at,
+                end,
+            );
+        }
         Observation::Counted
     }
 
@@ -212,7 +274,82 @@ impl Counts {
         view["started"] = summary(self.started);
         view["unstarted_reasons"] = json!(self.reasons);
         view["waits"] = json!({"started":self.ran,"unstarted":self.left});
+        view["lock_contention"] = self.conflicts.finish();
+        view["lock_contention"]["untraced_wait_jobs"] = json!(self.untraced_wait_jobs);
         view["limited"] = json!(self.limited);
         view
+    }
+}
+
+#[test]
+fn pressure_split_only_accounts_for_counted_pressure_in_both_windows() {
+    for mut counts in [Counts::hourly(100.), Counts::daily(100.)] {
+        for row in [
+            json!({"lane":"pool","queued_at":90,"wait_version":1,"run_ms":1,
+                "wait_ms":23,"pressure_ms":15,"memory_ms":6,"swap_ms":4,"fairness_ms":2,
+                "blocked_ms":{"busy":1,"cpu-wait":2,"pressure":3,"slots":4,"future":5,
+                    "memory-wait":2,"recent-swapout":4,"fairness":2}}),
+            json!({"lane":"pool","queued_at":90,"run_ms":1,
+                "wait_ms":7,"pressure_ms":7,"blocked":{"busy":3}}),
+            json!({"lane":"pool","queued_at":90,"wait_version":1,"run_ms":null,
+                "wait_ms":9,"pressure_ms":9,"blocked_ms":{"slots":5,"busy":"bad"}}),
+            json!({"lane":"pool","queued_at":90,"wait_version":1,"run_ms":null,
+                "wait_ms":8,"exclusive_ms":3,"pressure_ms":8,"blocked_ms":{"busy":4,"slots":4}}),
+        ] {
+            counts.observe(Some(serde_json::from_value(row).unwrap()));
+        }
+        let waits = &counts.finish()["waits"];
+        assert_eq!(waits["started"]["pressure_ms"], 22);
+        assert_eq!(waits["started"]["swap_ms"], 4);
+        assert_eq!(
+            waits["started"]["pressure_by_reason"],
+            json!({"busy":1,"cpu-wait":2,"pressure":3,"slots":4,"unknown":12})
+        );
+        assert_eq!(waits["unstarted"]["pressure_ms"], 14);
+        assert_eq!(
+            waits["unstarted"]["pressure_by_reason"],
+            json!({"busy":1,"cpu-wait":0,"pressure":0,"slots":6,"unknown":7})
+        );
+    }
+}
+
+#[test]
+fn rounding_preserves_known_time_but_inconsistent_splits_stay_unknown() {
+    let mut counts = Counts::daily(100.);
+    for busy in [24950, 24951] {
+        let row = json!({"lane":"pool","queued_at":10,"wait_version":1,"run_ms":1,
+            "wait_ms":25000,"sample_ms":51,"pressure_ms":24950,"blocked_ms":{"busy":busy}});
+        counts.observe(Some(serde_json::from_value(row).unwrap()));
+    }
+    let group = &counts.finish()["waits"]["started"];
+    assert_eq!(group["partial"], true);
+    assert_eq!(group["pressure_ms"], 49898);
+    assert_eq!(group["pressure_by_reason"]["busy"], 24949);
+    assert_eq!(group["pressure_by_reason"]["unknown"], 24949);
+}
+
+#[test]
+fn match_across_logs_and_report_unknown_owners_separately() {
+    for mut counts in [Counts::hourly(100.), Counts::daily(100.)] {
+        for (id, waiting) in [(3, true), (4, false)] {
+            let span = json!({"key":7,"scope":"machine","shared":false,"waiting":waiting,
+                "start_us":2000,"end_us":8000});
+            let row = json!({"lane":"pool","tool":"jest","queued_at":91.,"finished_at":92.,
+                "wait_ms":6,"run_ms":if waiting {None} else {Some(10)},
+                "lock_trace":{"id":id,"truncated":false,"spans":[span]}});
+            counts.observe(serde_json::from_value(row).ok());
+        }
+        let legacy = json!({"lane":"pool","queued_at":90,"run_ms":1,"exclusive_ms":5,"wait_ms":5});
+        counts.observe(serde_json::from_value(legacy).ok());
+        let clipped = json!({"lane":"pool","queued_at":90,"run_ms":1,"exclusive_ms":1,"wait_ms":5,
+            "lock_trace":{"id":5,"truncated":true,"spans":[{"key":8,"scope":"machine",
+                "shared":false,"waiting":false,"start_us":0,"end_us":2000}]}});
+        counts.observe(Some(serde_json::from_value(clipped).unwrap()));
+        let v = &counts.finish()["lock_contention"];
+        assert_eq!(v["untraced_wait_jobs"], 2);
+        assert_eq!(v["truncated_traces"], 1);
+        assert_eq!(v["matched_spans"], 1);
+        assert_eq!(v["top"][0]["holder_id"], 4);
+        assert_eq!(v["top"][0]["waiter_id"], 3);
     }
 }

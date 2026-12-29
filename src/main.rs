@@ -386,6 +386,8 @@ impl Job {
         if let Some(ms) = max_wait_ms {
             details["max_wait_ms"] = json!(ms);
         }
+        let names = std::mem::take(&mut self.locks);
+        let mut resources = scheduler::Resources::new(base, &names);
         let mut slot = None;
         let mut started = None;
         let result = (|| -> Result<i32> {
@@ -396,7 +398,7 @@ impl Job {
             let admitted = scheduler::admit(
                 base,
                 self.workers,
-                &self.locks,
+                &mut resources,
                 &policy.adaptive,
                 &self.plan,
                 &mut details,
@@ -420,6 +422,7 @@ impl Job {
         })();
         let ended = monotonic();
         let finished_at = wall();
+        resources.recorder.finish(&mut details);
         let signal = child::received();
         let code = if let Some(sig) = signal {
             if started.is_none() {
@@ -714,6 +717,50 @@ mod tests {
                 assert_eq!(response, json!({}));
             }
         }
+        Ok(())
+    }
+
+    // Job::run installs process signal handlers and writes to HOME.
+    // Exercise the whole timeout path in a child with both locations isolated.
+    #[test]
+    fn timed_out_job_keeps_its_lock_wait_trace() -> Result<()> {
+        const CHILD: &str = "DEVQ_TEST_LOCK_TRACE";
+        if env::var_os(CHILD).is_none() {
+            let _guard = child::TEST_PROCESS_FDS.write().unwrap();
+            let dir = tempfile::tempdir()?;
+            let status = std::process::Command::new(env::current_exe()?)
+                .args(["--exact", "tests::timed_out_job_keeps_its_lock_wait_trace"])
+                .env(CHILD, "1")
+                .env("HOME", dir.path())
+                .status()
+                .expect("start isolated timeout test");
+            assert!(status.success());
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("queue");
+        let _held = scheduler::try_lock(&base.with_file_name(commands::MACHINE))?.unwrap();
+        let policy = Policy::parse(json!({}))?;
+        let args = ["/usr/bin/true".to_owned()];
+        let job = Job::classify(
+            &policy,
+            &base,
+            &args,
+            "other".into(),
+            Some("--exclusive"),
+            true,
+            &plugins::Registry::default(),
+        )?;
+        assert_eq!(
+            job.run(&policy, &base, &args, HashMap::new(), Some(100))?,
+            124
+        );
+        let log = fs::read_to_string(&history::log_paths(&base)[0])?;
+        let row: V = serde_json::from_str(log.trim())?;
+        let span = &row["lock_trace"]["spans"][0];
+        assert_eq!(span["waiting"], true);
+        assert_eq!(span["scope"], "machine");
+        assert_eq!(row["queue_timeout"], true);
         Ok(())
     }
 

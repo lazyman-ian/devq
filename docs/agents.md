@@ -15,7 +15,7 @@ for one JSON object per refresh. Check `pool.busy` and `waiting.count` first.
 If a job is waiting, `waiting.jobs[0]` gives the oldest job’s reason and
 the resources it needs. Treat a null reading as unknown.
 
-With the development build, set `DEVQ_OUTPUT=agent` in the agent’s environment
+With devq 2.4 or later, set `DEVQ_OUTPUT=agent` in the agent’s environment
 to select JSON reports by default. This also silences routine queue and
 admission messages when running a command. Keep stderr for wait diagnostics
 and errors. The hook works independently of this setting.

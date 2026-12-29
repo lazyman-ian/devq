@@ -7,7 +7,7 @@
 用 `devq status --json` 读取一次快照，或用 `devq status --watch --json` 在每次刷新时读取一行 JSON。
 先看运行数 `pool.busy` 和等待数 `waiting.count`。有任务等待时，`waiting.jobs[0]` 会列出队首任务的等待原因和资源需求。读数为 `null` 表示暂时未知。
 
-使用开发版时，可在编程助手的环境里设置 `DEVQ_OUTPUT=agent`，让报告默认输出 JSON。
+从 devq 2.4 起，可在编程助手的环境里设置 `DEVQ_OUTPUT=agent`，让报告默认输出 JSON。
 运行命令时，devq 会省略常规的排队和获准启动提示。请保留标准错误流，以便读取等待原因和错误。钩子的行为不受该设置影响。
 
 ## Claude Code 和 Codex

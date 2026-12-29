@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.4.0 — 2026-12-29
+
+- Use `devq status` to see which completed jobs held a resource lock while
+  another job waited. The hourly and daily summaries flag missing or partial
+  matches. A holder can appear only after its timing record is available.
+- Check `devq status --json` for `lock_contention` and `pressure_by_reason`.
+  Pressure time is split by host load, CPU headroom, thermal or sensor
+  limits, slot availability and unknown causes. Local timing records keep
+  wait diagnostics even when history learning is off.
+- Wide terminals show CPU and memory reservations as bars. Use
+  `devq why --json -- cargo test` to preview a decision or set
+  `DEVQ_OUTPUT=agent` for JSON reports and fewer routine messages.
+
+The 2.x queue and lock formats stay compatible. Scheduling defaults are
+unchanged. See the [scheduling guide](https://github.com/lazyman-ian/devq/blob/v2.4.0/docs/scheduling.md#read-wait-totals)
+for how to interpret overlapping waits.
+
 ## 2.3.0 — 2026-12-28
 
 - Preview Codex and Claude Code hooks with `devq init --dry-run`. Run
