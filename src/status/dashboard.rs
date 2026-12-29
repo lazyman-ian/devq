@@ -8,6 +8,30 @@ pub(super) struct Trends {
     points: VecDeque<[Option<f64>; 3]>,
 }
 
+// Some terminals give box drawing and block elements two cells. Map each
+// glyph to one ASCII cell without changing the layout or ANSI palette.
+pub(super) fn ascii(frame: &str) -> String {
+    frame
+        .chars()
+        .map(|c| match c {
+            '●' => '*',
+            '·' => '.',
+            '─' | '—' => '-',
+            '▁' => '_',
+            '▂' => ':',
+            '▃' => '=',
+            '▄' => '+',
+            '▅' => '*',
+            '▆' => '#',
+            '▇' => '%',
+            '█' => '@',
+            '▉'..='▏' => '|',
+            _ if c.is_ascii() => c,
+            _ => '?',
+        })
+        .collect()
+}
+
 // Only our SGR escapes and single-cell glyphs occur in these rows. Clip before
 // the terminal can wrap, without splitting a style sequence or leaking a color.
 fn cells(row: &str) -> impl Iterator<Item = (usize, char)> + '_ {
@@ -306,7 +330,7 @@ impl Trends {
             }
         );
         if width >= 65 {
-            header += &format!("    ≤{} workers", text(&v["workers"]));
+            header += &format!("    max {} workers", text(&v["workers"]));
         }
         let mut blocks = vec![vec![pair(&header, &clock, width)]];
         if let Some(head) = waiting["jobs"].get(0) {
@@ -407,7 +431,7 @@ mod tests {
         for item in [
             "2 active",
             "1 waiting",
-            "≤15 workers",
+            "max 15 workers",
             "1m 05s",
             "CPU budget",
             "3 / ? cores",
@@ -436,6 +460,18 @@ mod tests {
         }
         assert!(!frame.contains("123456789") && !frame.contains("2001-01-02"));
         assert!(frame.find("CPU budget") < frame.find("Reservations"));
+    }
+
+    #[test]
+    fn ascii_fallback_preserves_layout_and_styles() {
+        let frame = Trends::default().render(&snapshot(), Style::default(), (80, 24), true);
+        let plain = ascii(&frame);
+        assert!(plain.is_ascii() && plain.contains("* LIVE") && plain.contains("max 15 workers"));
+        assert_eq!(plain.len(), frame.chars().count());
+        assert_eq!(
+            ascii("\x1b[32m▁▂▃▄▅▆▇█\x1b[0m ▏—◇"),
+            "\x1b[32m_:=+*#%@\x1b[0m |-?"
+        );
     }
 
     #[test]

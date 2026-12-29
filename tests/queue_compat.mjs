@@ -55,7 +55,6 @@ test('interactive status samples live pressure and restores the terminal on q an
   const cli = join(q.root, 'devq')
   symlinkSync(devq, cli)
   const redirected = q.terminal(['/bin/sh', '-c', 'exec "$@" </dev/null', 'sh', cli, 'status'])
-  redirected.child.stdin.end()
   const report = await redirected.finish(0, 5000)
   assert.match(report, /active/)
   assert.doesNotMatch(report, /\x1b\[\?1049h/)
@@ -63,7 +62,7 @@ test('interactive status samples live pressure and restores the terminal on q an
     q.sensor(20)
     const term = q.terminal([
       '/bin/sh', '-c', 'stty rows 24 cols 80; "$@" && stty -a', 'sh', cli, ...args,
-    ], { NO_COLOR: '1' })
+    ], { NO_COLOR: '1', DEVQ_ASCII: args.length ? '0' : '1' })
     const see = async text => {
       await until(() => term.out.includes(text) || !term.running(), 'missing ' + text, 8000)
       assert.ok(term.out.includes(text), term.err || term.out)
@@ -74,13 +73,13 @@ test('interactive status samples live pressure and restores the terminal on q an
       q.sensor(95, { memory: 'critical' })
       await see('critical')
     }
-    term.child.stdin.write(args.length ? 'q' : '\x03')
+    term.send(args.length ? 'q' : '\x03')
     await see('\x1b[?1049l')
-    term.child.stdin.end()
     const out = await term.finish(0, 5000)
     assert.match(out, /devq/)
     assert.match(out, /active/)
     assert.match(out, /waiting/)
+    if (!args.length) assert.match(out, /\* LIVE/)
     assert.doesNotMatch(out, /\x1b\[[0-9;]*[1-9][0-9;]*m/)
     assert.match(out, /\x1b\[\?25l[\s\S]*\x1b\[\?25h/)
     assert.match(out, /\sicanon\s/)
@@ -102,7 +101,6 @@ test('detached status cannot take over an inherited terminal', async t => {
       console.log(flags.length ? 'stream' : 'snapshot', result.error?.code ?? result.status)
     }
   `, cli], { NO_COLOR: '1' })
-  term.child.stdin.end()
   const out = await term.finish(0, 10000)
   assert.match(out, /snapshot 0/)
   assert.match(out, /stream ETIMEDOUT/)

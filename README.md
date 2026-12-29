@@ -172,6 +172,8 @@ Redirecting input or output, setting `TERM=dumb` or requesting JSON gives
 one report unless you add `--watch`. The flags `--once` and `--watch` are mutually exclusive.
 Piped output and `TERM=dumb` use plain text by default. Terminal colors follow
 your ANSI palette. Set `NO_COLOR=1` or `CLICOLOR=0` to disable color.
+If your terminal displays line or block characters at double width, run
+`DEVQ_ASCII=1 devq status` for single-column ASCII charts.
 
 Scripts can read the queue with `devq status --json` and preview a decision
 with `devq --explain -- cargo test`. Version 2.4 also accepts

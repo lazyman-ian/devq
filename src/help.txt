@@ -32,6 +32,7 @@ Status
   Press q or Ctrl-C to quit. Pipes, TERM=dumb and JSON default to one report.
   --once              Print one detailed status report and exit.
   --watch             Keep refreshing even with redirected input/output or JSON.
+  DEVQ_ASCII=1        Use ASCII charts if terminal symbols appear double-width.
 
 Options
   --json              Print JSON. Use status --watch --json for JSON lines.

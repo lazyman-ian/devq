@@ -412,6 +412,7 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
         .then(Terminal::enter)
         .transpose()?;
     let mut trends = dashboard::Trends::default();
+    let ascii = std::env::var("DEVQ_ASCII").as_deref() == Ok("1");
     let mut last = None;
     let (mut deadline, mut review) = (0., V::Null);
     let mut recent = V::Null;
@@ -446,6 +447,11 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
         let mut stdout = io::stdout().lock();
         if let Some(screen) = &terminal {
             let frame = trends.render(&v, style, style.size(), screen.keys());
+            let frame = if ascii {
+                dashboard::ascii(&frame)
+            } else {
+                frame
+            };
             write!(stdout, "\x1b[H{frame}\x1b[J")?;
         } else if json {
             writeln!(stdout, "{v}")?;

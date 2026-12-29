@@ -117,6 +117,7 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 
 重定向标准输入或输出、设置 `TERM=dumb` 或请求 JSON 时，默认只输出一次。要持续刷新可加 `--watch`，它与 `--once` 不能同时使用。
 通过管道输出或设置 `TERM=dumb` 时默认使用纯文本。颜色沿用终端的 ANSI 配色。设置 `NO_COLOR=1` 或 `CLICOLOR=0` 可关闭颜色。
+如果终端把线条或方块显示为双宽字符，可用 `DEVQ_ASCII=1 devq status` 切换为单列宽的 ASCII 图表。
 
 脚本可用 `devq status --json` 查看队列，或用 `devq --explain -- cargo test` 预览调度决策。2.4 还支持等价写法 `devq why --json -- cargo test`。
 在编程助手的环境中设置 `DEVQ_OUTPUT=agent`，`devq`、`status`、`why`、`plugins`、`doctor` 和 `init` 就会默认输出 JSON。

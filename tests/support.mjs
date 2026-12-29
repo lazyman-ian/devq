@@ -134,10 +134,21 @@ export function queue(t, { config = { workers: 3 }, stubPath = false } = {}) {
     return start(t, [...options, '--', ...args], { cwd, env }, children)
   }
   function terminal(args, extra = {}) {
-    // BSD script needs a real pipe, not Node's socket pair, for interactive input.
-    return start(t, ['-c', 'cat | /usr/bin/script -q /dev/null "$@"', 'sh', ...args], {
-      program: '/bin/sh', stdin: 'pipe', cwd: root, env: { ...env, TERM: 'xterm-256color', ...extra },
+    // BSD script needs an anonymous pipe, not Node's socket pair. Own the
+    // relay separately so an early exit never waits for input from the test.
+    const term = start(t, ['-c', `
+      exec 3< <(exec cat)
+      relay=$!
+      /usr/bin/script -q /dev/null "$@" <&3
+      result=$?
+      kill "$relay" 2>/dev/null
+      wait "$relay" 2>/dev/null
+      exit "$result"
+    `, 'bash', ...args], {
+      program: '/bin/bash', stdin: 'pipe', cwd: root, env: { ...env, TERM: 'xterm-256color', ...extra },
     }, children)
+    term.send = key => term.child.stdin.write(key)
+    return term
   }
   function runs(args, changes, count = 3) {
     const { kind } = explain(args)
