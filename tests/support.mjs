@@ -54,8 +54,8 @@ export async function until(predicate, message, timeout = 3000, interval = 10) {
   }
 }
 
-export function start(t, args, options, children) {
-  const child = spawn(devq, args, { ...options, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+export function start(t, args, { program = devq, stdin = 'ignore', ...options }, children) {
+  const child = spawn(program, args, { ...options, detached: true, stdio: [stdin, 'pipe', 'pipe'] })
   // A failed signal-forwarding test can leave a descendant holding the pipes
   // after the immediate child exits. Keep the group until both streams close.
   let running = true
@@ -133,6 +133,12 @@ export function queue(t, { config = { workers: 3 }, stubPath = false } = {}) {
   function launch(args, { cwd = root, mode, options = mode ? [mode] : [] } = {}) {
     return start(t, [...options, '--', ...args], { cwd, env }, children)
   }
+  function terminal(args, extra = {}) {
+    // BSD script needs a real pipe, not Node's socket pair, for interactive input.
+    return start(t, ['-c', 'cat | /usr/bin/script -q /dev/null "$@"', 'sh', ...args], {
+      program: '/bin/sh', stdin: 'pipe', cwd: root, env: { ...env, TERM: 'xterm-256color', ...extra },
+    }, children)
+  }
   function runs(args, changes, count = 3) {
     const { kind } = explain(args)
     const payload = JSON.stringify(['usage-v1', root, kind, args])
@@ -180,7 +186,7 @@ export function queue(t, { config = { workers: 3 }, stubPath = false } = {}) {
     return release
   }
   return {
-    root, home, env, log, host, config: policy, inspect, sensor, explain, launch, runs, worktree, hold,
+    root, home, env, log, host, config: policy, inspect, sensor, explain, launch, terminal, runs, worktree, hold,
     status: () => inspect(['--status', '--json']),
     records: () => readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)),
     ready: path => until(() => existsSync(path), 'fixture never started: ' + path, 7000),

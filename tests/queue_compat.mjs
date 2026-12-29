@@ -6,7 +6,7 @@ import { cpus } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { devq, invoke, queue, touch, writeJson } from './support.mjs'
+import { devq, invoke, queue, touch, until, writeJson } from './support.mjs'
 
 const exclusive = { mode: '--exclusive' }
 const machine = 'dev-limit-shared.lock'
@@ -33,19 +33,59 @@ test('terminal colors use the ANSI palette and never decorate machine reports', 
     ], { cwd: q.root, env, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 5000 })
       .replace(/^\^D\x08\x08/, '')
   }
-  const status = terminal(['status'])
+  const status = terminal(['status', '--once'])
   assert.match(status, /\x1b\[1;36mdevq/)
   assert.match(status, /\x1b\[32m0 active/)
   assert.match(status, /\x1b\[33mserious/)
   assert.match(status, /\x1b\[31mcritical/)
   assert.match(status, /░{12}/)
-  assert.doesNotMatch(terminal(['status'], {}, 48), /[█░]/)
-  for (const extra of [{ NO_COLOR: '1' }, { CLICOLOR: '0' }, { TERM: 'dumb' }]) {
-    assert.doesNotMatch(terminal(['status'], extra), /\x1b/)
+  assert.doesNotMatch(terminal(['status', '--once'], {}, 48), /[█░]/)
+  for (const extra of [{ NO_COLOR: '1' }, { CLICOLOR: '0' }]) {
+    assert.doesNotMatch(terminal(['status', '--once'], extra), /\x1b/)
   }
+  assert.doesNotMatch(terminal(['status'], { TERM: 'dumb' }), /\x1b/)
   assert.doesNotMatch(invoke(['status'], { program: cli, cwd: q.root, env: q.env }), /[\x1b█░]/)
   assert.equal(JSON.parse(terminal(['status', '--json'])).memory, 'critical')
+  assert.equal(JSON.parse(terminal(['status'], { DEVQ_OUTPUT: 'agent' })).memory, 'critical')
   assert.equal(JSON.parse(terminal(['why', '--', 'cargo', 'test'], { DEVQ_OUTPUT: 'agent' })).lane, 'pool')
+})
+
+test('interactive status samples live pressure and restores the terminal on q and Ctrl-C', async t => {
+  const q = queue(t)
+  const cli = join(q.root, 'devq')
+  symlinkSync(devq, cli)
+  const redirected = q.terminal(['/bin/sh', '-c', 'exec "$@" </dev/null', 'sh', cli, 'status'])
+  redirected.child.stdin.end()
+  const report = await redirected.finish(0, 5000)
+  assert.match(report, /active/)
+  assert.doesNotMatch(report, /\x1b\[\?1049h/)
+  for (const args of [['status'], []]) {
+    q.sensor(20)
+    const term = q.terminal([
+      '/bin/sh', '-c', 'stty rows 24 cols 80; "$@" && stty -a', 'sh', cli, ...args,
+    ], { NO_COLOR: '1' })
+    const see = async text => {
+      await until(() => term.out.includes(text) || !term.running(), 'missing ' + text, 8000)
+      assert.ok(term.out.includes(text), term.err || term.out)
+    }
+    await see('normal')
+    assert.match(term.out, /\x1b\[\?1049h/)
+    if (args.length) {
+      q.sensor(95, { memory: 'critical' })
+      await see('critical')
+    }
+    term.child.stdin.write(args.length ? 'q' : '\x03')
+    await see('\x1b[?1049l')
+    term.child.stdin.end()
+    const out = await term.finish(0, 5000)
+    assert.match(out, /devq/)
+    assert.match(out, /active/)
+    assert.match(out, /waiting/)
+    assert.doesNotMatch(out, /\x1b\[[0-9;]*[1-9][0-9;]*m/)
+    assert.match(out, /\x1b\[\?25l[\s\S]*\x1b\[\?25h/)
+    assert.match(out, /\sicanon\s/)
+    assert.match(out, /\secho\s/)
+  }
 })
 
 test('exclusive honors CPU history for the same command', async t => {

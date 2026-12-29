@@ -1,0 +1,546 @@
+//! One foreground session. Trends are bounded, and never written to disk.
+use super::{coverage, duration, locks, pressure, text, wait_reason, Style, V};
+use std::collections::VecDeque;
+
+const SAMPLES: usize = 60;
+#[derive(Default)]
+pub(super) struct Trends {
+    points: VecDeque<[Option<f64>; 3]>,
+}
+
+// Only our SGR escapes and single-cell glyphs occur in these rows. Clip before
+// the terminal can wrap, without splitting a style sequence or leaking a color.
+fn cells(row: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut sgr = false;
+    row.char_indices().filter(move |&(_, ch)| {
+        if sgr {
+            sgr = ch != 'm';
+            false
+        } else {
+            sgr = ch == '\x1b';
+            !sgr
+        }
+    })
+}
+
+fn fit(row: &str, width: usize) -> String {
+    match cells(row).nth(width) {
+        Some((i, _)) => {
+            let reset = if row[..i].contains('\x1b') {
+                "\x1b[0m"
+            } else {
+                ""
+            };
+            format!("{}{reset}", &row[..i])
+        }
+        None => row.into(),
+    }
+}
+
+fn pair(left: &str, right: &str, width: usize) -> String {
+    let used = cells(left).count() + cells(right).count();
+    if used + 2 > width {
+        left.into()
+    } else {
+        format!("{left}{}{right}", " ".repeat(width - used))
+    }
+}
+
+fn section(s: Style, label: &str, note: &str, width: usize) -> String {
+    let title = s.title(label);
+    let room = width.saturating_sub(label.chars().count() + 1);
+    let note = if note.is_empty() || note.len() + 4 > room {
+        String::new()
+    } else {
+        format!("  {note}")
+    };
+    format!("{title} {}{note}", s.muted(&"─".repeat(room - note.len())))
+}
+
+fn memory(value: &V) -> String {
+    match value.as_u64() {
+        None => "?".into(),
+        Some(n) if n < 1024 => format!("{n} MiB"),
+        Some(n) if n % 1024 == 0 => format!("{} GiB", n / 1024),
+        Some(n) => format!("{:.1} GiB", n as f64 / 1024.),
+    }
+}
+
+// Eighth-cell precision keeps small, non-zero claims visible on large hosts.
+fn bar(style: Style, used: &V, total: &V, width: usize) -> String {
+    let (Some(n), Some(d)) = (used.as_f64(), total.as_f64().filter(|&d| d > 0.)) else {
+        return style.muted(&"·".repeat(width));
+    };
+    let units = (n / d * (8 * width) as f64).ceil() as usize;
+    let mut fill = "█".repeat((units / 8).min(width));
+    let mut count = fill.chars().count();
+    if count < width && !units.is_multiple_of(8) {
+        fill.push([' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'][units % 8]);
+        count += 1;
+    }
+    format!(
+        "{}{}",
+        style.title(&fill),
+        style.muted(&"─".repeat(width - count))
+    )
+}
+
+fn resources(v: &V, s: Style, width: usize) -> Vec<Vec<String>> {
+    let p = &v["pool"];
+    let wide = width >= 72;
+    let left = if wide { width * 3 / 5 } else { width };
+    let right = if wide { width - left - 4 } else { width };
+    let meter = |name: &str, used: &V, total: &V, value: String| {
+        let n = left.saturating_sub(7 + 21);
+        let line = if n >= 6 {
+            format!("{name}  {}", bar(s, used, total, n))
+        } else {
+            name.into()
+        };
+        pair(&line, &value, left)
+    };
+    let (admission, machine) = locks(v, s);
+    let pool = [
+        section(s, "Reservations", "", left),
+        meter(
+            "CPU",
+            &p["reserved_cores"],
+            &p["cores"],
+            format!(
+                "{} / {} cores",
+                text(&p["reserved_cores"]),
+                text(&p["cores"])
+            ),
+        ),
+        meter(
+            "RAM",
+            &v["reserved_mib"],
+            &p["ram_mib"],
+            format!("{} / {}", memory(&v["reserved_mib"]), memory(&p["ram_mib"])),
+        ),
+        pair("RAM room", &memory(&v["room_mib"]), left),
+    ];
+    let level = |key: &str| pressure(s, v[key].as_str().unwrap_or("?"));
+    let swap = v["swapout_mib_s"]
+        .as_f64()
+        .map_or_else(|| "?".into(), |n| format!("{n} MiB/s"));
+    let host = [
+        section(s, "Host", "", right),
+        pair("Thermal", &level("thermal"), right),
+        pair(
+            "Memory",
+            &level(if v["memory"].is_null() {
+                "memory_source"
+            } else {
+                "memory"
+            }),
+            right,
+        ),
+        pair("Swap out", &swap, right),
+    ];
+    let mut blocks = if wide {
+        vec![pool
+            .into_iter()
+            .zip(host)
+            .map(|(a, b)| format!("{a}    {b}"))
+            .collect()]
+    } else {
+        vec![Vec::from(pool), Vec::from(host)]
+    };
+    let rows = blocks.last_mut().unwrap();
+    rows.push(format!("Locks  machine {machine}  admission {admission}"));
+    let mobile: Vec<_> = crate::commands::mobile::SCOPES
+        .iter()
+        .filter_map(|(scope, _)| (v["mobile_locks"][scope] == true).then_some(*scope))
+        .collect();
+    if !mobile.is_empty() {
+        rows.push(format!("Busy    {}", s.warn(&mobile.join("  "))));
+    }
+    blocks
+}
+
+fn recent(hour: &V, s: Style, width: usize) -> Option<Vec<String>> {
+    let n = hour["started"]["count"].as_u64()?;
+    let mut rows = vec![section(
+        s,
+        &format!("Last hour{}", coverage(hour)),
+        "",
+        width,
+    )];
+    let mut summary = format!("{n} started");
+    if n > 0 {
+        summary += &format!("   P95 wait {}", duration(&hour["started"]["p95_ms"]));
+        let max = format!("   max {}", duration(&hour["max_ms"]));
+        if summary.len() + max.len() <= width {
+            summary += &max;
+        }
+    }
+    if let Some(stopped) = hour["unstarted"].as_u64().filter(|&n| n > 0) {
+        let stopped = format!("   {stopped} unstarted");
+        if summary.len() + stopped.len() <= width {
+            summary += &stopped;
+        } else {
+            rows.push(summary);
+            summary = stopped.trim().into();
+        }
+    }
+    rows.push(summary);
+    let waits = &hour["waits"]["started"];
+    let mut totals = Vec::new();
+    for (key, label) in [
+        ("lock_ms", "locks"),
+        ("pressure_ms", "pressure"),
+        ("memory_ms", "memory"),
+        ("fairness_ms", "fairness"),
+    ] {
+        if waits[key].as_u64().is_some_and(|n| n > 0) {
+            totals.push(format!("{label} {}", duration(&waits[key])));
+        }
+    }
+    if !totals.is_empty() {
+        let partial = if waits["partial"] == true {
+            " (partial)"
+        } else {
+            ""
+        };
+        let mut line = format!("Started waits{partial}");
+        for total in totals {
+            if line.len() + 3 + total.len() > width {
+                rows.push(line);
+                line = String::new();
+            }
+            line += &format!("   {total}");
+        }
+        rows.push(line);
+    }
+    Some(rows)
+}
+
+impl Trends {
+    fn activity(&self, s: Style, width: usize) -> Vec<String> {
+        let mut rows = vec![section(s, "Activity", "2s per sample", width)];
+        let show_peak = width >= 52;
+        let span = width
+            .saturating_sub(if show_peak { 34 } else { 20 })
+            .min(SAMPLES);
+        for (i, label) in ["Host CPU", "Active", "Waiting"].into_iter().enumerate() {
+            let values = self.points.iter().rev().take(span).map(|p| p[i]);
+            let peak = values.clone().flatten().reduce(f64::max);
+            let scale = if i == 0 {
+                100.
+            } else {
+                peak.unwrap_or_default().max(1.)
+            };
+            let graph: String = values
+                .rev()
+                .map(|n| match n {
+                    None => '?',
+                    Some(0.) => '─',
+                    Some(v) => ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
+                        [((v / scale * 8.).ceil() as usize).clamp(1, 8) - 1],
+                })
+                .collect();
+            let val = |n: f64| {
+                if i == 0 {
+                    format!("{n:.1}%")
+                } else {
+                    n.to_string()
+                }
+            };
+            let now = self.points.back().unwrap()[i].map_or_else(|| "?".into(), val);
+            let dots = s.muted(&"·".repeat(span - graph.chars().count()));
+            let plot = if peak.unwrap_or_default() == 0. {
+                s.muted(&graph)
+            } else {
+                match i {
+                    0 => s.title(&graph),
+                    1 => s.ok(&graph),
+                    _ => s.warn(&graph),
+                }
+            };
+            let row = format!("{label:<8} {now:>7}    {dots}{plot}");
+            rows.push(if show_peak {
+                let top = peak.map_or_else(|| "?".into(), val);
+                pair(&row, &format!("{} {top:>6}", s.muted("peak")), width)
+            } else {
+                row
+            });
+        }
+        rows
+    }
+
+    pub(super) fn render(&mut self, v: &V, s: Style, size: (usize, usize), keys: bool) -> String {
+        let (cols, height) = size;
+        let width = cols.saturating_sub(2).min(116);
+        let waiting = &v["waiting"];
+        let busy = &v["pool"]["busy"];
+        if self.points.len() == SAMPLES {
+            self.points.pop_front();
+        }
+        self.points.push_back([
+            v["cpu_pct"].as_f64(),
+            busy.as_f64(),
+            waiting["count"].as_f64(),
+        ]);
+
+        let clock = super::clock(v["timestamp"].as_f64().unwrap_or_default());
+        let active = format!("{} active", text(busy));
+        let pending = format!("{} waiting", text(&waiting["count"]));
+        let live = if width >= 47 {
+            s.ok("  ● LIVE  ")
+        } else {
+            String::new()
+        };
+        let mut header = format!(
+            "{}{live}  {}  {}",
+            s.title("devq"),
+            if busy.is_number() {
+                s.ok(&active)
+            } else {
+                active
+            },
+            if waiting["count"].as_u64().is_some_and(|n| n > 0) {
+                s.warn(&pending)
+            } else {
+                pending
+            }
+        );
+        if width >= 65 {
+            header += &format!("    ≤{} workers", text(&v["workers"]));
+        }
+        let mut blocks = vec![vec![pair(&header, &clock, width)]];
+        if let Some(head) = waiting["jobs"].get(0) {
+            let mut rows = Vec::new();
+            let reason = wait_reason(head["reason"].as_str().unwrap_or("?"));
+            let age = duration(&head["wait_ms"]);
+            let cpu = format!(
+                "{} / {} cores",
+                text(&head["required_cores"]),
+                text(&head["room_cores"])
+            );
+            let ram = format!(
+                "{} / {}",
+                memory(&head["request_mib"]),
+                memory(&head["room_mib"])
+            );
+            let oldest = format!("Oldest       {age}   {}", s.warn(reason));
+            if cells(&oldest).count() <= width {
+                rows.push(oldest);
+            } else {
+                rows.push(format!("Oldest  {age}"));
+                rows.push(s.warn(reason));
+            }
+            if 16 + cpu.len() + ram.len() <= width {
+                rows.push(format!("Need / room  {cpu}   {ram}"));
+            } else {
+                rows.push(format!("Need / room  {cpu}"));
+                rows.push(format!("             {ram}"));
+            }
+            blocks.push(rows);
+        }
+        let activity = self.activity(s, width);
+        let resources = resources(v, s, width);
+        if height < 16 {
+            blocks.push(activity);
+            blocks.extend(resources);
+        } else {
+            blocks.extend(resources);
+            blocks.push(activity);
+        }
+        blocks.extend(recent(&v["recent_hour"], s, width));
+        let quit = if keys { "q  Quit" } else { "Ctrl-C  Quit" };
+        let footer = pair(
+            &s.title(quit),
+            &s.muted("Full report  devq status --once"),
+            width,
+        );
+        // Remove spacing first. Keep the exit key visible and never strand a
+        // section heading on the last available line.
+        let space = blocks.iter().map(Vec::len).sum::<usize>() + blocks.len() < height;
+        let mut rows = Vec::new();
+        for block in blocks {
+            let remaining = height.saturating_sub(rows.len() + 1);
+            if remaining < block.len().min(2) {
+                break;
+            }
+            rows.extend(block.into_iter().take(remaining));
+            if space {
+                rows.push(String::new());
+            }
+        }
+        rows.push(footer);
+        rows.into_iter()
+            .map(|row| {
+                if row.is_empty() {
+                    row
+                } else {
+                    format!(" {}", fit(&row, width))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\x1b[K\r\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn snapshot() -> V {
+        json!({"pool":{"busy":2,"cores":18,"reserved_cores":2.25,"ram_mib":131072},
+            "workers":15, "waiting":{"count":1,"jobs":[{"reason":"cpu-wait","wait_ms":65000,
+                "required_cores":3,"room_cores":null,"request_mib":2048,"room_mib":3072}]},
+            "cpu_pct":12.5, "swapout_mib_s":0.5, "reserved_mib":640, "room_mib":44580,
+            "memory":"critical", "thermal":"serious", "machine_lock":false, "admitting":true,
+            "mobile_locks":{"ios-device":true},
+            "recent_hour":{"limited":true,"started":{"count":62,"p95_ms":6100},"max_ms":80000,
+                "waits":{"started":{"lock_ms":126561,"pressure_ms":15118,"partial":true}},
+                "unstarted":1,"lock_contention":{"top":[{"holder_id":123456789}]}},
+            "latest_review":{"date":"2001-01-02"}})
+    }
+
+    #[test]
+    fn prioritizes_live_waits_and_keeps_long_diagnostics_out_of_the_frame() {
+        let mut trends = Trends::default();
+        let frame = trends.render(&snapshot(), Style::default(), (100, 24), true);
+        for item in [
+            "2 active",
+            "1 waiting",
+            "≤15 workers",
+            "1m 05s",
+            "CPU budget",
+            "3 / ? cores",
+            "2 GiB / 3 GiB",
+            "640 MiB / 128 GiB",
+            "43.5 GiB",
+            "2.25 / 18 cores",
+            "critical",
+            "serious",
+            "0.5 MiB/s",
+            "machine shared",
+            "ios-device",
+            "12.5%",
+            "Last hour (partial)",
+            "62 started",
+            "P95 wait 6.1s",
+            "max 1m 20s",
+            "1 unstarted",
+            "Started waits (partial)",
+            "locks 2m 06s",
+            "pressure 15.1s",
+            "q  Quit",
+            "devq status --once",
+        ] {
+            assert!(frame.contains(item), "{item} missing from {frame}");
+        }
+        assert!(!frame.contains("123456789") && !frame.contains("2001-01-02"));
+        assert!(frame.find("CPU budget") < frame.find("Reservations"));
+    }
+
+    #[test]
+    fn completed_wait_totals_do_not_double_count_swap() {
+        let hour = json!({"started":{"count":1,"p95_ms":750},"max_ms":750,
+            "waits":{"started":{"memory_ms":500,"swap_ms":200,"fairness_ms":250}}});
+        let rows = recent(&hour, Style::default(), 80).unwrap();
+        assert_eq!(
+            rows.last().unwrap(),
+            "Started waits   memory 500ms   fairness 250ms"
+        );
+    }
+
+    #[test]
+    fn missing_readings_stay_unknown_and_zero_is_a_real_sample() {
+        let mut trends = Trends::default();
+        let missing = trends.render(
+            &json!({"memory_source":"vm-swap"}),
+            Style::default(),
+            (100, 24),
+            false,
+        );
+        for item in [
+            "? active",
+            "? waiting",
+            "vm-swap",
+            "Ctrl-C  Quit",
+            "peak      ?",
+        ] {
+            assert!(missing.contains(item), "{missing}");
+        }
+        assert!(!missing.contains("0.0%") && !missing.contains("Last hour"));
+        let zero = trends.render(
+            &json!({"cpu_pct":0,"waiting":{"count":0},"pool":{"busy":0},
+            "recent_hour":{"started":{"count":0}}}),
+            Style::default(),
+            (100, 24),
+            true,
+        );
+        assert!(zero.contains("?─") && zero.contains("0.0%") && zero.contains("0 started"));
+        assert!(!zero.contains("P95") && !zero.contains("Oldest"));
+    }
+
+    #[test]
+    fn trends_follow_samples_and_discard_old_peaks() {
+        let mut trends = Trends::default();
+        let mut render = |cpu: f64| {
+            trends.render(
+                &json!({"cpu_pct":cpu, "waiting":{"count":1},
+            "pool":{"busy":1}}),
+                Style::default(),
+                (105, 24),
+                true,
+            )
+        };
+        render(100.);
+        let next = render(12.5);
+        assert!(next.contains("█▁") && next.contains("peak 100.0%"));
+        for _ in 2..SAMPLES {
+            render(25.);
+        }
+        let last = render(50.);
+        assert!(last.contains("▂▄") && last.contains("peak  50.0%"));
+        assert!(!last.contains("100.0%"));
+        assert_eq!(trends.points.len(), SAMPLES);
+    }
+
+    #[test]
+    fn resizing_keeps_whole_rows_and_the_exit_key_visible() {
+        let mut trends = Trends::default();
+        let mut v = snapshot();
+        v["waiting"]["jobs"][0]["reason"] = json!("pressure");
+        for size in [
+            (120, 30),
+            (80, 24),
+            (48, 22),
+            (38, 14),
+            (32, 8),
+            (20, 4),
+            (12, 1),
+            (105, 25),
+        ] {
+            let frame = trends.render(&v, Style::default(), size, true);
+            let lines: Vec<_> = frame.split("\x1b[K\r\n").collect();
+            assert!(lines.len() <= size.1 && lines.last().unwrap().contains("q  Quit"));
+            assert!(lines.iter().all(|line| cells(line).count() < size.0));
+            if size.0 >= 38 {
+                assert!(
+                    frame.contains("1 waiting")
+                        && frame.contains("Thermal pressure or missing sensors")
+                );
+                assert!(frame.contains("Host CPU"));
+            }
+        }
+        assert_eq!(fit("ab█", 2), "ab");
+        assert_eq!(fit("\x1b[32mab█\x1b[0m", 2), "\x1b[32mab\x1b[0m");
+    }
+
+    #[test]
+    fn reservation_bars_distinguish_missing_zero_small_and_oversubscribed() {
+        let draw = |used: u64, total: u64| bar(Style::default(), &json!(used), &json!(total), 4);
+        assert_eq!(draw(0, 0), "····");
+        assert_eq!(draw(0, 100), "────");
+        assert_eq!(draw(1, 100), "▏───");
+        assert_eq!(draw(3, 8), "█▌──");
+        assert_eq!(draw(120, 100), "████");
+    }
+}

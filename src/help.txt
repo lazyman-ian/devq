@@ -5,7 +5,7 @@ Usage
   devq why [--json [--rules]] [--single|--exclusive] [--max-wait DURATION] -- command
 
 Inspect
-  devq status [--watch] [--json]                  Show pool, lock and pressure waits
+  devq status [--once|--watch] [--json]           Monitor the queue and host pressure
   devq init [--dry-run] [--codex] [--claude] [--json]  Register user hooks
   devq doctor [--codex] [--claude] [--json]       Check settings and hooks
 
@@ -21,13 +21,20 @@ Examples
   devq -- cargo test
   devq --max-wait 30s -- cargo test
   devq why -- pnpm test
-  devq status --watch
+  devq status
+  devq status --once
   devq why --json -- cargo test
   devq why --json --rules -- swift test
   DEVQ_OUTPUT=agent devq status --watch
 
+Status
+  In a foreground terminal, devq and devq status refresh every 2s.
+  Press q or Ctrl-C to quit. Pipes, TERM=dumb and JSON default to one report.
+  --once              Print one detailed status report and exit.
+  --watch             Keep refreshing even with redirected input/output or JSON.
+
 Options
-  --json              Print one JSON report per snapshot. Watch updates every 2s.
+  --json              Print JSON. Use status --watch --json for JSON lines.
   DEVQ_OUTPUT=agent   Default to JSON reports and skip routine queue messages.
   NO_COLOR=1          Disable terminal colors. CLICOLOR=0 also works.
   TERM=dumb           Use plain text without meters or screen clearing.

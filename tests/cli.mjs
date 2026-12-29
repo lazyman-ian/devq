@@ -42,7 +42,10 @@ test('clean install and legacy entry', t => {
   assert.ok(JSON.parse(call(['status', '--json'])).pool)
   assert.ok(JSON.parse(call(['--status', '--json'], { program: legacy })).pool)
   call([], { program: legacy, code: 64 })
-  call(['status', '--json', '--json'], { code: 64 })
+  for (const flags of [['--json', '--json'], ['--watch', '--watch'], ['--once', '--once'], ['--once', '--watch']]) {
+    call(['status', ...flags], { code: 64 })
+  }
+  assert.ok(JSON.parse(call(['status', '--once', '--json'])).pool)
   assert.ok(!existsSync(config) && !existsSync(legacyConfig))
 })
 
