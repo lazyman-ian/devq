@@ -98,14 +98,40 @@ pub(super) fn acquire(file: &File, mode: libc::c_int, blocking: bool) -> Result<
 // Keep blocking flock for the default path. macOS flock has no timed mode.
 // A timed waiter retries the very same lock without holding any worker slot.
 pub(super) fn wait_lock(file: &File, mode: i32, wait: super::Wait) -> Result<()> {
-    wait.check()?;
-    if wait.deadline.is_none() {
-        acquire(file, mode, true)?;
+    wait_with_retry(file, mode, wait, None)
+}
+
+// Long resource conflicts outlast admission transactions. Keep quick retries
+// for short jobs and near the deadline. No slot or other resource is held.
+fn retry_delay(resource_elapsed: Option<f64>, remaining: f64) -> f64 {
+    const SLOW_RETRY: f64 = 0.06;
+    const DEADLINE_WINDOW: f64 = 0.1;
+    let step = if resource_elapsed.is_some_and(|s| s >= 0.5)
+        && remaining >= SLOW_RETRY + DEADLINE_WINDOW
+    {
+        SLOW_RETRY
     } else {
+        0.02
+    };
+    step.min(remaining)
+}
+
+fn wait_with_retry(
+    file: &File,
+    mode: i32,
+    wait: super::Wait,
+    resource_since: Option<f64>,
+) -> Result<()> {
+    wait.check()?;
+    if let Some(deadline) = wait.deadline {
         while !acquire(file, mode, false)? {
-            pause(wait.bound(0.02))?;
+            let now = super::monotonic();
+            let elapsed = resource_since.map(|start| now - start);
+            pause(retry_delay(elapsed, (deadline - now).max(0.)))?;
             wait.check()?;
         }
+    } else {
+        acquire(file, mode, true)?;
     }
     wait.check()
 }
@@ -246,7 +272,7 @@ impl<'a> Resources<'a> {
                     );
                     let start = super::monotonic();
                     let interval = trace(true);
-                    let result = wait_lock(&file, item.mode, wait);
+                    let result = wait_with_retry(&file, item.mode, wait, Some(start));
                     drop(interval);
                     let dt = ((super::monotonic() - start) * 1000.).round() as u64;
                     let total = details["exclusive_ms"].as_u64().unwrap_or_default();
@@ -312,6 +338,15 @@ pub(super) fn pause(seconds: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_resource_retries_preserve_both_deadline_edges() {
+        assert_eq!(retry_delay(None, 1.0), 0.02);
+        assert_eq!(retry_delay(Some(0.499), 1.0), 0.02);
+        assert_eq!(retry_delay(Some(0.5), 1.0), 0.06);
+        assert_eq!(retry_delay(Some(1.0), 0.159), 0.02);
+        assert_eq!(retry_delay(Some(1.0), 0.009), 0.009);
+    }
 
     #[test]
     fn record_wait_then_hold_for_a_shared_request() -> Result<()> {

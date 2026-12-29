@@ -97,6 +97,7 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 | `devq --single -- ./quick-check` | 为短任务申请一个工作进程 |
 | `devq --max-wait 30s -- cargo test` | 最多排队 30 秒，测试本身可以运行更久 |
 | `devq plugins` | 查看本机已启用和已停用的插件 |
+| `devq plugins check DIR [--json]` | 安装前检查目录中的整组 v1 插件 |
 | `devq --show-policy` | 查看生效的配置、传感器读数和本地路径 |
 | `devq --hook` | 从标准输入读取 PreToolUse 事件并判断是否需要排队 |
 | `devq init --dry-run` | 预览 Codex 和 Claude Code 将使用的配置文件和命令 |

@@ -538,6 +538,34 @@ fn parse_max_wait(value: &str) -> Result<u64> {
         .context(error)
 }
 
+fn inspect_plugins(
+    args: &[String],
+    home: impl Fn() -> PathBuf,
+    emit: impl FnOnce(&V) -> Result<i32>,
+) -> Result<i32> {
+    let (options, json) = match args {
+        [rest @ .., flag] if flag == "--json" => (rest, true),
+        _ => (args, false),
+    };
+    let (path, list) = match options {
+        [] => {
+            let dir = home().join(".config/devq/plugins.d");
+            let list = plugins::load(&dir)?.describe();
+            (dir, list)
+        }
+        [check, path] if check == "check" && !path.starts_with('-') => {
+            let path = PathBuf::from(argv::encode(path).into_owned());
+            let list = plugins::check(&path)?;
+            (path, list)
+        }
+        _ => anyhow::bail!("usage: devq plugins [check DIRECTORY] [--json]"),
+    };
+    if json || output::agent() {
+        return emit(&list);
+    }
+    output::plugins(&path, &list, !options.is_empty())
+}
+
 fn cli(
     mut argv: impl Iterator<Item = std::ffi::OsString>,
     home: impl Fn() -> PathBuf,
@@ -561,21 +589,15 @@ fn cli(
     if short && (first(a, "init") || first(a, "doctor")) {
         return setup::run(a, &home());
     }
+    if short && first(a, "plugins") {
+        return inspect_plugins(&a[1..], home, emit);
+    }
     if a == ["--version"] || a == ["-V"] {
         println!("devq {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
     let dir = home().join(".config/devq/plugins.d");
     let registry = plugins::load(&dir)?;
-    if short && first(a, "plugins") {
-        let list = registry.describe();
-        let json = a == ["plugins", "--json"];
-        ensure!(a.len() == 1 || json, "usage: devq plugins [--json]");
-        if json || output::agent() {
-            return emit(&list);
-        }
-        return output::plugins(&dir, &list);
-    }
     if a == ["--hook"] {
         let payload = serde_json::from_reader(io::BufReader::new(input)).unwrap_or(V::Null);
         return emit(&clients::pre_tool_use(
@@ -747,6 +769,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "fixtures"))]
+    #[test]
+    fn candidate_plugins_do_not_require_a_home_directory() -> Result<()> {
+        let draft = tempfile::tempdir()?;
+        let args = [
+            "devq",
+            "plugins",
+            "check",
+            draft.path().to_str().unwrap(),
+            "--json",
+        ];
+        let result = cli(
+            args.into_iter().map(Into::into),
+            || panic!("read user home"),
+            io::empty(),
+            |list| {
+                assert_eq!(list, &json!([]));
+                Ok(0)
+            },
+        )?;
+        assert_eq!(result, 0);
+        Ok(())
+    }
 
     #[cfg(not(feature = "fixtures"))]
     #[test]

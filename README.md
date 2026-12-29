@@ -144,6 +144,7 @@ every 200 ms. Shared pages can count more than once.
 | `devq --single -- ./quick-check` | Request one worker for a short independent helper |
 | `devq --max-wait 30s -- cargo test` | Allow up to 30 seconds for admission. The test can run longer |
 | `devq plugins` | List enabled and disabled local plugins |
+| `devq plugins check DIR [--json]` | Validate a complete set of v1 plugins before installing it |
 | `devq --show-policy` | Show active settings, sensors and local paths |
 | `devq --hook` | Evaluate a PreToolUse JSON event from stdin |
 | `devq init --dry-run` | Preview the files and commands for Codex and Claude Code |

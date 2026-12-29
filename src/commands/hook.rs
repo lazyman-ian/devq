@@ -1,5 +1,5 @@
 //! Shell inspection only. Never run, expand or rewrite the caller's command.
-use super::{assignment, basename, executable, first, has, node_entry, GATE_SCRIPT};
+use super::{assignment, basename, executable, first, gate_script, has, node_entry};
 use regex::Regex;
 use std::iter::Peekable;
 use std::str::Chars;
@@ -19,8 +19,6 @@ const XCODE_QUERIES: &[&str] = &[
 ];
 
 fn package_check(name: &str, args: &[String], depth: usize, ctx: Context<'_>) -> bool {
-    static WATCH: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"[:_-]watch(?:All)?(?:[:_-]|$)").unwrap());
     if name == "npx" {
         let inner: Vec<_> = args
             .iter()
@@ -48,7 +46,12 @@ fn package_check(name: &str, args: &[String], depth: usize, ctx: Context<'_>) ->
             }
             "run" | "run-script" => {}
             _ if arg.starts_with('-') => {}
-            _ => return GATE_SCRIPT.is_match(arg) && !WATCH.is_match(arg),
+            _ => {
+                return gate_script(arg)
+                    && !arg
+                        .split([':', '_', '-'])
+                        .any(|word| matches!(word, "watch" | "watchAll"))
+            }
         }
     }
     false
@@ -74,7 +77,9 @@ fn segment(words: &[String], depth: usize, ctx: Context<'_>) -> bool {
     if matches!(name, "devq" | "dev-limit" | "dev_limit.py") {
         return false;
     }
-    if ctx.is_some_and(|(plugins, cwd)| super::effects(plugins, words, cwd).hook) {
+    if ctx.is_some_and(|(plugins, cwd)| {
+        plugins.requires_hook(words, || super::command_worktree(&words.join(" "), cwd))
+    }) {
         return true;
     }
     match name {
@@ -366,4 +371,50 @@ pub fn requires_queue(
     registry: &crate::plugins::Registry,
 ) -> bool {
     needs_queue_at(command, 0, Some((registry, cwd)))
+}
+
+#[test]
+fn package_gate_preserves_delimiters_and_watch_words() {
+    let gate = Regex::new(
+        r"^(verify|validate|check|test|e2e|build|typecheck|lint|coverage|accept)(?:[:_-].*)?$",
+    )
+    .unwrap();
+    let watch = Regex::new(r"[:_-]watch(?:All)?(?:[:_-]|$)").unwrap();
+    for prefix in [
+        "verify",
+        "validate",
+        "check",
+        "test",
+        "e2e",
+        "build",
+        "typecheck",
+        "lint",
+        "coverage",
+        "accept",
+        "TEST",
+        "tests",
+        "",
+    ] {
+        for suffix in [
+            "",
+            ":",
+            ":ci",
+            "-watch",
+            "_watchAll-fast",
+            ":ci:watch_all",
+            ":watching",
+            ".test",
+            ":跑",
+            ":x\ny",
+        ] {
+            let arg = format!("{prefix}{suffix}");
+            assert_eq!(gate_script(&arg), gate.is_match(&arg), "{arg:?}");
+            let expected = gate.is_match(&arg) && !watch.is_match(&arg);
+            assert_eq!(
+                package_check("pnpm", std::slice::from_ref(&arg), 0, None),
+                expected,
+                "{arg:?}"
+            );
+        }
+    }
 }
