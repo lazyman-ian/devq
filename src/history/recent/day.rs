@@ -1,13 +1,11 @@
 //! Sliding 24-hour dashboard. Keep only completion times and waits, never traces.
-//! Each log advances separately. A trailing record without a newline is tentative.
+//! Reuse unchanged logs independently. A size increase cannot prove an append.
 use super::{logs, open, version, Version};
 use crate::history::waits::Timing;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
-    fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
 
@@ -40,90 +38,74 @@ fn parse(line: &[u8]) -> Result<Option<Job>, ()> {
 #[derive(Default)]
 struct Log {
     version: Option<Version>,
-    offset: u64,
-    // Verify the old boundary before accepting an append, including after
-    // a truncate and regrowth on the same inode.
-    boundary: Vec<u8>,
-    skipping: bool,
     covered: bool,
-    limited: bool,
+    malformed: bool,
+    omitted_through: Option<f64>,
     jobs: VecDeque<Job>,
-    pending: Option<Job>,
-    incomplete: bool,
 }
 
 impl Log {
     fn refresh(&mut self, path: &Path, since: f64) -> io::Result<()> {
         let (mut file, next) = open(path)?;
         if self.version.as_ref() == Some(&next) {
+            let before = self.jobs.len();
+            self.jobs.retain(|j| j.end > since);
+            self.covered |= self.jobs.len() < before;
             return Ok(());
         }
-        let append =
-            self.version.as_ref().is_some_and(|old| {
-                old.dev == next.dev && old.ino == next.ino && old.len < next.len
-            }) && next.len - self.offset <= TAIL - self.boundary.len() as u64
-                && self.matches(&file)?;
-        if !append {
-            *self = Self {
-                offset: next.len.saturating_sub(TAIL),
-                skipping: next.len > TAIL,
-                covered: next.len <= TAIL,
-                ..Self::default()
-            };
-        }
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut reader = BufReader::new((&file).take(next.len - self.offset));
+        // Rotation and in-place rewrites can preserve the last complete row.
+        // Rebuild only the changed log, streaming the bounded tail once.
+        self.covered = next.len <= TAIL;
+        self.malformed = false;
+        self.omitted_through = None;
+        self.jobs.clear();
+        let mut skipping = !self.covered;
+        file.seek(SeekFrom::Start(next.len.saturating_sub(TAIL)))?;
+        let mut remaining = next.len.min(TAIL);
+        let mut reader = BufReader::with_capacity(64 * 1024, (&file).take(remaining));
         let mut line = Vec::new();
-        self.incomplete = false;
-        self.pending = None;
-        while self.offset < next.len {
+        while remaining > 0 {
             line.clear();
             let n = (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)?;
             if n == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            remaining -= n as u64;
             let complete = line.ends_with(b"\n");
-            if !self.skipping {
-                if !complete && n as u64 == MAX_LINE {
-                    self.limited = true;
-                } else if !complete {
-                    // Re-read just this line on append, replacing its provisional result.
-                    match parse(&line) {
-                        Ok(job) => self.pending = job,
-                        Err(()) => self.incomplete = true,
-                    }
-                    break;
-                } else {
-                    match parse(&line) {
-                        Ok(Some(job)) if job.end <= since => self.covered = true,
-                        Ok(Some(job)) => {
-                            if self.jobs.len() == MAX_JOBS {
-                                self.limited = true;
-                                self.jobs.pop_front();
-                            }
-                            self.jobs.push_back(job);
-                        }
-                        Ok(None) => (),
-                        Err(()) => self.limited = true,
-                    }
-                }
+            if skipping {
+                skipping = !complete;
+                continue;
             }
-            self.skipping = !complete;
-            self.offset += n as u64;
-            self.boundary.clear();
-            self.boundary
-                .extend_from_slice(&line[n.saturating_sub(128)..]);
+            if !complete && n as u64 == MAX_LINE {
+                self.malformed = true;
+                skipping = true;
+                continue;
+            }
+            match parse(&line) {
+                Ok(Some(job)) if job.end <= since => self.covered = true,
+                Ok(Some(job)) => {
+                    if self.jobs.len() == MAX_JOBS {
+                        let end = self.jobs.pop_front().unwrap().end;
+                        self.omitted_through =
+                            Some(self.omitted_through.map_or(end, |old| old.max(end)));
+                    }
+                    self.jobs.push_back(job);
+                }
+                Ok(None) => (),
+                Err(()) => self.malformed = true,
+            }
         }
-        // A concurrent writer can finish while we scan. Retry unstable data.
         self.version = (version(file.metadata()?) == next).then_some(next);
         Ok(())
     }
 
-    fn matches(&self, file: &File) -> io::Result<bool> {
-        let n = self.boundary.len();
-        let mut buf = [0; 128];
-        file.read_exact_at(&mut buf[..n], self.offset - n as u64)?;
-        Ok(buf[..n] == self.boundary)
+    fn limited(&self, since: f64) -> bool {
+        // Once every evicted job is old, it also proves the scan reached
+        // the beginning of the window, even for a truncated log tail.
+        let covered = self
+            .omitted_through
+            .map_or(self.covered, |end| end <= since);
+        !covered || self.malformed || self.version.is_none()
     }
 }
 
@@ -153,17 +135,13 @@ impl<'a> RecentDay<'a> {
             if rewind {
                 *log = Log::default();
             }
-            let before = log.jobs.len();
-            log.jobs.retain(|j| j.end > since);
-            log.covered |= log.jobs.len() < before;
             if let Err(e) = log.refresh(path, since) {
                 *log = Log::default();
                 limited |= e.kind() != io::ErrorKind::NotFound;
                 continue;
             }
-            let covered = log.covered || log.pending.as_ref().is_some_and(|j| j.end <= since);
-            limited |= !covered || log.limited || log.incomplete || log.version.is_none();
-            for j in log.jobs.iter().chain(&log.pending) {
+            limited |= log.limited(since);
+            for j in &log.jobs {
                 if j.end <= since || j.queued > now || j.end > now + 1. {
                     continue;
                 }
@@ -188,13 +166,55 @@ impl<'a> RecentDay<'a> {
 mod tests {
     use super::*;
     use std::{
-        fs::{self, OpenOptions},
+        fs::{self, File, OpenOptions},
         io::Write,
         os::unix::fs::symlink,
     };
 
     fn row(end: u64, wait: u64) -> Value {
         json!({"lane":"pool", "queued_at":end-2, "finished_at":end, "wait_ms":wait, "run_ms":0})
+    }
+
+    #[test]
+    fn append_after_rewrite_with_identical_boundary_replaces_earlier_jobs() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = [dir.path().join("log")];
+        let mut day = RecentDay::new(&paths);
+        let unchanged = format!("{}\n", row(6000, 2)).repeat(4);
+        fs::write(&paths[0], format!("{}\n{unchanged}", row(5000, 9)))?;
+        day.refresh(90000.);
+        assert_eq!(day.summary["max_ms"], 9);
+        fs::write(
+            &paths[0],
+            format!("{}\n{unchanged}{}\n", row(5000, 1), row(7000, 3)),
+        )?;
+        day.refresh(90010.);
+        assert_eq!(day.summary["max_ms"], 3);
+        assert_eq!(day.summary["started"]["count"], 6);
+        Ok(())
+    }
+
+    #[test]
+    fn capacity_warning_expires_with_the_last_omitted_job() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = [dir.path().join("log")];
+        let mut day = RecentDay::new(&paths);
+        let kept = format!("{}\n", row(8000, 1)).repeat(MAX_JOBS);
+        fs::write(
+            &paths[0],
+            format!("{}\n{}\n{kept}", row(6000, 3), row(5000, 2)),
+        )?;
+        day.refresh(90000.);
+        assert_eq!(day.summary["limited"], true);
+        day.refresh(92399.);
+        assert_eq!(day.summary["limited"], true);
+        day.refresh(92400.);
+        assert_eq!(day.summary["limited"], false);
+        assert_eq!(day.summary["started"]["count"], MAX_JOBS);
+        writeln!(OpenOptions::new().append(true).open(&paths[0])?, "bad")?;
+        day.refresh(92410.);
+        assert_eq!(day.summary["limited"], true);
+        Ok(())
     }
 
     #[test]
