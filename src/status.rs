@@ -1,3 +1,6 @@
+mod dashboard;
+mod terminal;
+
 use crate::{
     child, history, host, monotonic,
     output::{text, wait_reason, Style},
@@ -12,6 +15,7 @@ use std::{
     path::Path,
     time::Duration,
 };
+use terminal::Terminal;
 
 fn held(path: &Path) -> Option<bool> {
     conflicts(path, libc::LOCK_SH)
@@ -204,6 +208,34 @@ fn duration(value: &V) -> String {
     }
 }
 
+fn locks(v: &V, style: Style) -> (String, String) {
+    let lock = |key: &str| match v[key].as_bool() {
+        Some(true) => style.warn("busy"),
+        Some(false) => "free".into(),
+        _ => style.muted("unknown"),
+    };
+    let machine = if v["machine_lock"] == false
+        && (v["machine_shared"] == true
+            || crate::commands::mobile::SCOPES
+                .iter()
+                .any(|(scope, _)| v["mobile_locks"][scope] == true))
+    {
+        "shared".into()
+    } else {
+        lock("machine_lock")
+    };
+    (lock("admitting"), machine)
+}
+
+fn clock(stamp: f64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(stamp as i64, 0)
+        .single()
+        .map(|t| t.format("%H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
 fn human(v: &V, style: Style, columns: usize) -> String {
     let pool = &v["pool"];
     let waiting = &v["waiting"];
@@ -266,36 +298,15 @@ fn human(v: &V, style: Style, columns: usize) -> String {
         pressure(style, v["thermal"].as_str().unwrap_or("?")),
         pressure(style, memory)
     );
-    let lock = |key: &str| match v[key].as_bool() {
-        Some(true) => style.warn("busy"),
-        Some(false) => "free".into(),
-        _ => style.muted("unknown"),
-    };
-    let machine = if v["machine_lock"] == false
-        && (v["machine_shared"] == true
-            || crate::commands::mobile::SCOPES
-                .iter()
-                .any(|(scope, _)| v["mobile_locks"][scope] == true))
-    {
-        "shared".into()
-    } else {
-        lock("machine_lock")
-    };
-    buf += &format!(
-        "\n  Locks         admission {}{indent}machine {machine}",
-        lock("admitting")
-    );
+    let (admission, machine) = locks(v, style);
+    buf += &format!("\n  Locks         admission {admission}{indent}machine {machine}");
     for (scope, _) in crate::commands::mobile::SCOPES {
         if v["mobile_locks"][scope] == true {
             buf += &format!("\n  Mobile        {scope} {}", style.warn("busy"));
         }
     }
     if let Some(stamp) = v["timestamp"].as_f64() {
-        use chrono::TimeZone;
-        let clock = chrono::Local
-            .timestamp_opt(stamp as i64, 0)
-            .unwrap()
-            .format("%H:%M:%S");
+        let clock = clock(stamp);
         let val = |k: &str, unit: &str| {
             if v[k].is_null() {
                 "?".to_owned()
@@ -377,33 +388,45 @@ impl Reading {
         (None, None)
     }
 }
-pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
+fn options(flags: &[String], interactive: bool, agent: bool) -> Result<(bool, bool)> {
     let watch = flags.iter().any(|x| x == "--watch");
+    let once = flags.iter().any(|x| x == "--once");
     let json = flags.iter().any(|x| x == "--json");
     ensure!(
-        flags.len() == watch as usize + json as usize,
-        "usage: devq status [--watch] [--json]"
+        !(watch && once) && flags.len() == watch as usize + once as usize + json as usize,
+        "usage: devq status [--once|--watch] [--json]"
     );
+    let json = json || agent;
+    Ok((watch || (interactive && !once && !json), json))
+}
+
+pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
+    let style = Style::for_stream(&io::stdout());
+    let owns_screen = style.terminal && terminal::foreground(libc::STDOUT_FILENO);
+    let interactive = owns_screen && terminal::foreground(libc::STDIN_FILENO);
+    let (watch, json) = options(flags, interactive, crate::output::agent())?;
     if watch {
         child::install_handlers()?
     }
-    let json = json || crate::output::agent();
-    let style = Style::for_stream(&io::stdout());
-    let clear = watch && !json && style.terminal;
+    let mut terminal = (watch && !json && owns_screen)
+        .then(Terminal::enter)
+        .transpose()?;
+    let mut trends = dashboard::Trends::default();
+    let ascii = std::env::var("DEVQ_ASCII").as_deref() == Ok("1");
     let mut last = None;
     let (mut deadline, mut review) = (0., V::Null);
     let mut recent = V::Null;
     let mut next_recent = 0.;
-    let mut stdout = io::stdout().lock();
+    let paths = history::log_paths(base);
     while child::received().is_none() {
         let start = monotonic();
         let stamp = wall();
-        if last.is_none() || start >= deadline {
-            review = history::latest_review(&history::log_paths(base));
+        if terminal.is_none() && (last.is_none() || start >= deadline) {
+            review = history::latest_review(&paths);
             deadline = start + 30.;
         }
         if start >= next_recent || recent.is_null() {
-            recent = history::recent(&history::log_paths(base), stamp);
+            recent = history::recent(&paths, stamp);
             next_recent = start + 10.;
         }
         let mut v = view(base, policy, &review);
@@ -421,21 +444,32 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
             v["swapout_mib_s"] = json!(swap);
             last = Some(reading);
         }
-        if clear {
-            write!(stdout, "\x1b[H\x1b[J")?
-        }
-        if json {
+        let mut stdout = io::stdout().lock();
+        if let Some(screen) = &terminal {
+            let frame = trends.render(&v, style, style.size(), screen.keys());
+            let frame = if ascii {
+                dashboard::ascii(&frame)
+            } else {
+                frame
+            };
+            write!(stdout, "\x1b[H{frame}\x1b[J")?;
+        } else if json {
             writeln!(stdout, "{v}")?;
         } else {
-            writeln!(stdout, "{}", human(&v, style, style.columns()))?;
+            writeln!(stdout, "{}", human(&v, style, style.size().0))?;
         }
         stdout.flush()?;
+        drop(stdout);
         if !watch {
             break;
         }
         // poll, unlike thread::sleep, exits immediately on our interrupt signals.
         let remain = Duration::from_secs_f64((start + 2. - monotonic()).clamp(0., 2.));
-        if child::received().is_none() {
+        if let Some(screen) = &mut terminal {
+            if screen.wait(remain)? {
+                break;
+            }
+        } else if child::received().is_none() {
             unsafe {
                 libc::poll(std::ptr::null_mut(), 0, remain.as_millis() as i32);
             }
@@ -567,6 +601,29 @@ pub fn decision(v: &V, human: bool) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn implicit_watch_is_only_for_interactive_human_output() {
+        for interactive in [true, false] {
+            for agent in [true, false] {
+                let parse = |args: &[&str]| {
+                    options(
+                        &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                        interactive,
+                        agent,
+                    )
+                };
+                assert_eq!(parse(&[]).unwrap(), (interactive && !agent, agent));
+                assert_eq!(parse(&["--once"]).unwrap(), (false, agent));
+                assert_eq!(parse(&["--json"]).unwrap(), (false, true));
+                assert_eq!(parse(&["--once", "--json"]).unwrap(), (false, true));
+                assert_eq!(parse(&["--watch"]).unwrap(), (true, agent));
+                assert_eq!(parse(&["--json", "--watch"]).unwrap(), (true, true));
+                assert!(parse(&["--once", "--watch"]).is_err());
+                assert!(parse(&["--once", "--once"]).is_err());
+                assert!(parse(&["--other"]).is_err());
+            }
+        }
+    }
     fn human(v: &V) -> String {
         super::human(v, Style::default(), 80)
     }

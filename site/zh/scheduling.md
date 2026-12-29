@@ -1,6 +1,8 @@
 # 调度原理
 
-运行 `devq why -- cargo test` 查看并发上限和互斥资源。用 `devq status --watch` 观察正在运行和等待的任务。
+运行 `devq why -- cargo test` 查看并发上限和互斥资源。通过队列启动的服务器和文件监听程序会一直占用名额，直到退出。用 `devq status` 查看队列不占名额。
+
+在另一个交互式终端运行当前源码版的 `devq status`，每两秒查看一次队列和主机压力，按 `q` 或 Ctrl-C 退出。2.5.0 版请用 `devq status --watch`，按 Ctrl-C 退出。
 
 ## 限制排队时间 {#limit-queue-time}
 
@@ -20,6 +22,8 @@ devq --max-wait 30s -- cargo test
 ## 查看等待统计 {#read-wait-totals}
 
 `recent_hour` 和日报的 `last_24h` 都按任务结束时间统计。新记录使用实际结束时间 `finished_at`，这样跨越休眠的任务也会落在正确的窗口。旧记录用入队时间加上等待和运行时长推算。实时窗口覆盖资源池任务，每份日志最多读取末尾 256 KiB。日报还兼容旧版 light 和 heavy 记录。
+
+持续监控时，最近一小时的统计每十秒刷新一次。当前源码版可用 `devq status --once` 查看等待明细、锁冲突和已有的最新日报。
 
 - `waits.started` 和 `waits.unstarted` 分别统计资源锁、准入锁、采样、压力、内存、公平调度和未细分时间。`memory_ms` 已经包含换页等待 `swap_ms`，无需重复相加。
 - `unstarted_reasons` 区分预检失败、中断、超时和其他未启动原因。创建子进程失败归入其他未启动原因。即使退出码相同，已运行但失败的任务仍计入已启动。实时窗口保留 `unstarted` 数量，另用 `unstarted_wait` 提供等待分位数。
