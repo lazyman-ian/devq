@@ -220,6 +220,8 @@ impl<'a> Resources<'a> {
                         held.clear();
                         self.locks.remove(index);
                         self.locks[index].mode = libc::LOCK_EX;
+                        details["machine_lock_rule"] =
+                            serde_json::json!(commands::MachineRule::MobileFallback);
                         first = None;
                         continue 'retry;
                     }
@@ -402,8 +404,9 @@ mod tests {
             return Ok(()); // root ignores file mode bits
         }
         let names = [group.to_owned()];
+        let mut details = serde_json::json!({});
         let held = Resources::new(&base, &names).take(
-            &mut serde_json::json!({}),
+            &mut details,
             &mut super::super::waiters::Registration {
                 base: &base,
                 waiting: false,
@@ -411,6 +414,7 @@ mod tests {
             super::super::Wait::new(super::super::monotonic(), None),
         )?;
         let reader = read_existing(&machine)?;
+        assert_eq!(details["machine_lock_rule"], "mobile-fallback");
         assert!(!acquire(&reader, libc::LOCK_SH, false)?);
         drop(held);
         assert!(acquire(&reader, libc::LOCK_SH, false)?);

@@ -5,7 +5,7 @@
    GitHub release notes. Submit a release PR and merge it into main after
    required checks pass. Never push a release commit directly to main.
 2. Confirm the release commit is on the remote main branch. Create a
-   new annotated tag such as `v2.4.0` at the merged commit. Push only the tag.
+   new annotated tag such as `v2.5.0` at the merged commit. Push only the tag.
    Version tags cannot be moved or removed. Fix mistakes in a new version.
 3. The release workflow checks the version and ancestry, runs the CI suite on
    both Mac architectures, verifies the archives and publishes GitHub build
@@ -29,11 +29,11 @@ Download the archive and SHA256SUMS from the same release. From their directory
 run these commands, replacing the filename with the one you downloaded.
 
 ```sh
-file=devq-2.4.0-aarch64-apple-darwin.tar.gz
+file=devq-2.5.0-aarch64-apple-darwin.tar.gz
 awk -v name="$file" '$2 == name' SHA256SUMS | shasum -a 256 -c -
 gh attestation verify "$file" --repo lazyman-ian/devq \
   --signer-workflow lazyman-ian/devq/.github/workflows/release.yml \
-  --source-ref refs/tags/v2.4.0
+  --source-ref refs/tags/v2.5.0
 ```
 
 GitHub provenance identifies the build workflow. It does not establish Apple

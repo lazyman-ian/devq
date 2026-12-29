@@ -208,11 +208,19 @@ fn attempt(
         active: used.active,
         free,
         cpu: raw,
+        pool_room: job
+            .budget
+            .limits
+            .pool
+            .saturating_sub(used.quarters.div_ceil(4)),
         mib: room,
     };
+    let cpu_wait_ms = job.details["blocked_ms"]["cpu-wait"]
+        .as_u64()
+        .unwrap_or_default();
     let Decision { required, outcome } =
         job.budget
-            .decide(now - job.wait.since, &sample, &capacity, &turn);
+            .decide(now - job.wait.since, cpu_wait_ms, &sample, &capacity, &turn);
     let pressure_test = job.plan["pressure_test"] == true;
     if pressure_test {
         job.details["pressure_test"] = json!(true);
@@ -287,6 +295,9 @@ fn attempt(
         details["backfill"] = json!(true)
     }
     details["request_cores"] = json!(cores);
+    if why == "short-cpu-trial" {
+        details["short_cpu_trial"] = job.plan["short_cpu_trial"].clone();
+    }
     Ok(Attempt::Started(Slot {
         owner: file,
         base: job.base.to_owned(),

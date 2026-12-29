@@ -16,6 +16,8 @@ enum Lane {
 pub(super) struct Timing {
     lane: Lane,
     tool: Option<String>,
+    #[serde(default)]
+    machine_lock_rule: Value,
     lock_trace: Option<crate::scheduler::contention::Trace>,
     queued_at: f64,
     finished_at: Option<f64>,
@@ -244,6 +246,8 @@ impl Counts {
             self.conflicts.add(
                 trace,
                 r.tool.as_deref().unwrap_or("other"),
+                // Unknown rules from other versions must not discard the timing.
+                serde_json::from_value(r.machine_lock_rule).ok(),
                 r.queued_at,
                 end,
             );
@@ -336,6 +340,7 @@ fn match_across_logs_and_report_unknown_owners_separately() {
                 "start_us":2000,"end_us":8000});
             let row = json!({"lane":"pool","tool":"jest","queued_at":91.,"finished_at":92.,
                 "wait_ms":6,"run_ms":if waiting {None} else {Some(10)},
+                "machine_lock_rule": if waiting {"unknown-private-value"} else {"browser"},
                 "lock_trace":{"id":id,"truncated":false,"spans":[span]}});
             counts.observe(serde_json::from_value(row).ok());
         }
@@ -351,5 +356,7 @@ fn match_across_logs_and_report_unknown_owners_separately() {
         assert_eq!(v["matched_spans"], 1);
         assert_eq!(v["top"][0]["holder_id"], 4);
         assert_eq!(v["top"][0]["waiter_id"], 3);
+        assert_eq!(v["top"][0]["holder_rule"], "browser");
+        assert!(v["top"][0].get("waiter_rule").is_none());
     }
 }

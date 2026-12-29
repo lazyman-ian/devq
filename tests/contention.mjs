@@ -1,11 +1,11 @@
 // Real competing processes, release notifications and interrupted waiters.
 // A private fixture owns every command, lock, history row and sensor reading.
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { invoke, queue, touch, until, writeJson } from './support.mjs'
+import { devq, invoke, queue, touch, until, writeJson } from './support.mjs'
 
 const node = process.execPath
 const build = ['go', 'build']
@@ -80,6 +80,32 @@ function fixture(t) {
   }
 }
 
+test('fixture proposals only appear in explicit previews and never replace locks', t => {
+  const q = fixture(t)
+  const cwd = q.worktree('repo')
+  const policy = q.path('proposal.json')
+  const program = q.path('devq')
+  symlinkSync(devq, program)
+  q.env.DEVQ_FIXTURE_POLICY = policy
+  writeJson(policy, { version: 2, name: 'checks', rules: [{
+    id: 'quota', match: { manager: 'pnpm', script: 'test:quota', marker: '.devq/isolated-ports' },
+    require: 'shared-service',
+  }] })
+  const args = ['pnpm', 'run', 'test:quota']
+  const preview = ['why', '--json', '--rules', '--', ...args]
+  const { rule_trace, ...actual } = JSON.parse(invoke(preview, { program, cwd, env: q.env }))
+  assert.deepEqual(actual, q.explain(args, { cwd }))
+  assert.deepEqual(actual.locks, [])
+  assert.deepEqual(rule_trace.shadow, {
+    covered: true, reason: 'script', rule_ids: ['quota'],
+    actual: [], candidate: ['worktree'], changed: true,
+  })
+  writeFileSync(policy, ' '.repeat(65537))
+  invoke(preview, { program, cwd, env: q.env, code: 64 })
+  assert.deepEqual(q.explain(args, { cwd }), actual)
+  assert.equal(existsSync(q.log), false)
+})
+
 test('a timed-out request can be matched only after the holder reports', async t => {
   const q = fixture(t)
   const owner = q.launch(held('owner'), exclusive)
@@ -102,6 +128,9 @@ test('a timed-out request can be matched only after the holder reports', async t
   assert.equal(match.scope, 'machine')
   assert.equal(match.holder_shared, false)
   assert.equal(match.holder_tool, 'node-script')
+  assert.equal(match.holder_rule, 'explicit')
+  assert.equal(match.waiter_rule, 'explicit')
+  assert.equal(timedOut.machine_lock_rule, 'explicit')
   assert.ok(match.held_ms >= match.overlap_ms && match.overlap_ms > 0)
   assert.ok(!JSON.stringify(heldTrace).includes(q.root))
   assert.equal(q.status().pool.busy, 0)
@@ -491,6 +520,56 @@ function workerHistory(q, counts) {
   }
 }
 
+test('short CPU trial waits for a real CPU deficit and retains the full claim', async t => {
+  const q = fixture(t)
+  const earlier = Date.now() / 1000 - 300
+  q.runs(build, { workers: 6, cpu_cores: 6.64, sustained_cores: 6.7, run_ms: 5000, queued_at: earlier }, 1)
+  q.runs(build, { workers: 6, cpu_cores: 5.2, sustained_cores: 5.6, run_ms: 4400 }, 5)
+  q.hold(slot, '[2,1024,1]')
+  q.sensor(30) // 6 live cores, 8 unreserved
+  assert.equal(q.explain(build).short_cpu_trial, undefined)
+  writeJson(q.config, { adaptive: { history: { short_cpu_trial: true } } })
+  const info = q.explain(build)
+  assert.deepEqual(info.short_cpu_trial, {
+    original_cores: 7, required_cores: 6, after_cpu_wait_ms: 10000,
+  })
+  assert.equal(info.settled_cores, 7)
+  assert.equal(q.explain(build, exclusive).short_cpu_trial, undefined)
+  const cancelled = q.launch(build)
+  await cancelled.until('cpu-wait')
+  assert.equal((await q.waiting()).jobs[0].required_cores, 7)
+  await q.cancel(cancelled)
+  assert.notEqual(q.last().decision, 'short-cpu-trial')
+  const job = q.launch(build, { options: ['--max-wait=25s'] })
+  await job.until('cpu-wait')
+  const [, row] = await q.finished(job, 28000)
+  assert.equal(row.decision, 'short-cpu-trial')
+  assert.deepEqual(row.short_cpu_trial, info.short_cpu_trial)
+  assert.ok(row.blocked_ms['cpu-wait'] >= 10000)
+  assert.equal(row.blocked_sample['cpu-wait'].required_cores, 7)
+  assert.deepEqual([row.required_cores, row.request_cores, row.room_cores], [6, 7, 6])
+  assert.ok(row.workers <= 6)
+  assert.equal((await q.waiting()).count, 0)
+})
+
+test('short CPU trial requires live evidence and excludes failed or signalled children', t => {
+  const q = fixture(t)
+  writeJson(q.config, { adaptive: { history: { short_cpu_trial: true } } })
+  q.runs(build, { workers: 6, cpu_cores: 6.5, sustained_cores: 6.5, queued_at: Date.now() / 1000 - 100 }, 1)
+  q.runs(build, { workers: 6, cpu_cores: 5.2, sustained_cores: 5.6 }, 5)
+  const log = readFileSync(q.log)
+  q.review()
+  assert.equal(q.explain(build).short_cpu_trial.required_cores, 6)
+  writeFileSync(q.log, '')
+  assert.equal(q.explain(build).prediction.samples, 6)
+  assert.equal(q.explain(build).short_cpu_trial, undefined)
+  for (const [exit_code, signal] of [[1, null], [143, 15]]) {
+    writeFileSync(q.log, log)
+    q.runs(build, { queued_at: Date.now() / 1000 - 3, wait_ms: 0, peak_mib: null, exit_code, signal }, 1)
+    assert.equal(q.explain(build).short_cpu_trial, undefined)
+  }
+})
+
 test('lower worker point can fit after waiting without weakening pressure', async t => {
   const q = fixture(t)
   workerHistory(q, [1, 5, 5])
@@ -615,9 +694,17 @@ test('concurrent jobs split open capacity without serializing', async t => {
   for (const [, tag] of jobs) await q.ready(tag)
   assert.equal(q.status().pool.busy, 4)
   for (const holder of jobs) await q.release(holder)
-  const workers = q.records().map(row => row.workers)
-  assert.equal(workers.reduce((a, b) => a + b), 10)
-  assert.ok(Math.max(...workers) - Math.min(...workers) <= 1)
+  // A quiet holder can return CPU before the last waiter starts. Its original
+  // worker count stays fixed. Check the budget and fair share at each grant.
+  const grants = q.records().sort((a, b) => a.active - b.active)
+  assert.deepEqual(grants.map(row => row.active), [0, 1, 2, 3])
+  for (const row of grants) {
+    const room = 10 - Math.ceil(row.reserved_cores)
+    assert.equal(row.room_cores, room)
+    assert.equal(row.workers, Math.ceil(room / (jobs.length - row.active)))
+    assert.equal(row.request_cores, row.workers)
+    assert.ok(row.reserved_cores + row.request_cores <= 10)
+  }
 })
 
 test('compound burst starts beside an existing claim', async t => {

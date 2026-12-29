@@ -2,7 +2,7 @@ devq   Share a build and test budget across projects on macOS
 
 Usage
   devq [--single|--exclusive] [--max-wait DURATION] [--] command [args...]
-  devq why [--json] [--single|--exclusive] [--max-wait DURATION] -- command
+  devq why [--json [--rules]] [--single|--exclusive] [--max-wait DURATION] -- command
 
 Inspect
   devq status [--watch] [--json]                  Show pool, lock and pressure waits
@@ -23,6 +23,7 @@ Examples
   devq why -- pnpm test
   devq status --watch
   devq why --json -- cargo test
+  devq why --json --rules -- swift test
   DEVQ_OUTPUT=agent devq status --watch
 
 Options
@@ -44,6 +45,10 @@ DSH Desktop can share the Claude Code hook via its plugin.
 Use -- before a command named init, doctor, why, plugins or status.
 Keep Git and publishing separate. --single caps workers at one.
 --exclusive requests the machine lock. Both use the same pool.
+Use devq why --json to inspect machine_lock_rule and short_cpu_trial eligibility.
+The optional adaptive.history.short_cpu_trial setting defaults to false. It can
+lower the live CPU threshold by one core after 10s of CPU wait for stable short
+jobs. The pool still reserves the full amount.
 --max-wait limits queue time across locks and pool admission. Use a positive whole
 duration such as 250ms, 30s or 2m. Default unlimited. On expiry devq reports
 "queue timeout, command not started" on stderr and exits 124. Running commands

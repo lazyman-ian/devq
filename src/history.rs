@@ -13,7 +13,7 @@ pub use recent::recent;
 mod related;
 pub use related::{fallback, related_keys};
 mod startup;
-pub use startup::{cold_start, scope_key};
+pub use startup::{cold_start, scope_key, short_cpu_target};
 mod review;
 #[cfg(test)]
 mod tests;
@@ -29,6 +29,10 @@ pub fn history_policy(adaptive: &V) -> Result<V> {
     ensure!(
         cfg.is_object() && cfg.get("enabled").is_none_or(V::is_boolean),
         "history.enabled must be boolean"
+    );
+    ensure!(
+        cfg.get("short_cpu_trial").is_none_or(V::is_boolean),
+        "history.short_cpu_trial must be boolean"
     );
     for name in [
         "window",
@@ -320,6 +324,7 @@ pub struct Recent {
     pub shared: bool,
     pub demand: f64,
     pub retry: bool,
+    pub last_failure: f64,
     pub prior: Vec<V>,
 }
 
@@ -381,7 +386,19 @@ pub fn scoped_runs(
     let mut latest = 0.;
     let mut demand = 0.;
     let mut retry = false;
+    let mut last_failure = 0_f64;
+    let trial = cfg["short_cpu_trial"] == true;
     let mut select = |r: V| {
+        // Failed or signalled children can lack resource measurements. A
+        // cancellation before launch says nothing about the workload.
+        if trial
+            && r["profile"] == key
+            && r["run_ms"].is_number()
+            && (r["exit_code"] != 0 || truthy(&r["signal"]))
+        {
+            last_failure =
+                last_failure.max(r["finished_at"].as_f64().unwrap_or_else(|| finished(&r)));
+        }
         if r["pressure_test"] == true || !observation(&r, cfg, now) {
             return;
         }
@@ -401,7 +418,14 @@ pub fn scoped_runs(
             prior.push(r);
         }
     };
-    saved.into_iter().for_each(&mut select);
+    for mut sample in saved {
+        // The daily snapshot omits failures. Only a matching live record
+        // (which wins in window's deduplication) may qualify for the trial.
+        if trial && sample["profile"] == key {
+            sample["review_only"] = json!(true);
+        }
+        select(sample);
+    }
     let _ = logs::visit_rows(paths, &keys, select);
     let mut rows = window(exact, cfg);
     let min = cfg["min_samples"].as_u64().unwrap() as usize;
@@ -446,6 +470,7 @@ pub fn scoped_runs(
         daily: count,
         shared,
         retry,
+        last_failure,
         demand,
     }
 }

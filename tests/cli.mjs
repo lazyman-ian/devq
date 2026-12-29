@@ -18,6 +18,20 @@ function cli(t) {
   }
 }
 
+test('why --rules requires JSON and never consumes options past the separator', t => {
+  const { call } = cli(t)
+  call(['why', '--rules', '--', 'true'], { code: 64 })
+  call(['why', '--rules', '--rules', '--json', '--', 'true'], { code: 64 })
+  const direct = JSON.parse(call(['why', '--rules', '--json', '--', '/usr/bin/git', 'status']))
+  assert.equal(direct.lane, 'direct')
+  assert.deepEqual(direct.rule_trace, { version: 1, sources: [], resources: [], route: direct.reason })
+  const args = ['--', 'pnpm', 'test:e2e', '--rules']
+  const plain = JSON.parse(call(['why', '--json', ...args]))
+  assert.equal(plain.rule_trace, undefined)
+  assert.equal(plain.machine_lock_rule, 'shared-service')
+  assert.equal(call(['--', '/usr/bin/printf', '%s', '--rules'], { env: { DEV_LIMIT_ACTIVE: '1' } }), '--rules')
+})
+
 test('clean install and legacy entry', t => {
   const { call, legacy, config, legacyConfig } = cli(t)
   const version = call(['--version'])

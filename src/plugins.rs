@@ -15,6 +15,19 @@ use std::{
 
 const MAX_BYTES: u64 = 64 * 1024;
 
+#[cfg(any(test, feature = "fixtures"))]
+pub(crate) mod proposal;
+
+fn valid_name(name: &str) -> bool {
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").unwrap());
+    NAME.is_match(name)
+}
+
+fn valid_marker(marker: &str) -> bool {
+    !marker.contains(['\\', '\0']) && marker.split('/').all(|s| !matches!(s, "" | "." | ".."))
+}
+
 #[derive(Default)]
 pub struct Registry(Vec<Plugin>);
 
@@ -26,6 +39,8 @@ pub struct Effects {
     pub hook: bool,
     pub isolated_ports: bool,
     pub port_markers: Vec<String>,
+    /// Present only for an explicit rule explanation, never in timing records.
+    pub sources: Option<Vec<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -100,8 +115,7 @@ impl Rule {
         );
         if let Some(marker) = &self.marker {
             ensure!(
-                !marker.contains(['\\', '\0'])
-                    && marker.split('/').all(|s| !matches!(s, "" | "." | "..")),
+                valid_marker(marker),
                 "marker must be a relative file below the worktree root"
             );
         }
@@ -158,7 +172,7 @@ pub(crate) fn marker_present(root: &Path, marker: &str) -> bool {
     path.is_file()
 }
 
-fn read_plugin(path: &Path) -> Result<Plugin> {
+pub(crate) fn read_document(path: &Path) -> Result<Vec<u8>> {
     // Refuse symbolic links and avoid blocking on named pipes.
     let file = fs::OpenOptions::new()
         .read(true)
@@ -168,11 +182,13 @@ fn read_plugin(path: &Path) -> Result<Plugin> {
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_BYTES, "plugin exceeds 64 KiB");
-    let plugin: Plugin = serde_json::from_slice(&bytes)?;
+    Ok(bytes)
+}
+
+fn read_plugin(path: &Path) -> Result<Plugin> {
+    let plugin: Plugin = serde_json::from_slice(&read_document(path)?)?;
     ensure!(plugin.version == 1, "unsupported plugin version");
-    static NAME: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").unwrap());
-    ensure!(NAME.is_match(&plugin.name), "invalid plugin name");
+    ensure!(valid_name(&plugin.name), "invalid plugin name");
     ensure!(!plugin.rules.is_empty(), "empty rules");
     for (index, rule) in plugin.rules.iter().enumerate() {
         rule.validate()
@@ -223,7 +239,14 @@ impl Registry {
     }
 
     pub fn matches(&self, args: &[String], root: Option<&Path>) -> Effects {
-        let mut effects = Effects::default();
+        self.evaluate(args, root, false)
+    }
+
+    pub fn evaluate(&self, args: &[String], root: Option<&Path>, trace: bool) -> Effects {
+        let mut effects = Effects {
+            sources: trace.then(Vec::new),
+            ..Default::default()
+        };
         let Some((program, rest)) = args.split_first() else {
             return effects;
         };
@@ -233,11 +256,23 @@ impl Registry {
         let mut seen = HashSet::new();
         for plugin in self.0.iter().filter(|p| p.enabled) {
             let mut matched = false;
-            for rule in &plugin.rules {
+            for (index, rule) in plugin.rules.iter().enumerate() {
                 if !rule.matches(command, rest, root) {
                     continue;
                 }
                 matched = true;
+                if let Some(sources) = &mut effects.sources {
+                    let fields: Vec<_> = [
+                        ("max_workers", rule.max_workers.is_some()),
+                        ("worker_env", !rule.worker_env.is_empty()),
+                        ("hook", rule.hook),
+                        ("isolated_ports", rule.isolated_ports),
+                    ]
+                    .into_iter()
+                    .filter_map(|(key, on)| on.then_some(key))
+                    .collect();
+                    sources.push(json!({"plugin":plugin.name,"rule":index+1,"effects":fields}));
+                }
                 if let Some(cap) = rule.max_workers {
                     effects.max_workers = Some(cap.min(effects.max_workers.unwrap_or(cap)));
                 }

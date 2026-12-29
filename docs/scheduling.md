@@ -102,6 +102,28 @@ intervals, using a resource key and lock mode without a path or PID.
 `truncated_traces` counts jobs that dropped intervals. `untraced_wait_jobs`
 counts jobs with lock wait time but no retained wait interval.
 
+### Why a job takes the machine lock
+
+`devq why --json -- <command>` includes `machine_lock_rule` for planned
+exclusive machine access. Timing records capture the rule at execution,
+including a fallback if a device group lock cannot be opened. Look at
+`holder_rule` and `waiter_rule` on the corresponding machine overlaps in
+`lock_contention.top`. Shared readers and older records may lack a label.
+
+| Rule | What to check |
+| --- | --- |
+| `explicit` | The caller requested `--exclusive`. Check which resource it protects. |
+| `git-push`, `nested-suite`, `shared-service` | Check whether the projects have [independent ports](plugins.md) and separate output directories. |
+| `browser` | Check [browser isolation](plugins.md#browser-locks), including profiles and endpoint overrides. |
+| `device`, `compound-device` | Check whether the invocation identifies one supported device group. |
+| `mobile-fallback` | A device group lock was inaccessible at runtime. Check access to the shared queue directory. |
+
+Look for `different_worktrees: true` to find machine conflicts where both
+traces identify distinct worktree locks. Missing or ambiguous keys leave
+the field absent. Labels record a matching rule without storing arguments
+or paths. Confirm that ports, profiles and other resources are independent
+before narrowing a lock.
+
 ## Worker limits
 
 For direct Cargo builds and tests, devq caps positive `-j` and `--jobs` values.
@@ -131,6 +153,35 @@ core budget after active reservations. Starts in the last two seconds also
 count against live headroom while the sample catches up. At 70% CPU or fair
 thermal pressure, new jobs get at most two workers. Serious heat allows one
 worker only when the pool is empty. At 85% CPU or critical heat, new jobs wait.
+
+### Optional short-job CPU trial
+
+Set `adaptive.history.short_cpu_trial` to `true` in the configuration file
+to try this rule. It defaults to `false` and requires history. Use
+`devq why --json -- <command>` to see `short_cpu_trial` for a candidate.
+The regular thresholds stay visible in `required_cores` and `settled_cores`.
+
+The trial needs at least six complete successful runs of the exact command
+in the same directory, or the configured sample minimum if higher. All
+samples must still appear in the timing log tails. The daily snapshot
+alone omits failed attempts and cannot qualify a job. In the
+history window, durations must be 1–10 seconds and the longest at most twice
+the shortest. At least 80% of the runs, including the latest two, must fit
+the lower threshold for both average and sustained CPU. A visible failure
+since the first sample, detected native parallelism, extra CPU demand, worker scaling, pressure tests
+and resource locks exclude the trial.
+
+After 10 seconds of cumulative `cpu-wait`, a job requiring at least three
+cores may start with one fewer live core if the full reservation still
+fits the pool. CPU must be below `reduce_at`, thermal state nominal or fair,
+and memory pressure normal. Slot, swap, memory and queue priority checks
+still apply. No trial grant uses backfill or an older job's reservation.
+For a 7-core forecast, a trial start can use 6 live cores and still reserve
+7. Its timing record shows `decision: "short-cpu-trial"`, `required_cores: 6`,
+`request_cores: 7` and the original thresholds under `short_cpu_trial`.
+Compare queue time, runtime and competing jobs before enabling it more widely.
+
+### Memory headroom
 
 Memory must fit after subtracting the protected amount and running reservations
 from available memory. The fraction of physical RAM remaining also limits

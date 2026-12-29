@@ -20,9 +20,14 @@ export function writeJson(path, value) {
   renameSync(path + '.tmp', path)
 }
 
-function temporary(t) {
+function temporary(t, children = []) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'devq-')))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  t.after(async () => {
+    // A child that starts just after a readiness timeout can still write
+    // here. Close its process group and pipes before removing the directory.
+    await Promise.all(children.map(stop => stop()))
+    rmSync(root, { recursive: true, force: true })
+  })
   return root
 }
 
@@ -49,7 +54,7 @@ export async function until(predicate, message, timeout = 3000, interval = 10) {
   }
 }
 
-export function start(t, args, options) {
+export function start(t, args, options, children) {
   const child = spawn(devq, args, { ...options, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
   // A failed signal-forwarding test can leave a descendant holding the pipes
   // after the immediate child exits. Keep the group until both streams close.
@@ -81,7 +86,7 @@ export function start(t, args, options) {
   }
   child.stdout.setEncoding('utf8').on('data', data => { job.out += data })
   child.stderr.setEncoding('utf8').on('data', data => { job.err += data })
-  t.after(async () => {
+  const stop = async () => {
     if (job.running()) {
       try {
         process.kill(-child.pid, 'SIGKILL')
@@ -90,12 +95,15 @@ export function start(t, args, options) {
       }
     }
     await closed
-  })
+  }
+  if (children) children.push(stop)
+  else t.after(stop)
   return job
 }
 
 export function queue(t, { config = { workers: 3 }, stubPath = false } = {}) {
-  const root = temporary(t)
+  const children = []
+  const root = temporary(t, children)
   const home = join(root, 'home')
   const log = join(home, '.local/state/dev-limit/timings.jsonl')
   const policy = join(home, '.config/devq/config.json')
@@ -123,7 +131,7 @@ export function queue(t, { config = { workers: 3 }, stubPath = false } = {}) {
     return inspect(['--explain', ...(mode ? [mode] : []), '--', ...args], cwd)
   }
   function launch(args, { cwd = root, mode, options = mode ? [mode] : [] } = {}) {
-    return start(t, [...options, '--', ...args], { cwd, env })
+    return start(t, [...options, '--', ...args], { cwd, env }, children)
   }
   function runs(args, changes, count = 3) {
     const { kind } = explain(args)

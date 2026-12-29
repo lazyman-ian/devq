@@ -20,6 +20,7 @@ use serde_json::{json, Value as V};
 use std::{fs::File, path::Path};
 
 const RECHECK: f64 = 2.0;
+pub(crate) const SHORT_CPU_WAIT_MS: u64 = 10_000;
 
 // Quarter cores and additional memory headroom in MiB. Workers stay integral.
 pub type Claim = (usize, u64);

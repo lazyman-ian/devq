@@ -292,6 +292,20 @@ test('nested job inherits the budget and only the outer job is timed', async t =
   assert.equal(q.records().length, 1)
 })
 
+test('queue teardown closes live children before removing their working directory', async () => {
+  const cleanup = []
+  const q = queue({ after: fn => cleanup.push(fn) })
+  const child = q.launch([...hold, 'start', 'go'], { mode: '--single' })
+  try {
+    await q.ready(join(q.root, 'start'))
+    await cleanup.shift()()
+    assert.equal(child.running(), false)
+    assert.ok(!existsSync(q.root))
+  } finally {
+    for (const stop of cleanup) await stop()
+  }
+})
+
 test('direct termination forwards and records the signal', async t => {
   const q = queue(t)
   const child = q.launch([...hold, 'start', 'go'], { mode: '--single' })
