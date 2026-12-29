@@ -1,5 +1,6 @@
 //! One foreground session. Trends are bounded, and never written to disk.
-use super::{coverage, duration, locks, pressure, text, wait_reason, Style, V};
+mod history;
+use super::{duration, locks, pressure, text, wait_reason, Style, V};
 use std::collections::VecDeque;
 
 const SAMPLES: usize = 60;
@@ -109,11 +110,21 @@ fn bar(style: Style, used: &V, total: &V, width: usize) -> String {
     )
 }
 
+// Keep both column dividers aligned. At 100 usable cells the 24 bars can
+// each occupy two cells, leaving at least 48 for the comparison table.
+fn columns(width: usize) -> (usize, usize) {
+    let right = if width >= 100 {
+        48
+    } else {
+        (width - 52).clamp(24, 34)
+    };
+    (width - right - 4, right)
+}
+
 fn resources(v: &V, s: Style, width: usize) -> Vec<Vec<String>> {
     let p = &v["pool"];
     let wide = width >= 72;
-    let left = if wide { width * 3 / 5 } else { width };
-    let right = if wide { width - left - 4 } else { width };
+    let (left, right) = if wide { columns(width) } else { (width, width) };
     let meter = |name: &str, used: &V, total: &V, value: String| {
         let n = left.saturating_sub(7 + 21);
         let line = if n >= 6 {
@@ -183,32 +194,8 @@ fn resources(v: &V, s: Style, width: usize) -> Vec<Vec<String>> {
     blocks
 }
 
-fn recent(hour: &V, s: Style, width: usize) -> Option<Vec<String>> {
-    let n = hour["started"]["count"].as_u64()?;
-    let mut rows = vec![section(
-        s,
-        &format!("Last hour{}", coverage(hour)),
-        "",
-        width,
-    )];
-    let mut summary = format!("{n} started");
-    if n > 0 {
-        summary += &format!("   P95 wait {}", duration(&hour["started"]["p95_ms"]));
-        let max = format!("   max {}", duration(&hour["max_ms"]));
-        if summary.len() + max.len() <= width {
-            summary += &max;
-        }
-    }
-    if let Some(stopped) = hour["unstarted"].as_u64().filter(|&n| n > 0) {
-        let stopped = format!("   {stopped} unstarted");
-        if summary.len() + stopped.len() <= width {
-            summary += &stopped;
-        } else {
-            rows.push(summary);
-            summary = stopped.trim().into();
-        }
-    }
-    rows.push(summary);
+fn waits(hour: &V, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
     let waits = &hour["waits"]["started"];
     let mut totals = Vec::new();
     for (key, label) in [
@@ -227,7 +214,7 @@ fn recent(hour: &V, s: Style, width: usize) -> Option<Vec<String>> {
         } else {
             ""
         };
-        let mut line = format!("Started waits{partial}");
+        let mut line = format!("1h waits{partial}");
         for total in totals {
             if line.len() + 3 + total.len() > width {
                 rows.push(line);
@@ -237,7 +224,7 @@ fn recent(hour: &V, s: Style, width: usize) -> Option<Vec<String>> {
         }
         rows.push(line);
     }
-    Some(rows)
+    rows
 }
 
 impl Trends {
@@ -315,7 +302,7 @@ impl Trends {
         } else {
             String::new()
         };
-        let mut header = format!(
+        let header = format!(
             "{}{live}  {}  {}",
             s.title("devq"),
             if busy.is_number() {
@@ -329,9 +316,14 @@ impl Trends {
                 pending
             }
         );
-        if width >= 65 {
-            header += &format!("    max {} workers", text(&v["workers"]));
-        }
+        let clock = if width >= 65 {
+            format!(
+                "{}    {clock}",
+                s.muted(&format!("max {} workers", text(&v["workers"])))
+            )
+        } else {
+            clock
+        };
         let mut blocks = vec![vec![pair(&header, &clock, width)]];
         if let Some(head) = waiting["jobs"].get(0) {
             let mut rows = Vec::new();
@@ -364,14 +356,30 @@ impl Trends {
         }
         let activity = self.activity(s, width);
         let resources = resources(v, s, width);
-        if height < 16 {
+        let room = height.saturating_sub(1 + blocks.iter().map(Vec::len).sum::<usize>());
+        let history_room = room.saturating_sub(activity.len());
+        let free = history_room.saturating_sub(resources.iter().map(Vec::len).sum::<usize>());
+        let compact = free < 4;
+        let history = history::rows(
+            &v["recent_hour"],
+            &v["recent_day"],
+            s,
+            width,
+            if compact { history_room } else { free },
+        );
+        if compact {
             blocks.push(activity);
+            if !history.is_empty() {
+                blocks.push(history);
+            }
             blocks.extend(resources);
         } else {
             blocks.extend(resources);
             blocks.push(activity);
+            if !history.is_empty() {
+                blocks.push(history);
+            }
         }
-        blocks.extend(recent(&v["recent_hour"], s, width));
         let quit = if keys { "q  Quit" } else { "Ctrl-C  Quit" };
         let footer = pair(
             &s.title(quit),
@@ -421,6 +429,8 @@ mod tests {
             "recent_hour":{"limited":true,"started":{"count":62,"p95_ms":6100},"max_ms":80000,
                 "waits":{"started":{"lock_ms":126561,"pressure_ms":15118,"partial":true}},
                 "unstarted":1,"lock_contention":{"top":[{"holder_id":123456789}]}},
+            "recent_day":{"started":{"count":1809,"p95_ms":11800},"max_ms":131200,"unstarted":22,
+                "buckets":[12,8,5,1,0,0,0,0,4,30,46,60,24,132,170,170,161,230,125,96,188,160,125,62]},
             "latest_review":{"date":"2001-01-02"}})
     }
 
@@ -445,12 +455,17 @@ mod tests {
             "machine shared",
             "ios-device",
             "12.5%",
-            "Last hour (partial)",
-            "62 started",
-            "P95 wait 6.1s",
-            "max 1m 20s",
-            "1 unstarted",
-            "Started waits (partial)",
+            "Last hour*",
+            "Last 24h",
+            "* partial",
+            "P95 wait",
+            "6.1s",
+            "11.8s",
+            "1m 20s",
+            "2m 11s",
+            "Finished/h",
+            "peak 230",
+            "1h waits (partial)",
             "locks 2m 06s",
             "pressure 15.1s",
             "q  Quit",
@@ -478,10 +493,10 @@ mod tests {
     fn completed_wait_totals_do_not_double_count_swap() {
         let hour = json!({"started":{"count":1,"p95_ms":750},"max_ms":750,
             "waits":{"started":{"memory_ms":500,"swap_ms":200,"fairness_ms":250}}});
-        let rows = recent(&hour, Style::default(), 80).unwrap();
+        let rows = waits(&hour, 80);
         assert_eq!(
             rows.last().unwrap(),
-            "Started waits   memory 500ms   fairness 250ms"
+            "1h waits   memory 500ms   fairness 250ms"
         );
     }
 
@@ -506,13 +521,14 @@ mod tests {
         assert!(!missing.contains("0.0%") && !missing.contains("Last hour"));
         let zero = trends.render(
             &json!({"cpu_pct":0,"waiting":{"count":0},"pool":{"busy":0},
-            "recent_hour":{"started":{"count":0}}}),
+            "recent_hour":{"started":{"count":0}, "unstarted":0},
+            "recent_day":{"started":{"count":0}, "unstarted":0, "buckets":vec![0;24]}}),
             Style::default(),
             (100, 24),
             true,
         );
-        assert!(zero.contains("?─") && zero.contains("0.0%") && zero.contains("0 started"));
-        assert!(!zero.contains("P95") && !zero.contains("Oldest"));
+        assert!(zero.contains("?─") && zero.contains("0.0%") && zero.contains("Last 24h"));
+        assert!(zero.contains("peak 0") && !zero.contains("Oldest"));
     }
 
     #[test]

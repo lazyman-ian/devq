@@ -54,6 +54,14 @@ test('interactive status samples live pressure and restores the terminal on q an
   const q = queue(t)
   const cli = join(q.root, 'devq')
   symlinkSync(devq, cli)
+  const now = Date.now() / 1000
+  mkdirSync(join(q.home, '.local/state/dev-limit'), { recursive: true })
+  writeFileSync(q.log, [[300, 150], [4000, 2300], [5000, null], [90000, 59000]].map(([age, wait]) =>
+    JSON.stringify({ lane: 'pool', queued_at: now - age - 90, finished_at: now - age,
+      wait_ms: wait ?? 5000, run_ms: wait === null ? null : 1000 })).join('\n') + '\n')
+  const reportJson = q.status()
+  assert.equal(reportJson.recent_hour.started.count, 1)
+  assert.equal('recent_day' in reportJson, false)
   const redirected = q.terminal(['/bin/sh', '-c', 'exec "$@" </dev/null', 'sh', cli, 'status'])
   const report = await redirected.finish(0, 5000)
   assert.match(report, /active/)
@@ -68,6 +76,9 @@ test('interactive status samples live pressure and restores the terminal on q an
       assert.ok(term.out.includes(text), term.err || term.out)
     }
     await see('normal')
+    await see('q  Quit')
+    assert.match(term.out, /Last hour\s+1\s+150ms\s+150ms\s+0/)
+    assert.match(term.out, /Last 24h\s+2\s+2\.3s\s+2\.3s\s+1/)
     assert.match(term.out, /\x1b\[\?1049h/)
     if (args.length) {
       q.sensor(95, { memory: 'critical' })
