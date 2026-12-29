@@ -30,6 +30,7 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: node --test .github/test_review.mjs .github/test_retry_macos.mjs
+      - run: node --test scripts/performance/*.test.mjs
 
   dependencies:
     name: Review dependency changes
