@@ -50,10 +50,11 @@ as macOS reports an unlock. Another reader may still hold the lock, so
 the job must acquire it before proceeding. This also works with older
 devq releases that close the same lock file.
 
-Timed resource waits still retry every 20 ms for the first 500 ms and
-up to every 60 ms thereafter, even if notifications are unavailable.
-The final 100 ms use the shorter interval. Without a deadline, devq
-blocks on the lock.
+If notifications are unavailable or eight notifications leave the job
+blocked, it continues on the regular retry timer. Timed resource waits
+use a 20 ms timer for the first 500 ms, then up to 60 ms between retries.
+The final 100 ms use the shorter interval. Without a deadline, devq blocks
+on the lock.
 
 The submitting terminal reports lock scope or the reason for waiting,
 elapsed milliseconds and CPU and memory needs versus room on stderr.
@@ -148,6 +149,19 @@ traces identify distinct worktree locks. Missing or ambiguous keys leave
 the field absent. Labels record a matching rule without storing arguments
 or paths. Confirm that ports, profiles and other resources are independent
 before narrowing a lock.
+
+If only one step needs exclusive access, run independent preparation
+in its own queue slot. For example, a build that writes only to a private
+directory can finish before a check takes over a shared preview server.
+
+```sh
+devq -- ./build-private.sh && devq --exclusive -- ./check-preview.sh
+```
+
+Each invocation waits for admission separately. Another job can run
+between them. Keep one outer lock if a step leaves a server running,
+changes shared state or needs uninterrupted access through cleanup.
+Nested calls inherit the outer budget and cannot change its locks.
 
 ## Worker limits
 

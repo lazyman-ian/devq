@@ -130,11 +130,19 @@ fn wait_with_retry(
             Some((commands::MACHINE, _)) => Watch::unlock(file).ok(),
             _ => None,
         });
+        // Even a status probe can drop a shared lock. Bound the extra
+        // retries per conflict while allowing a burst of eight jobs to drain.
+        let mut hints_left = 8;
         while !acquire(file, mode, false)? {
             let now = super::monotonic();
             let elapsed = resource.map(|(_, start)| now - start);
             let delay = retry_delay(elapsed, (deadline - now).max(0.));
-            events.wait(delay, delay)?;
+            if events.wait(delay, delay)? {
+                hints_left -= 1;
+                if hints_left == 0 {
+                    events = ReleaseEvents(None);
+                }
+            }
             wait.check()?;
         }
     } else {
@@ -404,6 +412,7 @@ mod tests {
         assert!(project.conflicts(project));
         assert!(!project.conflicts(scopes("dev-limit-worktree-000000000000aaab.lock")));
     }
+
     #[test]
     fn machine_unlock_wakes_on_each_reader_but_only_flock_grants_access() -> Result<()> {
         let _guard = crate::child::TEST_PROCESS_FDS.read().unwrap();
