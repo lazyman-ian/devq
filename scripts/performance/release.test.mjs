@@ -3,10 +3,11 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { anchor, pinned } from './compare.mjs'
+import { anchor } from './compare.mjs'
 import { benchmark, evaluate, plan, writeReport } from './release.mjs'
 import { samples, setWall } from './test-data.mjs'
 
+const pinned = 'a'.repeat(64)
 const fixed = {ref: anchor, sha: pinned}
 const head = 'c'.repeat(64)
 
@@ -14,13 +15,13 @@ test('only published stable ancestors in version order can become baselines', ()
   const tags = ['v2.10.0', 'v2.11.0-rc1', 'v2.8.0', 'v2.9.0', 'v2.13.0', 'v2.11.0']
   const ancestors = [fixed, ...tags.map((ref, i) => ({ref, sha: String(i).repeat(64)}))]
   const published = [anchor, ...tags.filter(t => t !== 'v2.11.0'), 'v2.10.1']
-  const result = plan(published, ancestors, head, 'v2.12.0')
+  const result = plan(published, ancestors, head, pinned, 'v2.12.0')
   assert.deepEqual(result.revisions.map(r => r.ref), [anchor, 'v2.8.0', 'v2.9.0', 'v2.10.0', 'v2.12.0'])
   assert.deepEqual(result.targets, [3, 0])
-  assert.deepEqual(plan([anchor], [fixed], head), {revisions: [fixed, {ref: 'candidate', sha: head}], targets: [0]})
-  assert.throws(() => plan([], [fixed], head), /anchor/)
-  assert.throws(() => plan([anchor], [{ref: anchor, sha: 'different'}], head), /anchor/)
-  assert.throws(() => plan([anchor], [fixed], head, 'v2.7.0-rc1'), /invalid release/)
+  assert.deepEqual(plan([anchor], [fixed], head, pinned), {revisions: [fixed, {ref: 'candidate', sha: head}], targets: [0]})
+  assert.throws(() => plan([], [fixed], head, pinned), /anchor/)
+  assert.throws(() => plan([anchor], [{ref: anchor, sha: 'different'}], head, pinned), /anchor/)
+  assert.throws(() => plan([anchor], [fixed], head, pinned, 'v2.7.0-rc1'), /invalid release/)
 })
 
 test('publish a summary and both files before returning the release status', t => {

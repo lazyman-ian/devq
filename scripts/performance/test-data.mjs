@@ -1,4 +1,4 @@
-import {anchor, pinned} from './compare.mjs';
+import {anchor} from './compare.mjs';
 
 export function samples() {
   const meta = {
@@ -16,7 +16,7 @@ export function samples() {
   function entry(ref, sha) {
     return {ref, sha, hash: 'binary-' + ref, legacy: false, hour: true, passes: [pass(), pass()]};
   }
-  const results = [entry(anchor, pinned), entry('previous', 'b'.repeat(64)), entry('candidate', 'c'.repeat(64))];
+  const results = [entry(anchor, 'a'.repeat(64)), entry('previous', 'b'.repeat(64)), entry('candidate', 'c'.repeat(64))];
   const control = {...structuredClone(results.at(-1)), ref: 'A/A'};
   return {meta, results, control};
 }

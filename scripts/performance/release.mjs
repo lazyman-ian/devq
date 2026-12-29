@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { anchor, gate, pinned, report } from './compare.mjs'
+import { anchor, gate, report } from './compare.mjs'
 import { formatReport } from './format.mjs'
 import { samplePrograms } from './sample.mjs'
 
@@ -14,16 +14,24 @@ const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim()
 const commit = ref => git('rev-parse', '--verify', '--end-of-options', ref + '^{commit}')
 const tagCommit = tag => commit('refs/tags/' + tag)
 
+// git rev-parse --short=32 'refs/tags/v2.6.0^{commit}'. Resolve the pin
+// independently of the tag and let Git supply the repository's full object ID.
+export function resolveAnchor(repo = '.') {
+  const matches = git('-C', repo, 'rev-parse', '--disambiguate=a4e18b70936b69a9e6a3b3aad622fc7d')
+  assert.match(matches, /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/, 'missing or ambiguous performance anchor')
+  return matches
+}
+
 // Never let a failed publication move the baseline. Only use published ancestors,
 // in version order, and resolve every tag to its commit before compiling anything.
-export function plan(published, ancestors, head, tag = '') {
+export function plan(published, ancestors, head, pinned, tag = '') {
   assert.ok(!tag || stable.test(tag), 'invalid release tag')
   const releases = new Set(published.filter(ref => stable.test(ref)))
   const history = ancestors.filter(({ref, sha}) =>
     releases.has(ref) && sha !== head && (!tag || ref.localeCompare(tag, 'en', {numeric: true}) < 0))
   history.sort((a, b) => a.ref.localeCompare(b.ref, 'en', {numeric: true}))
   const fixed = history.findIndex(r => r.ref === anchor)
-  assert.equal(history[fixed]?.sha, pinned, 'missing or changed performance anchor')
+  assert.ok(pinned && history[fixed]?.sha === pinned, 'missing or changed performance anchor')
   const targets = [...new Set([history.length - 1, fixed])]
   return { revisions: [...history, {ref: tag || 'candidate', sha: head}], targets }
 }
@@ -108,7 +116,8 @@ async function main([file, output, tag = '']) {
   const published = readFileSync(file, 'utf8').trim().split(/\r?\n/)
   const ancestors = git('tag', '--merged', 'HEAD').split('\n').filter(ref => stable.test(ref))
     .map(ref => ({ref, sha: tagCommit(ref)}))
-  const selection = plan(published, ancestors, head, tag)
+  const pinned = resolveAnchor()
+  const selection = plan(published, ancestors, head, pinned, tag)
   console.log('Verified', anchor, 'Git', git('rev-parse', '--show-object-format'), pinned)
   const evaluation = await benchmark(selection)
   return writeReport(output, evaluation, process.env.GITHUB_STEP_SUMMARY)
