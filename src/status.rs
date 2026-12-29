@@ -37,10 +37,10 @@ fn conflicts(path: &Path, mode: i32) -> Option<bool> {
     }
 }
 
-fn view(base: &Path, policy: &Policy, report: &V) -> V {
+fn view(base: &Path, policy: &Policy) -> V {
     let snap = host::vm_snapshot();
     let mut v = json!({"workers":policy.workers,"available_mib":snap.map(|s|s.0),"swapout_mib_total":snap.map(|s|s.1),
-        "memory":host::memory_level(),"thermal":host::thermal_level(),"latest_review":report,
+        "memory":host::memory_level(),"thermal":host::thermal_level(),
         "admitting":held(&base.with_file_name("dev-limit-admission.lock")),"machine_lock":held(&base.with_file_name("dev-limit-shared.lock"))});
     if v["machine_lock"] == false {
         v["machine_shared"] = json!(conflicts(
@@ -415,9 +415,9 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
     let ascii = std::env::var("DEVQ_ASCII").as_deref() == Ok("1");
     let mut last = None;
     let (mut deadline, mut review) = (0., V::Null);
-    let mut recent = V::Null;
-    let mut next_recent = 0.;
     let paths = history::log_paths(base);
+    let mut recent = history::RecentHour::new(&paths, terminal.is_some());
+    let mut next_recent = 0.;
     while child::received().is_none() {
         let start = monotonic();
         let stamp = wall();
@@ -425,12 +425,14 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
             review = history::latest_review(&paths);
             deadline = start + 30.;
         }
-        if start >= next_recent || recent.is_null() {
-            recent = history::recent(&paths, stamp);
+        if start >= next_recent || recent.summary.is_null() {
+            recent.refresh(stamp);
             next_recent = start + 10.;
         }
-        let mut v = view(base, policy, &review);
-        v["recent_hour"] = recent.clone();
+        let mut v = view(base, policy);
+        // Move both reports into the frame without cloning their nested objects.
+        v["latest_review"] = review.take();
+        v["recent_hour"] = recent.summary.take();
         if watch {
             let reading = Reading {
                 time: start,
@@ -445,14 +447,15 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
             last = Some(reading);
         }
         let mut stdout = io::stdout().lock();
-        if let Some(screen) = &terminal {
-            let frame = trends.render(&v, style, style.size(), screen.keys());
+        if let Some(screen) = &mut terminal {
+            let size = style.size();
+            let frame = trends.render(&v, style, size, screen.keys());
             let frame = if ascii {
                 dashboard::ascii(&frame)
             } else {
                 frame
             };
-            write!(stdout, "\x1b[H{frame}\x1b[J")?;
+            screen.paint(&mut stdout, size, frame)?;
         } else if json {
             writeln!(stdout, "{v}")?;
         } else {
@@ -463,6 +466,8 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
         if !watch {
             break;
         }
+        review = v["latest_review"].take();
+        recent.summary = v["recent_hour"].take();
         // poll, unlike thread::sleep, exits immediately on our interrupt signals.
         let remain = Duration::from_secs_f64((start + 2. - monotonic()).clamp(0., 2.));
         if let Some(screen) = &mut terminal {
@@ -710,11 +715,8 @@ mod tests {
         let p = Policy::parse(json!({})).unwrap();
         let machine = d.path().join("dev-limit-shared.lock");
         std::os::unix::fs::symlink("missing", &machine).unwrap();
-        let mut state = view(
-            &d.path().join("queue"),
-            &p,
-            &json!({"last_24h":{"light":{"count":5,"p95_ms":200}}}),
-        );
+        let mut state = view(&d.path().join("queue"), &p);
+        state["latest_review"] = json!({"last_24h":{"light":{"count":5,"p95_ms":200}}});
         assert_eq!(state["machine_lock"], V::Null);
         assert_eq!(state["pool"]["busy"], 0);
         assert_eq!(state["reserved_mib"], 0);

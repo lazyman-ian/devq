@@ -239,7 +239,7 @@ pub(super) fn review_at(paths: &[PathBuf], cfg: &V, now: f64) -> Result<V> {
         let valid = valid_key(&row) && measured(&row, cfg, now);
         if matches!(
             counts.observe(Timing::deserialize(&row).ok()),
-            Observation::Counted
+            Observation::Counted(_)
         ) {
             excluded += usize::from(!valid);
         }

@@ -402,7 +402,7 @@ impl Trends {
                 }
             })
             .collect::<Vec<_>>()
-            .join("\x1b[K\r\n")
+            .join(super::terminal::ROW_BREAK)
     }
 }
 

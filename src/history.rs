@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 mod conflicts;
 mod logs;
 mod recent;
-pub use recent::recent;
+#[cfg(test)]
+use recent::recent;
+pub use recent::RecentHour;
 mod related;
 pub use related::{fallback, related_keys};
 mod startup;
