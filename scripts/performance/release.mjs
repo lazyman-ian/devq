@@ -61,7 +61,7 @@ export function evaluate(raw, targets, omitted = []) {
   const {ref, sha} = model.rows.at(-1)
   if (omitted.length && verdict.decision === 'pass') verdict.decision = 'warn'
   const markdown = formatReport(model, targets, verdict) + (omitted.length
-    ? '\nHistory incomplete. Retried with just the required baselines after the full run failed. Omitted ' +
+    ? '\nHistory incomplete. Some historical builds failed. Omitted ' +
       omitted.join(', ') + '. See the job log.\n' : '')
   const result = {ref, sha, targets, omitted, ...verdict, ...model, samples: raw}
   return {markdown, result, exitCode: verdict.decision === 'block' ? 2 : 0}
@@ -81,30 +81,26 @@ export function writeReport(directory, evaluation, summary) {
   return exitCode
 }
 
-async function measure(revisions) {
+// A historical build can become incompatible with a newer toolchain.
+// Never retry or suppress a sampling error, control failure or mandatory build.
+export async function benchmark({revisions, targets}, compile = build, sample = samplePrograms) {
   const root = mkdtempSync(join(tmpdir(), 'devq-build-'))
   try {
-    return await samplePrograms(revisions.map(revision => build(root, revision)))
+    const programs = [], omitted = [], indices = []
+    for (const [i, revision] of revisions.entries()) {
+      try {
+        indices[i] = programs.length
+        programs.push(compile(root, revision))
+      } catch (error) {
+        if (i === revisions.length - 1 || targets.includes(i)) throw error
+        console.error('Historical build failed', revision.ref, error)
+        omitted.push(revision.ref)
+      }
+    }
+    return evaluate(await sample(programs), targets.map(i => indices[i]), omitted)
   } finally {
     rmSync(root, {recursive: true, force: true})
   }
-}
-
-// Older releases are useful context, but only the two baselines are mandatory.
-// Never retry a completed verdict or pool data from separate attempts.
-export async function benchmark({revisions, targets}, run = measure) {
-  let raw
-  try {
-    raw = await run(revisions)
-  } catch (error) {
-    const required = new Set([...targets, revisions.length - 1])
-    const omitted = revisions.filter((_, i) => !required.has(i)).map(r => r.ref)
-    if (!omitted.length) throw error
-    console.error(error)
-    const subset = revisions.filter((_, i) => required.has(i))
-    return evaluate(await run(subset), targets.map(i => subset.indexOf(revisions[i])), omitted)
-  }
-  return evaluate(raw, targets)
 }
 
 async function main([file, output, tag = '']) {

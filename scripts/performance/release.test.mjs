@@ -51,23 +51,45 @@ test('publish a summary and both files before returning the release status', t =
   assert.equal(error.mock.callCount(), 1)
 })
 
-test('optional history can fall back without dropping either baseline or a severe finding', async t => {
+test('a historical build can be omitted without dropping either baseline or a severe finding', async t => {
   t.mock.method(console, 'error', () => {})
   const revisions = [{ref: 'v1.0.0'}, fixed, {ref: 'previous'}, {ref: 'candidate'}]
   const input = {revisions, targets: [2, 1]}
+  const compile = (_, revision) => {
+    if (revision === revisions[0]) throw Error('obsolete build')
+    return revision
+  }
   for (const ms of [8, 10]) {
     const run = async list => {
-      if (list.length === 4) throw Error('obsolete build')
       assert.deepEqual(list, revisions.slice(1))
       const raw = samples()
       setWall(raw.results.at(-1), ms)
       setWall(raw.control, ms)
       return raw
     }
-    const output = await benchmark(input, run)
+    const output = await benchmark(input, compile, run)
     assert.deepEqual(output.result.targets, [1, 0])
     assert.equal(output.result.decision, ms === 8 ? 'warn' : 'block')
     assert.match(output.markdown, /Omitted v1.0.0/)
   }
-  await assert.rejects(benchmark(input, async () => { throw Error('failed baseline') }), /failed baseline/)
+})
+
+test('required builds and sampling errors fail immediately even with optional history', async () => {
+  const revisions = [{ref: 'v1.0.0'}, fixed, {ref: 'previous'}, {ref: 'candidate'}]
+  const input = {revisions, targets: [2, 1]}
+  for (const failed of revisions.slice(1)) {
+    let attempts = 0
+    const compile = (_, revision) => {
+      if (revision === failed && !attempts++) throw Error('failed build')
+      return revision
+    }
+    await assert.rejects(benchmark(input, compile, samples), /failed build/)
+    assert.equal(attempts, 1)
+  }
+  let measurements = 0
+  await assert.rejects(benchmark(input, (_, revision) => revision, async () => {
+    measurements++
+    throw Error('control failure')
+  }), /control failure/)
+  assert.equal(measurements, 1)
 })

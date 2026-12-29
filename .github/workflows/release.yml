@@ -76,6 +76,19 @@ jobs:
           pattern: performance-*
           merge-multiple: true
           path: reports
+      - name: Reject stale evidence on a partial rerun
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MEASURED: ${{ needs.performance.outputs.published }}
+        shell: bash
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | LC_ALL=C sort > published
+          if [[ "$(paste -sd, published)" != "$MEASURED" ]]; then
+            echo "::error::Published releases changed since measurement. Re-run all jobs to refresh both reports."
+            exit 1
+          fi
       - name: Verify the reports belong to this release
         working-directory: reports
         env:
