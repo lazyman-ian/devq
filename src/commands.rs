@@ -1,7 +1,10 @@
 //! Classify foreground checks and apply native worker budgets before exec.
 mod hook;
-mod limits;
+pub(crate) mod limits;
 pub mod mobile;
+#[cfg(any(test, feature = "fixtures"))]
+pub(crate) mod package;
+pub(crate) mod requirements;
 pub mod scripts;
 mod targets;
 #[cfg(test)]
@@ -210,10 +213,6 @@ pub fn workload_group(args: &[String], tool: &str) -> Option<Vec<String>> {
     None
 }
 
-pub fn shared(args: &[String]) -> bool {
-    SHARED.is_match(&args.join(" "))
-}
-
 pub fn is_bounded(kind: &str) -> bool {
     matches!(
         kind,
@@ -225,6 +224,29 @@ pub fn is_bounded(kind: &str) -> bool {
             | "device-list"
             | "jest-script"
     )
+}
+
+fn wrapped_command<'a>(name: &str, args: &'a [String]) -> Option<&'a [String]> {
+    let inner = match name {
+        "env" => {
+            let inner = skip_assignments(args);
+            if first(inner).starts_with('-') {
+                return None;
+            }
+            inner
+        }
+        "pnpm" | "yarn" | "bun" | "npm" if first(args) == "exec" => {
+            if first(&args[1..]) == "--" {
+                &args[2..]
+            } else {
+                &args[1..]
+            }
+        }
+        "npx" if matches!(first(args), "-y" | "--yes") => &args[1..],
+        "npx" => args,
+        _ => return None,
+    };
+    (!inner.is_empty()).then_some(inner)
 }
 
 pub fn classify(mut argv: &[String], bounded: bool) -> String {
@@ -242,33 +264,9 @@ pub fn classify(mut argv: &[String], bounded: bool) -> String {
         }
         let name = executable(&argv[0]);
         let args = &argv[1..];
-        let inner = match name {
-            "env" => {
-                let inner = skip_assignments(args);
-                if first(inner).starts_with('-') {
-                    break (name, args);
-                }
-                inner
-            }
-            "pnpm" | "yarn" | "bun" | "npm" if first(args) == "exec" => {
-                if first(&args[1..]) == "--" {
-                    &args[2..]
-                } else {
-                    &args[1..]
-                }
-            }
-            "npx" => {
-                if matches!(first(args), "-y" | "--yes") {
-                    &args[1..]
-                } else {
-                    args
-                }
-            }
-            _ => break (name, args),
-        };
-        if inner.is_empty() {
+        let Some(inner) = wrapped_command(name, args) else {
             break (name, args);
-        }
+        };
         package |= name != "env";
         argv = inner;
     };
@@ -339,7 +337,7 @@ pub fn classify(mut argv: &[String], bounded: bool) -> String {
     kind.into()
 }
 
-pub fn history_runner(args: &[String], kind: &str) -> Option<String> {
+pub fn history_runner(args: &[String], kind: &str, shared: bool) -> Option<String> {
     static PROTECTED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?i)(?:^|[./_=-])(?:contract|contracts|coverage|precommit|pre-commit)(?:[./_=-]|$)",
@@ -347,7 +345,7 @@ pub fn history_runner(args: &[String], kind: &str) -> Option<String> {
         .unwrap()
     });
     if !matches!(kind, "suite" | "project" | "other")
-        || shared(args)
+        || shared
         || args
             .iter()
             .any(|a| INTEGRATION_TARGET.is_match(a) || PROTECTED.is_match(a))
@@ -442,7 +440,7 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     Some(result)
 }
 
-fn command_worktree(text: &str, cwd: &Path) -> Option<PathBuf> {
+pub(crate) fn command_worktree(text: &str, cwd: &Path) -> Option<PathBuf> {
     static GOES_TO: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\bcd\s+([^\s;&|]+)|(?:^|\s)-C\s+([^\s;&|]+)").unwrap());
     let mut targets: Vec<_> = GOES_TO
@@ -476,10 +474,23 @@ pub fn effects(
     args: &[String],
     cwd: &Path,
 ) -> crate::plugins::Effects {
-    if registry.is_empty() {
-        return Default::default();
+    evaluate(registry, args, cwd, false)
+}
+
+pub(crate) fn evaluate(
+    registry: &crate::plugins::Registry,
+    args: &[String],
+    cwd: &Path,
+    trace: bool,
+) -> crate::plugins::Effects {
+    let root = (!registry.is_empty())
+        .then(|| command_worktree(&args.join(" "), cwd))
+        .flatten();
+    if trace {
+        registry.evaluate(args, root.as_deref(), true)
+    } else {
+        registry.matches(args, root.as_deref())
     }
-    registry.matches(args, command_worktree(&args.join(" "), cwd).as_deref())
 }
 
 pub const MACHINE: &str = "dev-limit-shared.lock";
@@ -564,60 +575,84 @@ pub fn lock_scope(name: &str) -> &'static str {
     }
 }
 
+// Closed vocabulary shared by the preview, timing writer and report reader.
+// A private path or a matching argument must never become a report label.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MachineRule {
+    Explicit,
+    GitPush,
+    NestedSuite,
+    Browser,
+    Device,
+    CompoundDevice,
+    SharedService,
+    MobileFallback,
+}
+
+#[derive(Default)]
+pub struct LockPlan {
+    pub names: Vec<String>,
+    pub machine_rule: Option<MachineRule>,
+}
+
+impl LockPlan {
+    pub fn describe(&self, details: &mut serde_json::Value) {
+        if let Some(rule) = self.machine_rule {
+            details["machine_lock_rule"] = serde_json::json!(rule);
+        }
+    }
+}
+
+fn shared_rules(text: &str) -> impl Iterator<Item = MachineRule> + '_ {
+    SHARED.find_iter(text).map(|m| match m.as_str() {
+        "playwright" => MachineRule::Browser,
+        "maestro" | "agent-device" | "simctl" | "adb" | "expo run" => MachineRule::Device,
+        "prepush" | "pre-push" | "push-gate" | "git push" => MachineRule::GitPush,
+        _ => MachineRule::SharedService,
+    })
+}
+
+// Playwright and device suites have the same scheduling kind. Do not
+// confuse a scheme or test argument called "playwright" with the launcher.
+fn device_rule(mut args: &[String]) -> MachineRule {
+    while let Some((program, tail)) = args.split_first() {
+        let name = executable(program);
+        if name == "playwright"
+            || (name.starts_with("python")
+                && matches!(python_args(tail), [flag, module, ..] if flag == "-m" && module == "playwright"))
+        {
+            return MachineRule::Browser;
+        }
+        let Some(inner) = wrapped_command(name, tail) else {
+            break;
+        };
+        args = inner;
+    }
+    MachineRule::Device
+}
+
+#[cfg(any(test, feature = "fixtures"))]
 pub fn exclusive_locks(
     args: &[String],
     kind: &str,
     mode: Option<&str>,
     cwd: &Path,
     effects: &crate::plugins::Effects,
-) -> Vec<String> {
+) -> LockPlan {
+    requirements::resolve(args, kind, mode, cwd, effects, false).locks
+}
+
+pub(crate) fn worktree_lock(root: &Path) -> String {
+    let key = format!("{:x}", Sha256::digest(root.as_os_str().as_bytes()));
+    format!("dev-limit-worktree-{}.lock", &key[..16])
+}
+
+fn private_ports() -> &'static Regex {
     static OWN_PORTS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:push-gate|pre-?push|git push|test:(?:e2e|accept))\b").unwrap()
     });
-    let text = args.join(" ");
-    let push = kind == "git-pre-push";
-    let force = mode == Some("--exclusive");
-    let device = mobile::lock(kind);
-    let compound_device = kind == "compound"
-        && (text.contains("devicectl")
-            || (text.contains("xcodebuild")
-                && text.contains("-destination")
-                && text.contains("test")));
-    let needs_resource = force
-        || device.is_some()
-        || compound_device
-        || matches!(kind, "device-e2e" | mobile::DEBUG);
-    if kind == "git-pre-commit"
-        || !(push || kind == "nested-suite" || needs_resource || SHARED.is_match(&text))
-    {
-        return Vec::new();
-    }
-    let resource = if force {
-        MACHINE
-    } else {
-        device.unwrap_or(MACHINE)
-    };
-    // Opt in only if the repository already assigns independent ports per
-    // worktree. The marker never disables a device or explicit machine lock.
-    let Some(root) = effects
-        .isolated_ports
-        .then(|| command_worktree(&text, cwd))
-        .flatten()
-    else {
-        return vec![resource.into()];
-    };
-    let key = format!("{:x}", Sha256::digest(root.as_os_str().as_bytes()));
-    let mut locks = vec![format!("dev-limit-worktree-{}.lock", &key[..16])];
-    if !force
-        && device.is_none()
-        && !compound_device
-        && isolated_browser(args, cwd, &root, &effects.port_markers)
-    {
-        locks.push(BROWSER.into());
-    } else if !push && (needs_resource || SHARED.is_match(&OWN_PORTS.replace_all(&text, ""))) {
-        locks.push(resource.into());
-    }
-    locks
+    &OWN_PORTS
 }
 
 pub(crate) fn executable_file(path: &Path) -> bool {

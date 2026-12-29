@@ -1,5 +1,6 @@
 //! Intersect completed lock intervals. A shared hold may overlap another
 //! shared hold, so pair durations cannot be summed to measure waiting time.
+use crate::commands::MachineRule;
 use crate::scheduler::contention::{Span, Trace};
 use serde_json::{json, Value};
 
@@ -13,6 +14,8 @@ const TOOLS: &str = "unittest pytest ruff py_compile python-module python-script
 struct Entry {
     id: u64,
     tool: &'static str,
+    rule: Option<MachineRule>,
+    worktree: Option<u64>,
     queued: f64,
     finished: f64,
     span: Span,
@@ -32,12 +35,27 @@ pub(super) struct Conflicts {
 }
 
 impl Conflicts {
-    pub(super) fn add(&mut self, trace: Trace, tool: &str, queued: f64, finished: f64) {
+    pub(super) fn add(
+        &mut self,
+        trace: Trace,
+        tool: &str,
+        rule: Option<MachineRule>,
+        queued: f64,
+        finished: f64,
+    ) {
         self.truncated_traces += usize::from(trace.truncated);
         let tool = TOOLS
             .split_ascii_whitespace()
             .find(|&label| label == tool)
             .unwrap_or("other");
+        // Worktree locks can be released before waiting for the machine.
+        // Compare only unambiguous keys and never publish the keys themselves.
+        let mut roots = trace
+            .spans
+            .iter()
+            .filter(|s| s.scope == "worktree" && s.start_us < s.end_us)
+            .map(|s| s.key);
+        let worktree = roots.next().filter(|key| roots.all(|k| k == *key));
         for span in trace.spans {
             self.wait_spans += usize::from(span.waiting);
             if span.start_us >= span.end_us
@@ -50,6 +68,8 @@ impl Conflicts {
             self.entries.push(Entry {
                 id: trace.id,
                 tool,
+                rule: rule.filter(|_| span.scope == "machine" && !span.shared),
+                worktree,
                 queued,
                 finished,
                 span,
@@ -116,13 +136,28 @@ impl Conflicts {
         let top: Vec<_> = top
             .into_iter()
             .map(|(us, holder, waiter)| {
-                json!({
+                let mut pair = json!({
                     "holder_id": holder.id, "waiter_id": waiter.id,
                     "scope": holder.span.scope, "holder_tool": holder.tool,
                     "holder_shared": holder.span.shared,
                     "held_ms": (holder.span.end_us - holder.span.start_us) as f64 / 1000.,
                     "overlap_ms": us as f64 / 1000.
-                })
+                });
+                if let Some(rule) = holder.rule {
+                    pair["holder_rule"] = json!(rule);
+                }
+                if let Some(rule) = waiter.rule {
+                    pair["waiter_rule"] = json!(rule);
+                }
+                if holder.span.scope == "machine"
+                    && holder
+                        .worktree
+                        .zip(waiter.worktree)
+                        .is_some_and(|(a, b)| a != b)
+                {
+                    pair["different_worktrees"] = json!(true);
+                }
+                pair
             })
             .collect();
         json!({
@@ -157,27 +192,62 @@ mod tests {
     }
 
     #[test]
+    fn flag_only_machine_conflicts_between_distinct_observed_worktree_locks() {
+        let mut c = Conflicts::default();
+        for (id, key) in [(1, Some(12)), (2, Some(34)), (3, Some(12)), (4, None)] {
+            let mut spans = vec![span(id != 1, false, 1000, 9000)];
+            if let Some(key) = key {
+                spans.push(Span {
+                    key,
+                    scope: "worktree".into(),
+                    ..span(false, false, 1, 900)
+                });
+            }
+            c.add(trace(id, spans), "shell", None, 10., 11.);
+        }
+        let report = c.finish();
+        let pairs = report["top"].as_array().unwrap();
+        assert_eq!(pairs.len(), 3);
+        for pair in pairs {
+            assert_eq!(
+                pair.get("different_worktrees"),
+                (pair["waiter_id"] == 2).then_some(&Value::Bool(true))
+            );
+            assert!(pair.get("holder_rule").is_none());
+        }
+    }
+
+    #[test]
     fn concurrent_readers_count_separately_but_do_not_cover_a_gap_twice() {
         let mut c = Conflicts::default();
         let mut w = trace(1, vec![span(true, false, 1000, 9000)]);
         w.truncated = true;
-        c.add(w, "shell", 10., 13.);
-        c.add(trace(2, vec![span(false, true, 0, 7000)]), "xcrun", 9., 12.);
+        c.add(w, "shell", None, 10., 13.);
+        c.add(
+            trace(2, vec![span(false, true, 0, 7000)]),
+            "xcrun",
+            Some(MachineRule::MobileFallback),
+            9.,
+            12.,
+        );
         c.add(
             trace(3, vec![span(false, true, 2000, 6000)]),
             "private",
+            None,
             9.,
             12.,
         );
         c.add(
             trace(4, vec![span(false, true, 8000, 9500)]),
             "adb",
+            None,
             11.,
             12.,
         );
         c.add(
             trace(5, vec![span(true, true, 3000, 4000)]),
             "adb",
+            None,
             10.,
             11.,
         );
@@ -229,6 +299,7 @@ mod tests {
                 ],
             ),
             "xcrun",
+            None,
             2.,
             4.,
         );
@@ -245,12 +316,13 @@ mod tests {
                 ],
             ),
             "jest",
+            None,
             1.,
             5.,
         );
-        c.add(trace(3, vec![hold.clone()]), "jest", 1., 2.);
-        c.add(trace(4, vec![hold.clone()]), "jest", 4., 5.);
-        c.add(trace(5, vec![hold]), "jest", 3., 3.);
+        c.add(trace(3, vec![hold.clone()]), "jest", None, 1., 2.);
+        c.add(trace(4, vec![hold.clone()]), "jest", None, 4., 5.);
+        c.add(trace(5, vec![hold]), "jest", None, 3., 3.);
         let out = c.finish();
         assert_eq!(out["unknown_spans"], 2);
         assert_eq!(out["matches"], 0);
@@ -260,13 +332,20 @@ mod tests {
     #[test]
     fn adjacent_holders_cover_a_shared_wait_and_top_keeps_longest_eight() {
         let mut c = Conflicts::default();
-        c.add(trace(99, vec![span(true, true, 0, 55)]), "shell", 1., 2.);
+        c.add(
+            trace(99, vec![span(true, true, 0, 55)]),
+            "shell",
+            None,
+            1.,
+            2.,
+        );
         let mut start = 0;
         for id in [2, 3, 4, 5, 6, 7, 8, 9, 10, 1] {
             let end = start + id;
             c.add(
                 trace(id, vec![span(false, false, start, end)]),
                 "package-test",
+                None,
                 1.,
                 2.,
             );

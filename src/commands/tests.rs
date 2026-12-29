@@ -364,6 +364,66 @@ fn cargo_defaults_respect_explicit_limits_and_jobservers() {
 }
 
 #[test]
+fn keeps_residual_machine_reason() {
+    let root = tempdir().unwrap();
+    fs::write(root.path().join(".git"), "").unwrap();
+    let effects = crate::plugins::Effects {
+        isolated_ports: true,
+        ..Default::default()
+    };
+    let worktree = worktree_lock(&fs::canonicalize(root.path()).unwrap());
+    let resolve = |text, kind, mode, trace| {
+        requirements::resolve(&words(text), kind, mode, root.path(), &effects, trace)
+    };
+    let simple = resolve("pnpm test:e2e", "project", None, true);
+    assert_eq!(simple.locks.names, [worktree.as_str()]);
+    assert!(simple.shared_service_match);
+    let both = resolve("pnpm test:e2e accept", "project", None, true);
+    assert_eq!(
+        json!(both.causes),
+        json!([
+            {"rule":"shared-service","result":"worktree"},
+            {"rule":"shared-service","result":"machine"}
+        ])
+    );
+    for text in [
+        "maestro test playwright",
+        "xcodebuild test -destination id=X -scheme playwright",
+    ] {
+        let launcher = resolve(text, "device-e2e", None, true);
+        assert_eq!(launcher.locks.machine_rule, Some(MachineRule::Device));
+        assert!(launcher.causes.iter().all(|c| json!(c)["rule"] == "device"));
+    }
+    let text = "bash -lc pnpm test:e2e && playwright test --ui";
+    let mixed = resolve(text, "compound", None, true);
+    assert_eq!(mixed.locks.names, [worktree.as_str(), MACHINE]);
+    assert_eq!(mixed.locks.machine_rule, Some(MachineRule::Browser));
+    assert_eq!(
+        json!(mixed.causes),
+        json!([
+            {"rule":"shared-service","result":"worktree"},
+            {"rule":"browser","result":"machine"}
+        ])
+    );
+    for (line, kind, mode) in [
+        (text, "compound", None),
+        ("pnpm test:e2e", "project", Some("--exclusive")),
+        ("pre-commit", "git-pre-commit", Some("--exclusive")),
+        ("pre-push", "git-pre-push", Some("--exclusive")),
+        ("adb install app.apk", "android-device", None),
+        ("bash -lc xcrun devicectl", "compound", None),
+        ("unknown", "other", None),
+    ] {
+        let plain = resolve(line, kind, mode, false);
+        let traced = resolve(line, kind, mode, true);
+        assert_eq!(plain.locks.names, traced.locks.names);
+        assert_eq!(plain.locks.machine_rule, traced.locks.machine_rule);
+        assert_eq!(plain.shared_service_match, traced.shared_service_match);
+        assert!(plain.causes.is_empty());
+    }
+}
+
+#[test]
 fn lock_order_and_worktree_scoping() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -386,6 +446,7 @@ fn lock_order_and_worktree_scoping() {
                 ..Default::default()
             },
         )
+        .names
     };
     let a = locks("pnpm -C a test:e2e", "project", None);
     let b = locks("pnpm -C b test:e2e", "project", None);
@@ -409,6 +470,64 @@ fn lock_order_and_worktree_scoping() {
         locks("pnpm -C a test:e2e", "project", None),
         ["dev-limit-shared.lock"]
     );
+}
+
+#[test]
+fn machine_lock_rule_follows_the_effective_resource() {
+    use MachineRule::*;
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    let plan = |line, mode, isolated_ports| {
+        let args = words(line);
+        exclusive_locks(
+            &args,
+            &classify(&args, true),
+            mode,
+            dir.path(),
+            &crate::plugins::Effects {
+                isolated_ports,
+                ..Default::default()
+            },
+        )
+    };
+    for (line, expected) in [
+        ("pre-push origin", GitPush),
+        ("git push origin", GitPush),
+        ("sh push-gate.sh", NestedSuite),
+        ("npx playwright@1.56 test", Browser),
+        ("python3 -Bu -m playwright screenshot", Browser),
+        ("python3 -m maestro test playwright", Device),
+        ("env FOO=1 pnpm exec -- npx --yes playwright test", Browser),
+        ("maestro test playwright", Device),
+        (
+            "xcodebuild test -destination id=X -scheme playwright",
+            Device,
+        ),
+        ("bash -lc adb install app.apk", Device),
+        ("bash -lc xcrun devicectl device install", CompoundDevice),
+        ("pnpm test:e2e", SharedService),
+    ] {
+        let p = plan(line, None, false);
+        assert_eq!(p.names, [MACHINE], "{line}");
+        assert_eq!(p.machine_rule, Some(expected), "{line}");
+    }
+    for (line, expected) in [
+        ("pnpm test:e2e", None),
+        ("sh push-gate.sh", None),
+        ("bash -lc pnpm test:e2e && playwright test", Some(Browser)),
+        ("xcrun simctl boot Example", None),
+        ("adb install app.apk", None),
+    ] {
+        let p = plan(line, None, true);
+        assert_eq!(p.machine_rule, expected, "{line}");
+        assert_eq!(p.names.iter().any(|n| n == MACHINE), expected.is_some());
+        let forced = plan(line, Some("--exclusive"), true);
+        assert_eq!(forced.machine_rule, Some(Explicit), "{line}");
+        assert_eq!(forced.names.last().unwrap(), MACHINE);
+    }
+    let push = Some("--exclusive");
+    assert_eq!(plan("pre-push", push, false).machine_rule, Some(GitPush));
+    assert_eq!(plan("pre-push", push, true).machine_rule, None);
 }
 
 #[test]

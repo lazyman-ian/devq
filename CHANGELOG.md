@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.5.0 — 2026-12-29
+
+- Run `devq why --json --rules -- swift test` to see which
+  [plugin rules](https://github.com/lazyman-ian/devq/blob/v2.5.0/docs/plugins.md#explain-a-match)
+  matched and which resource locks the command would request. The preview
+  does not run the command or write the trace to timing records.
+- Use `machine_lock_rule` to see why a command needs exclusive machine
+  access. In `devq status --json`, lock conflicts can identify the rules
+  for both jobs and show when they ran in different worktrees.
+- Try the [short-job CPU experiment](https://github.com/lazyman-ian/devq/blob/v2.5.0/docs/scheduling.md#optional-short-job-cpu-trial)
+  with `adaptive.history.short_cpu_trial`. After 10 seconds of CPU waiting,
+  a short check with consistent history may start with one fewer live
+  core. The pool still reserves the full forecast.
+
+The experiment is off by default. Existing 2.x queues and version 1 plugin
+files remain compatible.
+
 ## 2.4.0 — 2026-12-29
 
 - Use `devq status` to see which completed jobs held a resource lock while

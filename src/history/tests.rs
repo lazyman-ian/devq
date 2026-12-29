@@ -49,11 +49,77 @@ fn disabled_and_invalid_policy() {
         ("reserve_mib", json!(false)),
         ("window", json!(101)),
         ("enabled", V::Null),
+        ("short_cpu_trial", json!("true")),
     ] {
         cfg = policy();
         cfg[k] = v;
         assert!(history_policy(&json!({"history":cfg})).is_err(), "{k}");
     }
+}
+
+#[test]
+fn short_jobs_need_repeated_evidence_for_the_smaller_cpu_budget() {
+    let key = "a".repeat(64);
+    let mut row = run(crate::wall());
+    row["cpu_cores"] = json!(5.3);
+    row["sustained_cores"] = json!(5.8);
+    row["workers"] = json!(6);
+    let mut rows = vec![row; 6];
+    rows[0]["cpu_cores"] = json!(6.6);
+    rows[0]["sustained_cores"] = json!(7.1);
+    let forecast = predict(&rows, &policy(), None);
+    let target = |r: &[V], f: &V| short_cpu_target(r, &key, f, 3, 0.);
+    assert_eq!(target(&rows, &forecast), Some(6));
+    let mut full = [rows.clone(), rows.clone()].concat();
+    let full_forecast = predict(&full, &policy(), None);
+    assert_eq!(full_forecast["cpu_cores"], 6.6);
+    assert_eq!(target(&full, &full_forecast), Some(6));
+    full[1]["sustained_cores"] = json!(6.1);
+    assert_eq!(target(&full, &full_forecast), None);
+    assert_eq!(target(&rows[..5], &forecast), None);
+    assert_eq!(short_cpu_target(&rows, &key, &forecast, 7, 0.), None);
+    assert_eq!(
+        short_cpu_target(&rows, &key, &forecast, 3, crate::wall()),
+        None
+    );
+    for (k, value) in [
+        ("profile", json!("other")),
+        ("partial_tree", json!(true)),
+        ("run_ms", json!(4001)),
+        ("run_ms", json!(999)),
+        ("sustained_cores", V::Null),
+        ("sustained_cores", json!(6.1)),
+        ("exit_code", json!(1)),
+        ("workers", json!(0)),
+    ] {
+        let mut changed = rows.clone();
+        changed[1][k] = value;
+        assert_eq!(target(&changed, &forecast), None, "{k}");
+    }
+    for k in [
+        "retry_cores",
+        "scaled_workers",
+        "demand_cores",
+        "native_parallelism",
+    ] {
+        let mut changed = forecast.clone();
+        changed[k] = json!(true);
+        assert_eq!(target(&rows, &changed), None, "{k}");
+    }
+    rows.swap(0, 4);
+    assert_eq!(target(&rows, &forecast), None);
+    // Recent mean consumption can mask a sustained burst beyond the worker cap.
+    for (row, (workers, sustained)) in
+        rows.iter_mut()
+            .zip([(6, 10.9), (6, 5.7), (5, 5.7), (2, 6.5), (5, 7.4), (6, 1.0)])
+    {
+        row["workers"] = json!(workers);
+        row["sustained_cores"] = json!(sustained);
+    }
+    let mut native = forecast;
+    refine(&mut native, &rows, &key, "other", &policy());
+    assert_eq!(native["native_parallelism"], true);
+    assert_eq!(target(&rows, &native), None);
 }
 
 #[test]

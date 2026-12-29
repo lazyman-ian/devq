@@ -23,6 +23,24 @@ a custom verification tool. [ports.json](../examples/plugins/ports.json)
 opts specific worktrees into independent port locks. Only use the latter when
 the project already allocates distinct ports for each worktree.
 
+## Explain a match
+
+Run `devq why --json --rules -- swift test` to preview the command without
+starting it. With the mobile example installed, `rule_trace.sources` includes
+`{"plugin":"mobile","rule":1,"effects":["max_workers"]}`. The rule number
+starts at 1 within each plugin. Every matching rule appears in evaluation
+order, including a cap that another rule lowers further.
+
+Trace version 1 also lists resource decisions in `resources`. For example,
+`{"rule":"shared-service","result":"worktree"}` means the worktree lock
+covers that check. Look at `locks` for the complete set of requested scopes.
+A direct route supplies its reason in `route` and leaves both lists empty.
+Runtime fallback decisions can only be observed when the job runs.
+
+Use `--rules` once before `--` with `why --json`. Ordinary JSON, `--explain`
+and timing records omit the trace. Arguments following `--` belong to the
+target command.
+
 ## Version 1
 
 Set `version` to 1. Use a unique `name` of 1–64 letters, digits, dots,

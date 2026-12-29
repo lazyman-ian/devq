@@ -137,6 +137,14 @@ fn wait_details(window: &V, buf: &mut String) {
                 first["waiter_id"],
                 first["overlap_ms"].as_f64().unwrap_or_default()
             );
+            for side in ["holder", "waiter"] {
+                if let Some(rule) = first[format!("{side}_rule")].as_str() {
+                    *buf += &format!("   {side} rule {rule}");
+                }
+            }
+            if first["different_worktrees"] == true {
+                *buf += "   different worktrees";
+            }
         }
     }
 }
@@ -475,6 +483,9 @@ fn preview(v: &V, style: Style) -> String {
             style.warn(&locks.iter().map(text).collect::<Vec<_>>().join(" then "))
         );
     }
+    if let Some(rule) = v["machine_lock_rule"].as_str() {
+        line += &format!("   machine rule {rule}");
+    }
     if let Some(names) = v["plugins"].as_array().filter(|names| !names.is_empty()) {
         line += &format!(
             "\n  Plugins       {}",
@@ -507,6 +518,12 @@ fn preview(v: &V, style: Style) -> String {
                 "   {} after 4s   {} observed burst",
                 text(&v["settled_cores"]),
                 text(&p["demand_cores"])
+            );
+        }
+        if let Some(trial) = v.get("short_cpu_trial") {
+            line += &format!(
+                "\n  CPU trial     {} live cores after {}ms of CPU wait   reserve {} cores",
+                trial["required_cores"], trial["after_cpu_wait_ms"], trial["original_cores"]
             );
         }
         line += &format!(
@@ -614,6 +631,12 @@ mod tests {
         );
         assert!(out.contains("machine   jest #123 held 251.2ms   waiter #456 overlapped 120.0ms"));
         assert!(out.contains("matched 1 of 1 intervals (1 partial)"));
+        assert!(!out.contains("holder rule"));
+        w["lock_contention"]["top"][0]["holder_rule"] = json!("browser");
+        w["lock_contention"]["top"][0]["waiter_rule"] = json!("explicit");
+        let mut labelled = String::new();
+        wait_details(&w, &mut labelled);
+        assert!(labelled.contains("holder rule browser   waiter rule explicit"));
         w["lock_contention"]["top"] = json!([]);
         w["lock_contention"]["wait_spans"] = json!(0);
         w["lock_contention"]["matched_spans"] = json!(0);

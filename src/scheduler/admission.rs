@@ -86,13 +86,20 @@ pub(crate) struct Forecast {
     scaled: Option<usize>,
     burst_workers: Option<usize>,
     memory_workers: usize,
+    short_cpu_target: Option<usize>,
 }
 
 impl Forecast {
     pub(crate) fn from_plan(plan: &V, policy: &V) -> Self {
         let pressure_pool = (plan["pressure_test"] == true)
             .then(|| policy["pool_cores"].as_u64().unwrap() as usize);
-        Self::new(&plan["forecast"], pressure_pool)
+        let mut forecast = Self::new(&plan["forecast"], pressure_pool);
+        if pressure_pool.is_none() {
+            forecast.short_cpu_target = plan["short_cpu_trial"]["required_cores"]
+                .as_u64()
+                .map(|n| n as usize);
+        }
+        forecast
     }
 
     pub(crate) fn new(forecast: &V, pressure_pool: Option<usize>) -> Self {
@@ -103,6 +110,7 @@ impl Forecast {
                 scaled: None,
                 burst_workers: None,
                 memory_workers: 0,
+                short_cpu_target: None,
             };
         }
         let extra = forecast["demand_cores"].as_f64().unwrap_or_default();
@@ -119,6 +127,7 @@ impl Forecast {
                 .map(|n| n.max(1) as usize),
             burst_workers: forecast["burst_workers"].as_u64().map(|n| n as usize),
             memory_workers: forecast["memory_workers"].as_u64().unwrap_or(0) as usize,
+            short_cpu_target: None,
         }
     }
 
@@ -261,6 +270,7 @@ pub(super) struct Capacity {
     pub active: usize,
     pub free: Option<usize>,
     pub cpu: usize,
+    pub pool_room: usize,
     pub mib: Option<u64>,
 }
 
@@ -278,11 +288,49 @@ pub(super) struct Decision {
 }
 
 impl Plan {
-    pub fn decide(&self, age: f64, sample: &Sample, room: &Capacity, turn: &Turn) -> Decision {
+    pub fn decide(
+        &self,
+        age: f64,
+        cpu_wait_ms: u64,
+        sample: &Sample,
+        room: &Capacity,
+        turn: &Turn,
+    ) -> Decision {
         let demand = self.forecast.at(age);
-        Decision {
+        let ordinary = Decision {
             required: demand.required,
             outcome: self.allocate(age, demand, sample, room, turn),
+        };
+        // Only relax the live CPU check, and only when it alone prevents
+        // admission. Never publish a smaller reservation to other waiters.
+        if self.forecast.short_cpu_target != Some(room.cpu)
+            || ordinary.outcome != Err(Reason::CpuWait)
+            || cpu_wait_ms < super::SHORT_CPU_WAIT_MS
+            || demand.required != room.cpu + 1
+            || room.pool_room < demand.required
+            || room.active == 0
+            || turn.reserve.is_some()
+            || turn.backfill.is_some()
+            || turn.lock_conflict
+            || turn.peers > 0
+            || !sample.cpu.is_some_and(|cpu| cpu < self.limits.reduce)
+            || !matches!(sample.thermal, Some("nominal" | "fair"))
+            || sample.memory != Some("normal")
+        {
+            return ordinary;
+        }
+        let relaxed = Demand {
+            required: room.cpu,
+            ..demand
+        };
+        let Ok(mut grant) = self.allocate(age, relaxed, sample, room, turn) else {
+            return ordinary;
+        };
+        grant.cores = demand.required;
+        grant.why = "short-cpu-trial";
+        Decision {
+            required: relaxed.required,
+            outcome: Ok(grant),
         }
     }
 
@@ -497,6 +545,7 @@ mod tests {
             active: 0,
             free: Some(1),
             cpu: 6,
+            pool_room: 6,
             mib: Some(8192),
         };
         let conflict = Turn {
@@ -516,10 +565,115 @@ mod tests {
                 swap: false,
             };
             assert_eq!(
-                plan.decide(0., &sample, &room, &conflict).outcome,
+                plan.decide(0., 0, &sample, &room, &conflict).outcome,
                 Err(reason)
             );
         }
+    }
+
+    #[test]
+    fn short_trial_only_changes_a_one_core_live_deficit_after_cpu_wait() {
+        let mut plan = Plan {
+            limits: limits(12, 10),
+            forecast: Forecast::new(&json!({"cpu_cores":6.64}), None),
+            workers: 8,
+            need: 512,
+        };
+        let mut room = Capacity {
+            active: 1,
+            free: Some(2),
+            cpu: 6,
+            pool_room: 7,
+            mib: Some(8000),
+        };
+        let mut sample = Sample {
+            cpu: Some(30.),
+            thermal: Some("nominal"),
+            memory: Some("normal"),
+            swap: false,
+        };
+        let mut turn = Turn::default();
+        let wait = super::super::SHORT_CPU_WAIT_MS;
+        let check =
+            |p: &Plan, waited, s: &Sample, r: &Capacity, t: &Turn| p.decide(300., waited, s, r, t);
+        let blocked = |d: Decision| {
+            assert_eq!(d.required, 7);
+            assert_eq!(d.outcome, Err(Reason::CpuWait));
+        };
+        blocked(check(&plan, wait, &sample, &room, &turn));
+        plan.forecast.short_cpu_target = Some(6);
+        blocked(check(&plan, wait - 1, &sample, &room, &turn));
+        let trial = check(&plan, wait, &sample, &room, &turn);
+        assert_eq!(trial.required, 6);
+        assert_eq!(
+            trial.outcome,
+            Ok(Grant {
+                number: 2,
+                workers: 6,
+                cores: 7,
+                why: "short-cpu-trial"
+            })
+        );
+        room.cpu = 7;
+        assert_eq!(
+            check(&plan, wait, &sample, &room, &turn)
+                .outcome
+                .unwrap()
+                .why,
+            "balanced"
+        );
+        room.cpu = 5;
+        blocked(check(&plan, wait, &sample, &room, &turn));
+        room.cpu = 6;
+        room.pool_room = 6;
+        blocked(check(&plan, wait, &sample, &room, &turn));
+        room.pool_room = 7;
+        room.free = None;
+        blocked(check(&plan, wait, &sample, &room, &turn));
+        room.free = Some(2);
+        for mib in [None, Some(511)] {
+            room.mib = mib;
+            blocked(check(&plan, wait, &sample, &room, &turn));
+        }
+        room.mib = Some(8000);
+        for level in [None, Some("warning"), Some("critical")] {
+            sample.memory = level;
+            blocked(check(&plan, wait, &sample, &room, &turn));
+        }
+        sample.memory = Some("normal");
+        sample.swap = true;
+        blocked(check(&plan, wait, &sample, &room, &turn));
+        sample.swap = false;
+        for cpu in [None, Some(70.)] {
+            sample.cpu = cpu;
+            blocked(check(&plan, wait, &sample, &room, &turn));
+        }
+        sample.cpu = Some(90.);
+        assert_eq!(
+            check(&plan, wait, &sample, &room, &turn).outcome,
+            Err(Reason::Busy)
+        );
+        sample.cpu = Some(30.);
+        for level in [None, Some("serious")] {
+            sample.thermal = level;
+            blocked(check(&plan, wait, &sample, &room, &turn));
+        }
+        sample.thermal = Some("fair");
+        assert_eq!(
+            check(&plan, wait, &sample, &room, &turn)
+                .outcome
+                .unwrap()
+                .workers,
+            2
+        );
+        turn.lock_conflict = true;
+        blocked(check(&plan, wait, &sample, &room, &turn));
+        turn.lock_conflict = false;
+        turn.backfill = Some(100);
+        blocked(check(&plan, wait, &sample, &room, &turn));
+        turn.backfill = None;
+        turn.peers = 1;
+        blocked(check(&plan, wait, &sample, &room, &turn));
     }
 
     #[test]
@@ -543,11 +697,12 @@ mod tests {
             active: 1,
             free: Some(2),
             cpu: 3,
+            pool_room: 3,
             mib: Some(2048),
         };
         let mut turn = Turn::default();
         let decide = |age, sample: &Sample, room: &Capacity, turn: &Turn| {
-            plan.decide(age, sample, room, turn).outcome
+            plan.decide(age, 0, sample, room, turn).outcome
         };
         assert_eq!(decide(1.99, &sample, &room, &turn), Err(Reason::CpuWait));
         assert_eq!(

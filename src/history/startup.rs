@@ -104,6 +104,63 @@ pub fn cold_start(f: &mut V, rows: &[V], cfg: &V) -> bool {
     true
 }
 
+// Evidence for a one-core reduction of the live CPU threshold only.
+// Keep a full reservation. A fixed allowance of one outlier would make
+// the P90 fall below the trial threshold for windows of ten or more.
+pub fn short_cpu_target(
+    rows: &[V],
+    key: &str,
+    forecast: &V,
+    minimum: usize,
+    last_failure: f64,
+) -> Option<usize> {
+    if rows.len() < minimum.max(6)
+        || [
+            "retry_cores",
+            "scaled_workers",
+            "native_parallelism",
+            "demand_cores",
+        ]
+        .iter()
+        .any(|k| !forecast[*k].is_null())
+    {
+        return None;
+    }
+    let original = forecast["cpu_cores"].as_f64()?.ceil();
+    if !(3.0..=4096.0).contains(&original) {
+        return None;
+    }
+    let target = original - 1.;
+    let mut exceptions = rows.len() / 5;
+    let (mut shortest, mut longest) = (10000_u64, 0_u64);
+    for (i, row) in rows.iter().rev().enumerate() {
+        let ms = row["run_ms"].as_u64()?;
+        let sustained = row["sustained_cores"].as_f64()?;
+        let mean = row["cpu_cores"].as_f64()?;
+        if row["profile"] != key
+            || row["review_only"] == true
+            || row["exit_code"] != 0
+            || row["partial_tree"] != false
+            || row["queued_at"].as_f64()? <= last_failure
+            || row["workers"].as_u64()? == 0
+            || !(1000..=10000).contains(&ms)
+            || sustained <= 0.
+            || mean <= 0.
+        {
+            return None;
+        }
+        shortest = shortest.min(ms);
+        longest = longest.max(ms);
+        if mean > target || sustained > target {
+            if exceptions == 0 || i < 2 {
+                return None;
+            }
+            exceptions -= 1;
+        }
+    }
+    (longest <= shortest * 2).then_some(target as usize)
+}
+
 // Infer a lower operating point only from actual worker settings. Keep
 // opaque tools' measured native CPU consumption independent of this cap.
 pub(super) fn scaling(f: &mut V, rows: &[V], key: &str) {

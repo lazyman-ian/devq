@@ -116,7 +116,7 @@ impl Policy {
             .cloned()
             .unwrap_or_else(|| json!({}));
         ensure!(history.is_object(), "history must be an object");
-        let mut settings = json!({"enabled":true,"window":12,"days":30,"min_samples":3,
+        let mut settings = json!({"enabled":true,"short_cpu_trial":false,"window":12,"days":30,"min_samples":3,
                 "reserve_mib":(ram/8).clamp(512,8192),"cold_mib":(ram/16).clamp(512,4096),
                 "padding_pct":25,"swap_burst_mib":128,"swap_hold_seconds":10});
         for (key, value) in settings.as_object_mut().unwrap() {
@@ -150,7 +150,7 @@ struct Job {
     kind: String,
     reason: String,
     workers: usize,
-    locks: Vec<String>,
+    requirements: commands::requirements::Requirements,
     plan: V,
     daily: usize,
     tool: String,
@@ -164,10 +164,9 @@ impl Job {
         kind: String,
         mode: Option<&str>,
         learn: bool,
-        registry: &plugins::Registry,
+        effects: plugins::Effects,
     ) -> Result<Self> {
         let cwd = env::current_dir()?;
-        let effects = commands::effects(registry, args, &cwd);
         let mut workers = policy
             .workers
             .min(effects.max_workers.unwrap_or(usize::MAX));
@@ -177,6 +176,7 @@ impl Job {
         let mut reason = String::from("load-balanced");
         let tool = commands::tool_family(args);
         let mut plan = V::Null;
+        let mut trial = None;
         let mut daily = 0;
         let cfg = &policy.cfg;
         if learn {
@@ -191,6 +191,7 @@ impl Job {
                 daily: n,
                 shared,
                 retry,
+                last_failure,
                 demand,
             } = if cfg["enabled"] == false {
                 history::Recent::default()
@@ -213,6 +214,15 @@ impl Job {
                 }
             }
             history::refine(&mut forecast, &rows, &key, &kind, cfg);
+            if cfg["short_cpu_trial"] == true && !shared && !retry {
+                trial = history::short_cpu_target(
+                    &rows,
+                    &key,
+                    &forecast,
+                    cfg["min_samples"].as_u64().unwrap() as usize,
+                    last_failure,
+                );
+            }
             // Never discount measured demand for opaque launchers.
             if shared
                 || !matches!(
@@ -267,16 +277,27 @@ impl Job {
         {
             plan["pressure_test"] = json!(true);
         }
-        let locks = if kind != commands::mobile::QUERY || mode == Some("--exclusive") {
-            commands::exclusive_locks(args, &kind, mode, &cwd, &effects)
-        } else {
-            Vec::new()
-        };
+        let requirements = commands::requirements::resolve(
+            args,
+            &kind,
+            mode,
+            &cwd,
+            &effects,
+            effects.sources.is_some(),
+        );
+        if let Some(target) =
+            trial.filter(|_| requirements.locks.names.is_empty() && plan["pressure_test"] != true)
+        {
+            plan["short_cpu_trial"] = json!({
+                "original_cores":target + 1, "required_cores":target,
+                "after_cpu_wait_ms":scheduler::SHORT_CPU_WAIT_MS
+            });
+        }
         Ok(Self {
             kind,
             workers,
             reason,
-            locks,
+            requirements,
             plan,
             daily,
             tool,
@@ -287,23 +308,33 @@ impl Job {
         let mut info = json!({"lane":"pool","kind":self.kind,"tool":self.tool,"reason":self.reason,"worker_ceiling":self.workers});
         info["plugins"] = json!(self.effects.names);
         info["worker_env"] = json!(self.effects.worker_env);
+        if let Some(sources) = &self.effects.sources {
+            info["rule_trace"] =
+                json!({"version":1, "sources":sources, "resources":self.requirements.causes});
+        }
         #[cfg(feature = "fixtures")]
         if env::var_os("DEVQ_FIXTURE_LOCK_NAMES").is_some() {
-            info["fixture_locks"] = json!(self.locks);
+            info["fixture_locks"] = json!(self.requirements.locks.names);
         }
+        self.requirements.locks.describe(&mut info);
         info["locks"] = json!(self
+            .requirements
             .locks
+            .names
             .iter()
             .map(|x| commands::lock_scope(x))
             .collect::<Vec<_>>());
         info["cores"] = policy.adaptive["cores"].clone();
         info["ram_mib"] = policy.adaptive["ram_mib"].clone();
-        if let Some(r) = commands::history_runner(args, &self.kind) {
+        if let Some(r) = self.history_runner(args) {
             info["history_runner"] = json!(r);
         }
         if !self.plan.is_null() {
             if self.plan["pressure_test"] == true {
                 info["pressure_test"] = json!(true)
+            }
+            if let Some(trial) = self.plan.get("short_cpu_trial") {
+                info["short_cpu_trial"] = trial.clone();
             }
             info["daily_samples"] = json!(self.daily);
             info["prediction"] = self.plan["forecast"].clone();
@@ -318,6 +349,19 @@ impl Job {
         }
         info
     }
+    fn history_runner(&self, args: &[String]) -> Option<String> {
+        commands::history_runner(args, &self.kind, self.requirements.shared_service_match)
+    }
+
+    // Recheck the tool target at launch, with the original service classification.
+    fn prepare_child(&self, args: &[String], env: &mut HashMap<String, String>) -> Vec<String> {
+        let cmd = self.prepare(args, env);
+        if self.history_runner(args).as_deref() == Some("jest") {
+            commands::limits::ensure_jest_preload(env);
+        }
+        cmd
+    }
+
     fn prepare(&self, args: &[String], env: &mut HashMap<String, String>) -> Vec<String> {
         for key in &self.effects.worker_env {
             let limit = env
@@ -346,7 +390,7 @@ impl Job {
             {
                 self.workers = self.workers.min(cap)
             }
-            let cmd = self.prepare(args, &mut env);
+            let cmd = self.prepare_child(args, &mut env);
             return Ok(child::exec(&cmd, &env));
         }
         unsafe {
@@ -386,8 +430,8 @@ impl Job {
         if let Some(ms) = max_wait_ms {
             details["max_wait_ms"] = json!(ms);
         }
-        let names = std::mem::take(&mut self.locks);
-        let mut resources = scheduler::Resources::new(base, &names);
+        let locks = std::mem::take(&mut self.requirements.locks);
+        let mut resources = scheduler::Resources::new(base, &locks.names);
         let mut slot = None;
         let mut started = None;
         let result = (|| -> Result<i32> {
@@ -395,6 +439,7 @@ impl Job {
                 details["preflight"] = json!(code);
                 return Ok(code);
             }
+            locks.describe(&mut details);
             let admitted = scheduler::admit(
                 base,
                 self.workers,
@@ -410,7 +455,7 @@ impl Job {
             check_cancel()?;
             env.insert("DEV_LIMIT_ACTIVE".into(), "1".into());
             env.insert("DEV_LIMIT_LANE".into(), "pool".into());
-            let cmd = self.prepare(args, &mut env);
+            let cmd = self.prepare_child(args, &mut env);
             output::admitted(
                 guard.slot,
                 self.workers,
@@ -582,10 +627,14 @@ fn cli(
     let mut mode = None;
     let mut max_wait_ms = None;
     let mut json = false;
+    let mut rules = false;
     while let Some(arg) = a.first().map(String::as_str) {
         if why && arg == "--json" {
             ensure!(!json, "use --json only once");
             json = true;
+        } else if why && arg == "--rules" {
+            ensure!(!rules, "use --rules only once");
+            rules = true;
         } else if matches!(arg, "--exclusive" | "--single") {
             ensure!(mode.is_none(), "choose either --single or --exclusive");
             mode = Some(arg);
@@ -604,6 +653,7 @@ fn cli(
         }
         a = &a[1..];
     }
+    ensure!(!rules || json, "--rules requires why --json");
     let human = why && !json && !output::agent();
     if first(a, "--") {
         a = &a[1..];
@@ -615,27 +665,29 @@ fn cli(
     let env = env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect::<HashMap<_, _>>();
+    let direct = |kind: &str, reason: &str| {
+        let mut info = json!({"lane":"direct","kind":kind,"reason":reason,"worker_ceiling":null});
+        if rules {
+            info["rule_trace"] = json!({"version":1,"route":reason,"sources":[],"resources":[]});
+        }
+        status::decision(&info, human)
+    };
     if !adapter {
         if let Some(reason) = commands::git_route(a) {
             if explain {
-                return status::decision(
-                    &json!({"lane":"direct","kind":"git","reason":reason,"worker_ceiling":null}),
-                    human,
-                );
+                return direct("git", &reason);
             }
             return Ok(child::exec(a, &env));
         }
     }
     let kind = commands::classify(a, true);
+    let cwd = env::current_dir()?;
+    let effects = commands::evaluate(&registry, a, &cwd, rules);
     if !adapter && mode != Some("--exclusive") && kind == commands::mobile::DEBUG {
-        let effects = commands::effects(&registry, a, &env::current_dir()?);
         // Explicit plugin rules can still request a queued, capped invocation.
         if !effects.hook && effects.max_workers.is_none() && effects.worker_env.is_empty() {
             if explain {
-                return status::decision(
-                    &json!({"lane":"direct", "kind":kind, "reason":"interactive-debug", "worker_ceiling":null}),
-                    human,
-                );
+                return direct(&kind, "interactive-debug");
             }
             return Ok(child::exec(a, &env));
         }
@@ -650,9 +702,23 @@ fn cli(
         }
         mode = Some("--exclusive");
     }
-    let job = Job::classify(&policy, &base, a, kind, mode, explain || !nested, &registry)?;
+    let job = Job::classify(&policy, &base, a, kind, mode, explain || !nested, effects)?;
     if explain {
         let mut info = job.explain(a, &policy);
+        #[cfg(feature = "fixtures")]
+        if rules {
+            if let Some(path) = env::var_os("DEVQ_FIXTURE_POLICY") {
+                info["rule_trace"]["shadow"] = plugins::proposal::shadow(
+                    plugins::proposal::Trial::example(&plugins::read_document(Path::new(&path))?),
+                    a,
+                    &job.kind,
+                    mode,
+                    &cwd,
+                    &job.effects,
+                    &job.requirements.locks,
+                )?;
+            }
+        }
         if let Some(ms) = max_wait_ms {
             info["max_wait_ms"] = json!(ms);
         }
@@ -749,7 +815,7 @@ mod tests {
             "other".into(),
             Some("--exclusive"),
             true,
-            &plugins::Registry::default(),
+            plugins::Effects::default(),
         )?;
         assert_eq!(
             job.run(&policy, &base, &args, HashMap::new(), Some(100))?,
@@ -760,6 +826,7 @@ mod tests {
         let span = &row["lock_trace"]["spans"][0];
         assert_eq!(span["waiting"], true);
         assert_eq!(span["scope"], "machine");
+        assert_eq!(row["machine_lock_rule"], "explicit");
         assert_eq!(row["queue_timeout"], true);
         Ok(())
     }
@@ -779,7 +846,7 @@ mod tests {
                 commands::classify(args, true),
                 mode,
                 true,
-                &plugins::Registry::default(),
+                plugins::Effects::default(),
             )
             .unwrap();
             job.explain(args, &p)

@@ -9,6 +9,12 @@ per-user file locks. Three questions have different answers and lifetimes.
 | What fits now? | [Admission](../src/scheduler/admission.rs) evaluates that plan against one sample, the current capacity and the [queue turn](../src/scheduler/waiters.rs). | One attempt |
 | Who owns capacity? | [Pool](../src/scheduler/pool.rs) publishes the claim while holding the admission gate and the slot lock. [Feedback](../src/scheduler/controller.rs) can revise the claim. | From publication until the owner closes the slot |
 
+The [resource request](../src/commands/requirements.rs) keeps the original
+shared-service match alongside the resulting lock plan. A worktree can cover
+the port requirement while the launch still needs the original restriction
+on history-based worker tuning. [Rule tracing](plugins.md#explain-a-match)
+explains these decisions before admission. Only the scheduler acquires locks.
+
 ```mermaid
 flowchart TD
     A[Classify and forecast] --> B[Acquire resource locks]

@@ -1,7 +1,7 @@
 //! Native flags are only added to recognized launchers. Opaque scripts receive
 //! environment defaults and retain their original arguments.
 mod launcher;
-use super::{finite_segment, first, has, history_runner, is_bounded};
+use super::{finite_segment, first, has, is_bounded};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -391,21 +391,24 @@ pub fn prepare(args: &[String], env: &mut Env, workers: usize, kind: &str) -> Ve
     let command = cap_command(args, workers, env);
     if git_hook
         || matches!(kind, "nested-suite" | "jest-script")
-        || history_runner(args, kind).as_deref() == Some("jest")
         || (is_bounded(kind) && args.iter().any(|s| s.contains("jest")))
     {
-        let preload = crate::asset("dev_limit_jest.cjs");
-        // Optional when running just the binary. A nonexistent --require would
-        // abort every Node process, even those that do not run Jest.
-        let Some(path) = preload.to_str().filter(|_| preload.is_file()) else {
-            return command;
-        };
-        let path = path.replace('\\', "\\\\").replace('"', "\\\"");
-        let option = format!("--require=\"{path}\"");
-        let previous = env.entry("NODE_OPTIONS".into()).or_default();
-        if !previous.contains(&option) {
-            *previous = format!("{previous} {option}").trim().into();
-        }
+        ensure_jest_preload(env);
     }
     command
+}
+
+pub(crate) fn ensure_jest_preload(env: &mut Env) {
+    let preload = crate::asset("dev_limit_jest.cjs");
+    // Optional when running just the binary. A nonexistent --require would
+    // abort every Node process, even those that do not run Jest.
+    let Some(path) = preload.to_str().filter(|_| preload.is_file()) else {
+        return;
+    };
+    let path = path.replace('\\', "\\\\").replace('"', "\\\"");
+    let option = format!("--require=\"{path}\"");
+    let previous = env.entry("NODE_OPTIONS".into()).or_default();
+    if !previous.contains(&option) {
+        *previous = format!("{previous} {option}").trim().into();
+    }
 }
