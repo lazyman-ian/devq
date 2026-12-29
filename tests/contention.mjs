@@ -694,9 +694,17 @@ test('concurrent jobs split open capacity without serializing', async t => {
   for (const [, tag] of jobs) await q.ready(tag)
   assert.equal(q.status().pool.busy, 4)
   for (const holder of jobs) await q.release(holder)
-  const workers = q.records().map(row => row.workers)
-  assert.equal(workers.reduce((a, b) => a + b), 10)
-  assert.ok(Math.max(...workers) - Math.min(...workers) <= 1)
+  // A quiet holder can return CPU before the last waiter starts. Its original
+  // worker count stays fixed. Check the budget and fair share at each grant.
+  const grants = q.records().sort((a, b) => a.active - b.active)
+  assert.deepEqual(grants.map(row => row.active), [0, 1, 2, 3])
+  for (const row of grants) {
+    const room = 10 - Math.ceil(row.reserved_cores)
+    assert.equal(row.room_cores, room)
+    assert.equal(row.workers, Math.ceil(room / (jobs.length - row.active)))
+    assert.equal(row.request_cores, row.workers)
+    assert.ok(row.reserved_cores + row.request_cores <= 10)
+  }
 })
 
 test('compound burst starts beside an existing claim', async t => {
