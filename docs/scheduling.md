@@ -55,13 +55,24 @@ Use the diagnostic and timing record before deciding to retry.
 
 ## Read wait totals
 
+In the current source build, the dashboard compares the last hour with
+the rolling 24 hours ending at the latest refresh. Both windows count pool
+jobs by finish time, separating jobs that started from those that left
+before starting. P95 and maximum waits cover only jobs that started.
+The 24-hour chart counts jobs that ran, one hour per bar, oldest on the
+left. The summaries refresh about every ten seconds. The 24-hour view reads
+up to 8 MiB from the end of each timing log. The `* partial` label warns
+that coverage may be incomplete.
+
+The rolling 24-hour view is exclusive to the dashboard. `devq status --once`
+and `devq status --json` still show the detailed wait breakdown, lock
+conflicts and latest dated daily review when available.
+
 The `recent_hour` summary covers jobs that finished in the last hour. It
 reports wait percentiles for starts, exits before admission, lock and pressure
 time, fairness delays, backfills and jobs blocked by host load in an empty
-pool. Status reads at most 256 KiB per timing log and refreshes this summary
-every ten seconds while watching. Check `limited` for incomplete tail coverage.
-In the current source build, run `devq status --once` for the detailed wait
-breakdown, lock conflicts and latest dated daily review when available.
+pool. It uses up to 256 KiB from the end of each timing log and refreshes
+about every ten seconds while watching. Check `limited` for incomplete coverage.
 
 Both `recent_hour` and the daily `last_24h` group completed records by
 finish time. New records use `finished_at` so a job that spans system

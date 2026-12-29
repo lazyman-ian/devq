@@ -164,9 +164,17 @@ In the current source build, `devq status` opens a live dashboard in a foregroun
 terminal. Every two seconds it samples the queue and host. Check how long
 the oldest job has waited and why. Reservation bars show how much of your Mac’s CPU
 and memory the queue has claimed. Host CPU usage and memory pressure show
-the load across the whole system.
-Trends start when you open the dashboard. The last-hour summary uses completed
-jobs from the timing logs.
+the load across the whole system. Live trends start when you open the dashboard.
+The layout adapts to narrow or short terminals. Press Ctrl-L to redraw the
+whole screen on the next sample.
+
+Compare the last hour with the past 24 hours to see whether waits have grown.
+Each row counts pool jobs that ran and those that left the queue before
+starting. The P95 and maximum queue waits cover only jobs that ran. The
+24-hour chart groups those jobs by **finish time**, one hour per bar,
+oldest on the left.
+These [rolling summaries](docs/scheduling.md#read-wait-totals) refresh about
+every ten seconds. `* partial` means the logs may not cover the whole window.
 
 Redirecting input or output, setting `TERM=dumb` or requesting JSON gives
 one report unless you add `--watch`. The flags `--once` and `--watch` are mutually exclusive.
