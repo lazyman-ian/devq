@@ -23,6 +23,29 @@
 The release includes the production executable and the optional Jest helper.
 Never distribute the binary built with the `fixtures` feature.
 
+## Release performance
+
+Before publishing, the workflow measures the candidate and published stable
+ancestors together on Apple Silicon and Intel, each on its own runner. It
+checks against the previous release and the fixed v2.6.0 commit to catch
+gradual slowdowns. An unpublished tag cannot become the next baseline.
+
+Only a confirmed severe regression on either architecture blocks publication
+on performance grounds. Both passes and the pooled result must exceed or
+equal the relative and absolute limits. For example, CLI median latency must
+rise by at least 25% **and** 1 ms. Smaller regressions, inconsistent passes
+and noisy same-binary controls produce warnings. Improvements are shown in
+the report. Missing or invalid measurements for the candidate or either
+baseline are workflow errors. Fix the cause and rerun the check. Rerun all
+jobs if another version has been published since the first attempt.
+
+Expand the comparisons on each [release](https://github.com/lazyman-ian/devq/releases)
+or download the Markdown and raw JSON per architecture. See the Actions summary and
+30-day artifacts even when a regression blocks publication. To rehearse
+without publishing, run [Release performance](https://github.com/lazyman-ian/devq/actions/workflows/performance.yml)
+on a candidate branch. The benchmarks use isolated queues and synthetic
+inputs. They measure CLI and scheduling costs, not real build throughput.
+
 ## Verify a download
 
 Download the archive and SHA256SUMS from the same release. From their directory
