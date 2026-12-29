@@ -108,7 +108,9 @@ async function main([file, output, tag = '']) {
   const published = readFileSync(file, 'utf8').trim().split(/\r?\n/)
   const ancestors = git('tag', '--merged', 'HEAD').split('\n').filter(ref => stable.test(ref))
     .map(ref => ({ref, sha: tagCommit(ref)}))
-  const evaluation = await benchmark(plan(published, ancestors, head, tag))
+  const selection = plan(published, ancestors, head, tag)
+  console.log('Verified', anchor, 'Git', git('rev-parse', '--show-object-format'), pinned)
+  const evaluation = await benchmark(selection)
   return writeReport(output, evaluation, process.env.GITHUB_STEP_SUMMARY)
 }
 

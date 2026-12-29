@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 
 // Re-measure this commit alongside each candidate to detect cumulative drift.
 export const anchor = 'v2.6.0';
+// This repository uses Git's SHA-256 object format. The full 64 digits below
+// are the commit from git rev-parse 'refs/tags/v2.6.0^{commit}'.
 export const pinned = 'a4e18b70936b69a9e6a3b3aad622fc7d17f59c60e41868cbcec2fc57a31f6b61';
 
 export const scenarios = {
