@@ -19,11 +19,11 @@ pub(super) struct Timing {
     #[serde(default)]
     machine_lock_rule: Value,
     lock_trace: Option<crate::scheduler::contention::Trace>,
-    queued_at: f64,
+    pub(super) queued_at: f64,
     finished_at: Option<f64>,
-    wait_ms: u64,
+    pub(super) wait_ms: u64,
     #[serde(deserialize_with = "Option::deserialize")]
-    run_ms: Option<u64>,
+    pub(super) run_ms: Option<u64>,
     wait_version: Option<u64>,
     exclusive_ms: Option<u64>,
     gate_ms: Option<u64>,
@@ -41,6 +41,24 @@ pub(super) struct Timing {
     quiet_ms: Option<u64>,
     backfill: Option<bool>,
     busy_empty_checks: Option<u64>,
+}
+
+impl Timing {
+    pub(super) fn pool(&self) -> bool {
+        matches!(self.lane, Lane::Pool)
+    }
+
+    pub(super) fn completion(&self) -> Option<f64> {
+        let run = self.run_ms.unwrap_or_default();
+        if self.queued_at < 0. || self.wait_ms >= 1_000_000_000_000 || run >= 10_000_000_000_000 {
+            return None;
+        }
+        // Legacy records have only uptime durations, which exclude sleep.
+        Some(
+            self.finished_at
+                .unwrap_or(self.queued_at + (self.wait_ms + run) as f64 / 1000.),
+        )
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -192,18 +210,13 @@ impl Counts {
             return Observation::Skipped;
         };
         // Only daily summaries combine the two historical lanes with the pool.
-        if self.hourly && !matches!(r.lane, Lane::Pool) {
+        if self.hourly && !r.pool() {
             return Observation::Skipped;
         }
-        let run = r.run_ms.unwrap_or_default();
-        if r.queued_at < 0. || r.wait_ms >= 1_000_000_000_000 || run >= 10_000_000_000_000 {
+        let Some(end) = r.completion() else {
             self.limited = true;
             return Observation::Skipped;
-        }
-        // Legacy records have only uptime durations, which exclude sleep.
-        let end = r
-            .finished_at
-            .unwrap_or(r.queued_at + (r.wait_ms + run) as f64 / 1000.);
+        };
         let window = if self.hourly { 3600. } else { 86400. };
         if end <= self.now - window {
             return Observation::Before;

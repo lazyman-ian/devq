@@ -11,7 +11,7 @@ mod logs;
 mod recent;
 #[cfg(test)]
 use recent::recent;
-pub use recent::RecentHour;
+pub use recent::{RecentDay, RecentHour};
 mod related;
 pub use related::{fallback, related_keys};
 mod startup;

@@ -14,6 +14,9 @@ use std::{
 
 const TAIL: u64 = 256 * 1024;
 
+mod day;
+pub use day::RecentDay;
+
 #[derive(PartialEq)]
 struct Version {
     dev: u64,
