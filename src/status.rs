@@ -417,6 +417,7 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
     let (mut deadline, mut review) = (0., V::Null);
     let paths = history::log_paths(base);
     let mut recent = history::RecentHour::new(&paths, terminal.is_some());
+    let mut day = terminal.as_ref().map(|_| history::RecentDay::new(&paths));
     let mut next_recent = 0.;
     while child::received().is_none() {
         let start = monotonic();
@@ -427,12 +428,18 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
         }
         if start >= next_recent || recent.summary.is_null() {
             recent.refresh(stamp);
+            if let Some(day) = &mut day {
+                day.refresh(stamp);
+            }
             next_recent = start + 10.;
         }
         let mut v = view(base, policy);
         // Move both reports into the frame without cloning their nested objects.
         v["latest_review"] = review.take();
         v["recent_hour"] = recent.summary.take();
+        if let Some(day) = &mut day {
+            v["recent_day"] = day.summary.take();
+        }
         if watch {
             let reading = Reading {
                 time: start,
@@ -468,6 +475,9 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
         }
         review = v["latest_review"].take();
         recent.summary = v["recent_hour"].take();
+        if let Some(day) = &mut day {
+            day.summary = v["recent_day"].take();
+        }
         // poll, unlike thread::sleep, exits immediately on our interrupt signals.
         let remain = Duration::from_secs_f64((start + 2. - monotonic()).clamp(0., 2.));
         if let Some(screen) = &mut terminal {
