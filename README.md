@@ -157,12 +157,12 @@ verification. To run an external program named `init` or `doctor`, put
 
 ### Terminal and agent output
 
-In the development build, `devq status` in a wide terminal shows CPU and memory reservations as bars
+Starting in 2.4, `devq status` in a wide terminal shows CPU and memory reservations as bars
 relative to your Mac’s total capacity. Colors follow your terminal’s ANSI palette.
 Use `NO_COLOR=1` or `CLICOLOR=0` to disable color. Pipes and `TERM=dumb` get plain text.
 
 Scripts can read the queue with `devq status --json` and preview a decision
-with `devq --explain -- cargo test`. The development build also accepts
+with `devq --explain -- cargo test`. Version 2.4 also accepts
 `devq why --json -- cargo test`.
 Set `DEVQ_OUTPUT=agent` in the agent’s environment to make JSON the default
 for `devq`, `status`, `why`, `plugins`, `doctor` and `init`. For example,

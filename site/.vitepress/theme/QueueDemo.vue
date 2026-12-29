@@ -102,11 +102,11 @@ onUnmounted(pause)
             <div><b>Reserved / host capacity</b></div>
             <div><span class="label">CPU</span><span class="gauge"><b>{{ '█'.repeat(filled) }}</b>{{ '░'.repeat(12 - filled) }}</span>{{ pool.reserved_cores }} / {{ pool.cores }} cores</div>
           </div>
-          <div class="note">{{ zh ? '开发版输出节选 · 实际颜色跟随终端的 ANSI 配色。' : 'Development preview · Colors follow your terminal’s ANSI palette.' }}</div>
+          <div class="note">{{ zh ? '2.4 输出节选 · 实际颜色跟随终端的 ANSI 配色。' : 'Sample output from 2.4 · Colors follow your terminal’s ANSI palette.' }}</div>
         </template>
         <template v-else>
           <div class="json" role="code">{{ JSON.stringify({ pool, waiting }) }}</div>
-          <div class="note">{{ zh ? '每次刷新输出一行 JSON，此处仅展示部分字段。开发版可用 DEVQ_OUTPUT=agent 默认开启。' : 'One JSON line per refresh, shown here with selected fields. Set DEVQ_OUTPUT=agent in the development build to make this the default.' }}</div>
+          <div class="note">{{ zh ? '每次刷新输出一行 JSON，此处仅展示部分字段。从 2.4 起可用 DEVQ_OUTPUT=agent 默认开启。' : 'One JSON line per refresh, shown here with selected fields. In 2.4 or later, set DEVQ_OUTPUT=agent to make this the default.' }}</div>
         </template>
       </div>
       <div class="budget">

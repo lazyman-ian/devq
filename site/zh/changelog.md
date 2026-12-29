@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2.4.0
+
+- 用 `devq status` 查看任务等锁期间有哪些已结束的任务持有同一资源锁。小时和日报会标出未匹配或仅部分匹配的等待区间。持锁任务写入计时记录后才能参与匹配。
+- 用 `devq status --json` 查看 `lock_contention` 和 `pressure_by_reason`。压力等待按主机繁忙、CPU 余量不足、温度或传感器限制、名额限制及未知原因分别计时。关闭历史学习后，本机计时记录仍保留等待诊断信息。
+- 宽终端用条形图显示 CPU 和内存预留量。用 `devq why --json -- cargo test` 预览调度决策，或设置 `DEVQ_OUTPUT=agent` 让报告默认输出 JSON 并减少常规提示。
+
+2.x 的队列和锁格式保持兼容，默认调度策略不变。如何解读重叠的等待时间，详见[调度指南](scheduling.md#read-wait-totals)。
+
 ## 2.3.0
 
 - 用 `devq init --dry-run` 预览 Codex 和 Claude Code 的钩子，再用 `devq init` 补齐注册。已有的匹配项保持不变。新增 Codex 钩子后请在 `/hooks` 核对命令。

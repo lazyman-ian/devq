@@ -5,7 +5,7 @@ Usage
   devq why [--json] [--single|--exclusive] [--max-wait DURATION] -- command
 
 Inspect
-  devq status [--watch] [--json]                  Show the pool and pressure
+  devq status [--watch] [--json]                  Show pool, lock and pressure waits
   devq init [--dry-run] [--codex] [--claude] [--json]  Register user hooks
   devq doctor [--codex] [--claude] [--json]       Check settings and hooks
 

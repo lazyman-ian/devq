@@ -109,11 +109,11 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 
 ### 终端与编程助手的输出
 
-在开发版中，终端宽度足够时，`devq status` 用条形图显示 CPU 和内存预留量占整机容量的比例。
+从 2.4 起，终端宽度足够时，`devq status` 用条形图显示 CPU 和内存预留量占整机容量的比例。
 颜色沿用终端的 ANSI 配色。设置 `NO_COLOR=1` 或 `CLICOLOR=0` 可关闭颜色。
 通过管道输出或设置 `TERM=dumb` 时默认使用纯文本。
 
-脚本可用 `devq status --json` 查看队列，或用 `devq --explain -- cargo test` 预览调度决策。开发版还支持等价写法 `devq why --json -- cargo test`。
+脚本可用 `devq status --json` 查看队列，或用 `devq --explain -- cargo test` 预览调度决策。2.4 还支持等价写法 `devq why --json -- cargo test`。
 在编程助手的环境中设置 `DEVQ_OUTPUT=agent`，`devq`、`status`、`why`、`plugins`、`doctor` 和 `init` 就会默认输出 JSON。
 例如，`DEVQ_OUTPUT=agent devq status --watch` 每次刷新输出一行 JSON。
 
