@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.6.1 — 2026-12-30
+
+- Jobs [waiting for the machine lock with `--max-wait`](https://github.com/lazyman-ian/devq/blob/v2.6.1/docs/scheduling.md#limit-queue-time)
+  can now retry as soon as macOS reports an unlock. This reduces the delay
+  between short jobs. Each job still has to acquire the lock before its
+  deadline. If notifications are unavailable or eight wakeups leave the
+  job waiting, it continues on the existing retry timer.
+- Each release now includes [performance comparisons](https://github.com/lazyman-ian/devq/blob/v2.6.1/docs/releasing.md#release-performance)
+  and raw measurements for Apple Silicon and Intel Macs.
+
+Untimed waits and lock scopes are unchanged. Existing 2.x queues and v1
+plugins remain compatible.
+
 ## 2.6.0 — 2026-12-29
 
 - In an interactive foreground terminal, `devq` and `devq status` now follow the queue

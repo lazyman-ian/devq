@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "devq"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "anyhow",
  "chrono",
