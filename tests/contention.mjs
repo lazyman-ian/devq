@@ -251,6 +251,20 @@ test('a running child can outlive max wait and itself exit with 124', async t =>
   assert.ok(!q.last().queue_timeout && q.last().run_ms > 250)
 })
 
+test('cancelling a timed machine waiter leaves no slot or pending launch', async t => {
+  const q = fixture(t)
+  const unlock = q.hold(shared)
+  const job = q.launch(pending, { options: ['--exclusive', '--max-wait=5s'] })
+  await job.until('waiting for machine lock')
+  assert.equal(q.status().pool.busy, 0)
+  await q.cancel(job)
+  assert.equal(q.last().queue_signal, 15)
+  assert.ok(!q.last().queue_timeout)
+  unlock()
+  await q.finished(q.launch(build, exclusive))
+  assert.ok(!existsSync(q.path('unexpected')))
+})
+
 test('late unlock cannot override an expired wait', async t => {
   const q = fixture(t)
   const unlock = q.hold(shared)

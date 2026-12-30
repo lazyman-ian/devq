@@ -14,6 +14,15 @@ pub struct Watch {
 
 impl Watch {
     pub fn register(files: impl Iterator<Item = io::Result<File>>) -> io::Result<Self> {
+        Self::vnode(files, libc::NOTE_ATTRIB)
+    }
+
+    pub fn unlock(file: &File) -> io::Result<Self> {
+        // Watch the exact file used for flock, even if its path changes.
+        Self::vnode(std::iter::once(file.try_clone()), libc::NOTE_FUNLOCK)
+    }
+
+    fn vnode(files: impl Iterator<Item = io::Result<File>>, notes: u32) -> io::Result<Self> {
         // SAFETY: kqueue takes no arguments and returns a fresh descriptor.
         let fd = unsafe { libc::kqueue() };
         if fd < 0 {
@@ -30,7 +39,7 @@ impl Watch {
                 ident: f.as_raw_fd() as _,
                 filter: libc::EVFILT_VNODE,
                 flags: libc::EV_ADD | libc::EV_CLEAR,
-                fflags: libc::NOTE_ATTRIB,
+                fflags: notes,
                 data: 0,
                 udata: ptr::null_mut(),
             })
