@@ -104,6 +104,10 @@ CPU、可用内存、温度和历史峰值共同影响启动决策。任务启�
 
 模拟器、iOS 真机和 Android 设备分别协调。安装、启动和设备测试在同一组内串行。交互式调试器和持续输出的日志直接运行。参阅[设备示例](guide.md#模拟器与真机调试)。
 
+在匹配 [`isolated_ports` 规则](plugins.md#browser-locks)的工作树里，直接执行 `devq -- xcrun simctl spawn booted launchctl list` 只申请工作树锁和模拟器组锁。另一工作树里已隔离的无界面 Playwright 测试可以同时运行，其他模拟器操作仍需等待。运行 `devq why --json --rules -- xcrun simctl spawn booted launchctl list` 可预览锁范围，不会连接模拟器。
+
+命令须以 `xcrun` 或 `/usr/bin/xcrun` 开头，设备选择器须为 `booted` 或单个模拟器的 UUID。用 Shell 包装这条查询、添加额外参数、设置 `DEVELOPER_DIR` 或 `TOOLCHAINS`、指定 `--single` 或 `--exclusive` 时，仍然独占整机。
+
 ## 配置与诊断 {#configure-and-diagnose}
 
 执行 `devq --show-policy` 查看配置和日志路径。先检查 `~/.config/devq/config.json` 中的 `workers`，旧值可能限制并发。[配置示例](../examples/history.json)。

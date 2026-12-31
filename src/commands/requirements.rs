@@ -49,7 +49,7 @@ pub(crate) fn resolve(
     if kind == "git-pre-commit" || (kind == mobile::QUERY && !force) {
         return request;
     }
-    let device = mobile::lock(kind);
+    let mut device = mobile::lock(kind);
     let compound = kind == "compound"
         && (text.contains("devicectl")
             || (text.contains("xcodebuild")
@@ -90,6 +90,9 @@ pub(crate) fn resolve(
                 request.record(MachineRule::Browser, BROWSER);
             }
             return request;
+        }
+        if mode.is_none() && kind == "device-e2e" && simulator_service_list(args) {
+            device = mobile::lock("ios-simulator");
         }
         if kind == "git-pre-push" {
             if trace {
@@ -148,4 +151,28 @@ pub(crate) fn resolve(
         }
     }
     request
+}
+
+// Match the original argv, before any launcher stripping or splitting at
+// "--". Arbitrary simctl spawn programs still need machine exclusion.
+fn simulator_service_list(args: &[String]) -> bool {
+    let [launcher, tool, action, id, program, verb] = args else {
+        return false;
+    };
+    if !matches!(launcher.as_str(), "xcrun" | "/usr/bin/xcrun")
+        || tool != "simctl"
+        || action != "spawn"
+        || program != "launchctl"
+        || verb != "list"
+        || std::env::var_os("DEVELOPER_DIR").is_some()
+        || std::env::var_os("TOOLCHAINS").is_some()
+    {
+        return false;
+    }
+    id == "booted"
+        || (id.len() == 36
+            && id.bytes().enumerate().all(|(i, byte)| match i {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            }))
 }
