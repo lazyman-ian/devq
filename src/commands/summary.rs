@@ -203,7 +203,44 @@ fn takes_value(tool: &str, flag: &str) -> bool {
                 | "--manifest-path"
                 | "--target"
         ),
+        "make" => matches!(
+            flag,
+            "-C" | "--directory"
+                | "-f"
+                | "--file"
+                | "--makefile"
+                | "-I"
+                | "--include-dir"
+                | "-o"
+                | "--old-file"
+                | "--assume-old"
+                | "-W"
+                | "--what-if"
+                | "--new-file"
+                | "--assume-new"
+                | "-E"
+                | "--eval"
+        ),
+        "gradle" | "gradlew" => matches!(
+            flag,
+            "-p" | "--project-dir"
+                | "-b"
+                | "--build-file"
+                | "-c"
+                | "--settings-file"
+                | "-g"
+                | "--gradle-user-home"
+                | "-I"
+                | "--init-script"
+                | "-x"
+                | "--exclude-task"
+                | "--include-build"
+                | "--project-cache-dir"
+        ),
         "git" => matches!(flag, "-C" | "-c" | "--git-dir" | "--work-tree"),
+        "ninja" => matches!(flag, "-C" | "-f" | "-t"),
+        "vitest" | "playwright" => matches!(flag, "-c" | "--config" | "--project"),
+        "adb" => matches!(flag, "-s" | "-t" | "-H" | "-P" | "-L"),
         "node" => matches!(flag, "-r" | "--require" | "--import" | "--loader"),
         _ => false,
     }
@@ -305,6 +342,13 @@ fn option_values_do_not_choose_the_displayed_action() {
         ("xcodebuild -scheme archive", "xcodebuild"),
         ("cargo -C test build", "cargo build"),
         ("go -C build test", "go test"),
+        ("make -C test build", "make build"),
+        ("make --directory clean -f build test", "make test"),
+        ("make -I test -W build clean", "make clean"),
+        ("gradlew --project-dir test build", "gradlew build"),
+        ("gradle -x test assemble", "gradle assemble"),
+        ("vitest --config test run", "vitest run"),
+        ("adb -s install devices", "adb devices"),
     ] {
         let args: Vec<_> = cmd.split_whitespace().map(String::from).collect();
         assert_eq!(waiting(&args), label, "{cmd}");
@@ -320,6 +364,7 @@ fn command_labels_only_include_the_operation_script_name_and_worker_flags() {
             "go test -p=3",
         ),
         ("cargo test -j2 -- --jobs 8", "cargo test -j2"),
+        ("make -j 3 -C test build", "make build -j 3"),
         (
             "pnpm -C private run test:unit --token hidden",
             "pnpm run test:unit",
