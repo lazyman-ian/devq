@@ -110,6 +110,7 @@ pub(super) struct Prepared {
     pub kind: String,
     pub effects: plugins::Effects,
     pub launch: Launch,
+    pub direct_debug: bool,
     pub trace: Option<Value>,
 }
 impl Prepared {
@@ -202,6 +203,18 @@ impl Options<'_> {
         if let Some(max) = effects.max_workers {
             req.budget(1, max as u32, 1)?;
         }
+        // Decide before adding default device requirements. Bypassing those
+        // is safe only if the caller and every plugin left the request empty.
+        let direct_debug = kind == commands::mobile::DEBUG
+            && !self.adapter
+            && !self.resources
+            && self.mode.is_none()
+            && !effects.hook
+            && req.plan.locks.is_empty()
+            && req.plan.worker_env.is_empty()
+            && req.plan.budget.is_none()
+            && req.purposes.is_empty()
+            && req.launch == Launch::default();
         let group = req.launch.group;
         if let Some(g) = group {
             ensure!(
@@ -352,6 +365,7 @@ impl Options<'_> {
             kind,
             effects,
             launch,
+            direct_debug,
             trace,
         })
     }
@@ -375,6 +389,30 @@ mod tests {
             }
             out.partition(Partition::Download)
         }
+    }
+
+    #[test]
+    fn interactive_debug_respects_compiled_requirements() {
+        struct Guard;
+        impl Plugin for Guard {
+            fn id(&self) -> &'static str {
+                "guard"
+            }
+            fn revision(&self) -> &str {
+                "1"
+            }
+            fn requirements(&self, _: &Task<'_>, out: &mut Requirements) -> Result<()> {
+                out.lock("console", Access::Exclusive)
+            }
+        }
+        let args = ["--", "adb", "logcat"].map(String::from);
+        let opts = Options::parse(&args).unwrap();
+        let pools = BTreeMap::new();
+        let registry = plugins::Registry::default();
+        assert!(opts.build(&[], &pools, &registry).unwrap().direct_debug);
+        let guarded = opts.build(&[&Guard], &pools, &registry).unwrap();
+        assert!(!guarded.direct_debug);
+        assert_eq!(guarded.plan.locks["console"], Access::Exclusive);
     }
 
     #[test]

@@ -200,16 +200,7 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
     let wait = Wait::new(monotonic(), opts.timeout);
     let registry = registry(extensions)?;
     let prepared = opts.build(extensions, &initial.pools, &registry)?;
-    // --single limits queued workers. Live debugger sessions stay direct
-    // unless the caller requests isolation or the plugin needs preparation.
-    if !opts.resources
-        && !opts.adapter
-        && opts.mode != Some("--exclusive")
-        && prepared.kind == commands::mobile::DEBUG
-        && !prepared.effects.hook
-        && prepared.effects.max_workers.is_none()
-        && prepared.effects.worker_env.is_empty()
-    {
+    if prepared.direct_debug {
         if opts.preview {
             return direct(&prepared.kind, "interactive-debug");
         }

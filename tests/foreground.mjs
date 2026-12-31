@@ -291,6 +291,14 @@ try {
   }
   const config=path.join(root,'.config/devq/config.json');
   fs.mkdirSync(path.dirname(config),{recursive:true});
+  // Pool capacity already accounts for busy_at. Residual CPU noise on
+  // an idle machine must not permanently exclude a full fixed request.
+  fs.writeFileSync(host,JSON.stringify({...busy,cores:4,cpu_pct:1}));
+  fs.writeFileSync(config,'{"adaptive":{"busy_at":90}}');
+  run(['--budget','4:4:128','--max-wait','300ms',...command],64);
+  fs.writeFileSync(config,'{"adaptive":{"busy_at":100}}');
+  assert.equal(run(['--budget','4:4:128','--max-wait','500ms','--','/usr/bin/printenv','DEVQ_WORKERS']),'4');
+  fs.writeFileSync(host,JSON.stringify({...busy,cores:12,ram_mib:32768,available_mib:32000}));
   fs.writeFileSync(config,'{"workers":4}');
   // A guaranteed two-worker grant must survive nested dispatch on an idle host.
   assert.equal(run(['--budget','2:2:4096','--',bin,'--','/usr/bin/printenv','DEV_LIMIT_WORKERS']),'2');
@@ -298,6 +306,7 @@ try {
   assert.equal(run(['--','/usr/bin/printenv','DEV_LIMIT_WORKERS']),'1');
   assert.equal(run(['--',bin,'--','/usr/bin/printenv','DEV_LIMIT_WORKERS']),'1');
   assert.equal(JSON.parse(run(['--explain','--','adb','logcat'])).lane,'direct');
+  assert.equal(JSON.parse(run(['--explain','--single','--','adb','logcat'])).lane,'pool');
   fs.writeFileSync(config,'{"workers":0}');
   run(command,64);
   fs.unlinkSync(config);

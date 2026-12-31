@@ -82,15 +82,18 @@ impl Sample {
             .as_str()
             .context("thermal readings unavailable")?;
         let (free, swapouts) = host::vm_snapshot().context("memory headroom unavailable")?;
-        // Automatic grants scale with live VM headroom and recent swap.
-        // Explicit budgets do not use proportional scaling.
+        // Without a pressure reading only automatic grants can use the
+        // estimate and proportional memory controller for parallel work.
         let capacity = if memory.is_none() && !automatic {
             ensure!(b.min == 1, "missing memory pressure data for parallel work");
             1
         } else {
             capacity
         };
-        let live = (((busy - cpu) * cores as f64 / 100.).floor() as u32).max(1);
+        // The pool already floors cores * busy_at. A fixed minimum that
+        // fits that pool must tolerate a fractional core of background CPU.
+        let free_cores = (busy - cpu) * cores as f64 / 100.;
+        let live = (free_cores.floor() as u32).max(1);
         let workers = if cpu >= busy
             || memory.is_some_and(|v| v != "normal")
             || matches!(thermal, "critical" | "serious")
@@ -99,7 +102,11 @@ impl Sample {
         } else if b.min == 1 && free.saturating_sub(headroom) < need.saturating_mul(2) {
             1
         } else {
-            let room = live;
+            let room = if !automatic && free_cores.ceil() as u32 >= b.min {
+                live.max(b.min)
+            } else {
+                live
+            };
             if cpu >= reduce || thermal == "fair" {
                 room.min(2)
             } else {
