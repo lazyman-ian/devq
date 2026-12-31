@@ -22,6 +22,13 @@ pub enum Partition {
 }
 
 impl Partition {
+    fn keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Mobile => &["partition:mobile"],
+            Self::Web | Self::Download => &["partition:startup", "partition:web"],
+            Self::Simulator | Self::DeviceAgent => &["partition:mobile", "partition:startup"],
+        }
+    }
     fn name(self) -> &'static str {
         match self {
             Self::Mobile => "mobile",
@@ -39,7 +46,8 @@ pub(super) struct Launch {
     worker: Option<&'static str>,
     service: bool,
     pub group: Option<Partition>,
-    pub release_startup: bool,
+    // Only a lock newly inserted by the download adapter can expire early.
+    pub startup_only: Option<&'static str>,
     guards: Vec<PathBuf>,
     builtin: Option<&'static str>,
 }
@@ -206,18 +214,15 @@ impl Options<'_> {
                 (Partition::Simulator,None) if g!=Partition::Simulator || scopes==["ios-simulator"]),
                 "ineligible lock partition"
             );
-            // An extension can independently require the same lock.
-            // Only a startup lock introduced here may be released early.
-            req.launch.release_startup =
-                g == Partition::Download && !req.plan.locks.contains_key("partition:startup");
-            let keys: &[&str] = match g {
-                Partition::Mobile => &["partition:mobile"],
-                Partition::Web | Partition::Download => &["partition:startup", "partition:web"],
-                Partition::Simulator | Partition::DeviceAgent => {
-                    &["partition:mobile", "partition:startup"]
+            for &key in g.keys() {
+                // CLI and plugin requests are already in the plan. Never
+                // transfer their ownership to the phase sampler, even shared.
+                if g == Partition::Download
+                    && key == "partition:startup"
+                    && !req.plan.locks.contains_key(key)
+                {
+                    req.launch.startup_only = Some(key);
                 }
-            };
-            for key in keys {
                 req.lock(
                     key,
                     if g == Partition::Simulator {
@@ -286,6 +291,25 @@ impl Options<'_> {
                 scopes.push("machine");
             }
             let mut resources = serde_json::to_value(&builtin.causes)?;
+            if let Some(g) = group.filter(|_| {
+                plan.locks.get("machine") != Some(&Access::Exclusive) && scopes.contains(&"machine")
+            }) {
+                scopes.retain(|&s| s != "machine");
+                scopes.extend_from_slice(g.keys());
+                let mut actual = vec![];
+                for cause in resources.as_array().expect("serialized list of causes") {
+                    if cause["result"] == "machine" {
+                        actual.extend(
+                            g.keys()
+                                .iter()
+                                .map(|key| json!({"rule":cause["rule"],"result":key})),
+                        );
+                    } else {
+                        actual.push(cause.clone());
+                    }
+                }
+                resources = Value::Array(actual);
+            }
             if launch.nested || launch.builtin.is_some() {
                 let rule = if launch.nested {
                     "nested-suite"
@@ -357,17 +381,30 @@ mod tests {
     fn download_may_only_drop_its_own_startup_lock() {
         let registry = plugins::Registry::default();
         let pools = BTreeMap::new();
-        let args = ["--", "playwright", "install"].map(String::from);
+        let args = ["why", "--json", "--rules", "--", "playwright", "install"].map(String::from);
         let options = Options::parse(&args).unwrap();
         for other in [false, true] {
             let launch = options
                 .build(&[&Download(other)], &pools, &registry)
                 .unwrap();
-            assert_eq!(launch.launch.release_startup, !other);
+            assert_eq!(
+                launch.launch.startup_only,
+                (!other).then_some("partition:startup")
+            );
+            let view = launch.trace.unwrap();
+            assert_eq!(view["locks"], json!(["partition:startup", "partition:web"]));
+            assert!(view["rule_trace"]["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["result"] != "machine"));
         }
         let explicit =
             ["--lock", "partition:startup", "--", "playwright", "install"].map(String::from);
         let options = Options::parse(&explicit).unwrap();
+        let direct = options.build(&[], &pools, &registry).unwrap();
+        assert_eq!(direct.plan.locks["partition:startup"], Access::Exclusive);
+        assert_eq!(direct.launch.startup_only, None);
         assert!(options
             .build(&[&Download(false)], &pools, &registry)
             .is_err());

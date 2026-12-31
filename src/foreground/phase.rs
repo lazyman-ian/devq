@@ -72,7 +72,7 @@ pub(super) fn wait(
     store: &Store<'_>,
     permit: &Permit,
     plan: &Plan,
-    mut download: bool,
+    mut startup_only: Option<&str>,
     phase: &mut Phase,
     phases: &[(u64, u64, usize)],
 ) -> io::Result<ExitStatus> {
@@ -107,7 +107,10 @@ pub(super) fn wait(
                 phase.target.0 = phase.target.0.max(quarters.min(claim.0));
             }
         }
-        let narrow = download && stable;
+        // This key belongs solely to the adapter. The planner excludes
+        // locks also requested by the caller or another plugin.
+        let release = startup_only.filter(|_| stable);
+        let narrow = release.is_some();
         let next = if complete && resets == phase.samples.controller.resets {
             let workers = u32::try_from(phase.target.0.div_ceil(4))
                 .unwrap_or(u32::MAX)
@@ -133,8 +136,8 @@ pub(super) fn wait(
                     .ok_or_else(|| anyhow::anyhow!("unbound child"))?;
                 entry.claim = Some(next);
                 entry.observed_ms = Some(super::display::now_ms());
-                if narrow {
-                    entry.plan.locks.remove("partition:startup");
+                if let Some(key) = release {
+                    entry.plan.locks.remove(key);
                 }
                 txn.publish(narrow || next.0 < published.0 || next.1 < published.1)
             })();
@@ -152,7 +155,7 @@ pub(super) fn wait(
             refreshed = ms;
             published = next;
             if narrow {
-                download = false;
+                startup_only = None;
             }
         }
         phase.account(elapsed, quarters(published));

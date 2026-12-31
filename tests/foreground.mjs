@@ -334,7 +334,7 @@ try {
   assert.deepEqual(status().active,[]);
   const ledger = path.join(root,'devq-profile','state.json');
   // Simulate loss before fork, then after the PID write but before parent binding.
-  for (const pid of [null,process.pid,2147483647]) {
+  for (const pid of [null,0,process.pid,2147483647]) {
     const state=JSON.parse(fs.readFileSync(ledger));
     const id=++state.revision;
     state.active.push({id,owner:{pid:2147483647,start:[0,0]},handoff:true,
@@ -344,7 +344,7 @@ try {
       const bytes=Buffer.alloc(12);
       bytes.writeInt32LE(pid);
       bytes.writeBigUInt64LE(0xffff_ffff_ffff_ffffn,4);
-      fs.writeFileSync(receipt,bytes,{mode:0o600});
+      fs.writeFileSync(receipt,pid===0?bytes.subarray(0,11):bytes,{mode:0o600});
     }
     fs.writeFileSync(ledger,JSON.stringify(state));
     if(pid===process.pid){

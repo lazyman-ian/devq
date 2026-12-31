@@ -348,7 +348,7 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
             &store,
             &permit,
             plan,
-            prepared.launch.release_startup,
+            prepared.launch.startup_only,
             &mut usage,
             estimate.as_ref().map_or(&[], |e| e.phases.as_slice()),
         );

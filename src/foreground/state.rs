@@ -473,9 +473,11 @@ impl<'a> Store<'a> {
             Ok(file) => file,
             Err(err) => return err.kind() == io::ErrorKind::NotFound,
         };
-        let mut buf = [0; 13];
-        match file.take(13).read(&mut buf) {
-            Ok(0) => true,
+        // A short write aborts before exec. Verify EOF, since one short
+        // read alone cannot distinguish an aborted write from a live launch.
+        let mut buf = Vec::with_capacity(13);
+        match file.take(13).read_to_end(&mut buf) {
+            Ok(0..=11) => true,
             Ok(12) => Owner::launch_gone(
                 i32::from_ne_bytes(buf[..4].try_into().unwrap()),
                 u64::from_ne_bytes(buf[4..12].try_into().unwrap()),

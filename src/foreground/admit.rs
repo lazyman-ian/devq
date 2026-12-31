@@ -137,6 +137,7 @@ fn shares_quota(a: &Plan, b: &Plan) -> bool {
 }
 
 fn competes_for_capacity(earlier: &Entry, plan: &Plan) -> bool {
+    // reason() maps headroom to reserved for the same three-bypass limit.
     match earlier.reason() {
         "quota" => shares_quota(&earlier.plan, plan),
         "reserved" => plan.budget.is_some(),
