@@ -99,6 +99,15 @@ try {
   assert.deepEqual(status().active,[]);
   fs.writeFileSync(host,JSON.stringify({cores:8,ram_mib:8192,cpu_pct:5,memory:'normal',thermal:'nominal',available_mib:4096,swapouts:0}));
   assert.equal(run(['--budget','2:3:512','--','/usr/bin/printenv','DEVQ_WORKERS']),'3');
+  // Waiting for a quota must never reserve CPU on behalf of the waiter.
+  const full = start(['--quota','browser=2',...holder]);
+  await until(()=>status().active[0]?.child);
+  const quotaWaiter = start(['--quota','browser=1','--budget','1:1:128',...command]);
+  await until(()=>status().waiting[0]?.reason==='quota');
+  for(let i=0;i<5;i++)run(['--budget','1:1:128','--max-wait','500ms',...command]);
+  full.proc.stdin.end();
+  assert.equal((await full.done)[0],0);
+  assert.equal((await quotaWaiter.done)[0],0);
   run(['status','--watch','--once'],64);
   run(['status','--brief','--json','--json'],64);
   assert.match(run([]), /0 active/);
@@ -266,6 +275,9 @@ try {
   }
   const config=path.join(root,'.config/devq/config.json');
   fs.mkdirSync(path.dirname(config),{recursive:true});
+  fs.writeFileSync(config,'{"workers":4}');
+  // A guaranteed two-worker grant must survive nested dispatch on an idle host.
+  assert.equal(run(['--budget','2:2:4096','--',bin,'--','/usr/bin/printenv','DEV_LIMIT_WORKERS']),'2');
   fs.writeFileSync(config,'{"workers":1}');
   assert.equal(run(['--','/usr/bin/printenv','DEV_LIMIT_WORKERS']),'1');
   assert.equal(run(['--',bin,'--','/usr/bin/printenv','DEV_LIMIT_WORKERS']),'1');

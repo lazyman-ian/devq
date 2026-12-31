@@ -136,8 +136,12 @@ fn shares_quota(a: &Plan, b: &Plan) -> bool {
     a.quotas.keys().any(|k| b.quotas.contains_key(k))
 }
 
-fn shares_quantity(a: &Plan, b: &Plan) -> bool {
-    shares_quota(a, b) || (a.budget.is_some() && b.budget.is_some())
+fn competes_for_capacity(earlier: &Entry, plan: &Plan) -> bool {
+    match earlier.reason() {
+        "quota" => shares_quota(&earlier.plan, plan),
+        "reserved" => plan.budget.is_some(),
+        _ => false,
+    }
 }
 
 // A new grant releases nothing. Normal completion and owner death release
@@ -175,14 +179,12 @@ fn evaluate(
                     && *mode == super::Access::Exclusive
             })
         });
-        let quantity = matches!(earlier.reason(), "quota" | "reserved");
-        let needs_capacity = quantity || earlier.reason() == "pressure";
+        let needs_capacity = matches!(earlier.reason(), "quota" | "reserved" | "pressure");
         if (earlier.plan.conflict(plan)
             && ((!needs_capacity && !occupied(&earlier.plan)) || blocks_same))
             || (earlier.bypass >= 3
-                && shares_quantity(plan, &earlier.plan)
-                && !occupied(&earlier.plan)
-                && quantity)
+                && competes_for_capacity(earlier, plan)
+                && !occupied(&earlier.plan))
         {
             return Wait("turn");
         }
@@ -478,7 +480,7 @@ pub(super) fn acquire(
                     }
                 }
                 for earlier in s.waiting.iter_mut().take_while(|e| e.id < id) {
-                    if shares_quantity(plan, &earlier.plan) {
+                    if competes_for_capacity(earlier, plan) {
                         earlier.bypass = earlier.bypass.saturating_add(1);
                     }
                 }
@@ -525,7 +527,11 @@ pub(super) fn acquire(
                 let changed = if let Some(e) = s.waiting.iter_mut().find(|e| e.id == id) {
                     let changed = e.reason != reason;
                     if changed {
+                        let was_quota = e.reason() == "quota";
                         e.reason = reason.into();
+                        if was_quota != (reason == "quota") {
+                            e.bypass = 0;
+                        }
                     }
                     changed
                 } else {

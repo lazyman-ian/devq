@@ -14,9 +14,10 @@ user. Running two generations side by side can overcommit the same machine.
    creates the default profile on first use. Use `devq doctor` to check hooks.
 4. Resume submissions. Before reverting, pause and drain the queue again.
 
-Run `devq init` or `devq doctor` for integration management. The `dev-limit`
-wrapper runs external programs with those names and requires a command.
-Use `devq -- init` or `devq -- doctor` to launch the same programs explicitly.
+Use `devq` for management commands such as `init`, `doctor` and `profile switch`.
+The `dev-limit` wrapper treats a leading program name as an external command.
+For example, `dev-limit profile switch` is equivalent to `devq -- profile switch`.
+The wrapper accepts explicit options such as `--status` and rejects empty input.
    A custom distribution must switch profiles while idle before taking over.
 
 ## Update wrappers and settings

@@ -410,7 +410,7 @@ pub(crate) fn dispatch(extensions: &[&dyn Plugin]) -> Result<i32> {
     if wrapper {
         ensure!(!args.is_empty(), "dev-limit requires a command");
         // A command wrapper must never turn a child name into a configuration write.
-        if matches!(args[0].as_str(), "init" | "doctor") {
+        if !args[0].starts_with('-') {
             args.insert(0, "--".into());
         }
     }
