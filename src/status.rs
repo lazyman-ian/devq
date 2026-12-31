@@ -37,11 +37,25 @@ fn conflicts(path: &Path, mode: i32) -> Option<bool> {
     }
 }
 
-fn view(base: &Path, policy: &Policy) -> V {
-    let snap = host::vm_snapshot();
-    let mut v = json!({"workers":policy.workers,"available_mib":snap.map(|s|s.0),"swapout_mib_total":snap.map(|s|s.1),
-        "memory":host::memory_level(),"thermal":host::thermal_level(),
-        "admitting":held(&base.with_file_name("dev-limit-admission.lock")),"machine_lock":held(&base.with_file_name("dev-limit-shared.lock"))});
+fn view(base: &Path, policy: &Policy, mut v: V, snap: Option<(u64, u64)>) -> V {
+    let cores = policy.adaptive["cores"].as_u64().unwrap() as usize;
+    let ram = policy.adaptive["ram_mib"].as_u64().filter(|&n| n > 0);
+    let available = snap.map(|s| s.0);
+    let used = ram
+        .zip(available)
+        .and_then(|(total, free)| total.checked_sub(free));
+    v["workers"] = json!(policy.workers);
+    v["used_cores"] = json!(v["cpu_pct"]
+        .as_f64()
+        .map(|pct| (pct * cores as f64).round() / 100.));
+    v["used_mib"] = json!(used);
+    v["ram_pct"] = json!(used
+        .zip(ram)
+        .map(|(n, total)| (n as f64 * 1000. / total as f64).round() / 10.));
+    v["available_mib"] = json!(available);
+    v["swapout_mib_total"] = json!(snap.map(|s| s.1));
+    v["admitting"] = json!(held(&base.with_file_name("dev-limit-admission.lock")));
+    v["machine_lock"] = json!(held(&base.with_file_name("dev-limit-shared.lock")));
     if v["machine_lock"] == false {
         v["machine_shared"] = json!(conflicts(
             &base.with_file_name(crate::commands::MACHINE),
@@ -55,22 +69,23 @@ fn view(base: &Path, policy: &Policy) -> V {
         v["mobile_locks"][scope] = json!(held(&base.with_file_name(file)));
     }
 
-    let cores = policy.adaptive["cores"].as_u64().unwrap() as usize;
-    v["waiting"] = V::Null;
-    let usage = scheduler::pool::snapshot(base, cores).map(|(u, waiting)| {
-        v["waiting"] = waiting;
-        u
-    });
-    v["pool"] = json!({"busy":usage.as_ref().map(|u|u.active),"cores":cores,"ram_mib":policy.adaptive["ram_mib"],
-            "reserved_cores":usage.as_ref().map(|u|u.reserved_cores())});
-    let claimed = usage.as_ref().map(|u| u.mib);
-    v["reserved_mib"] = json!(claimed);
+    let state = scheduler::pool::snapshot(base, cores);
+    let usage = state.as_ref().map(|(u, _, _)| u);
+    v["pool"] = json!({"busy":usage.map(|u|u.active),"cores":cores,"ram_mib":policy.adaptive["ram_mib"],
+            "reserved_cores":usage.map(|u|u.reserved_cores())});
+    v["reserved_mib"] = json!(usage.map(|u| u.mib));
+    v["room_cores"] = json!(usage.and_then(|u| u.room_cores(&v, &policy.adaptive)));
     if let Some(reserve) = policy.cfg["reserve_mib"].as_u64() {
         v["reserve_mib"] = json!(reserve);
-        if let (Some(used), Some((available, _))) = (usage, snap) {
+        if let (Some(used), Some(available)) = (usage, available) {
             v["room_mib"] = json!(used.room_mib(available, reserve));
         }
     }
+    let (waiting, jobs) = state.map_or((V::Null, V::Null), |(_, waiting, jobs)| {
+        (waiting, V::Array(jobs))
+    });
+    v["waiting"] = waiting;
+    v["pool"]["jobs"] = jobs;
     v
 }
 
@@ -199,6 +214,12 @@ fn pressure(style: Style, level: &str) -> String {
     }
 }
 
+fn percent(value: &V) -> String {
+    value
+        .as_f64()
+        .map_or_else(|| "?".into(), |v| format!("{v:.1}%"))
+}
+
 fn duration(value: &V) -> String {
     match value.as_u64() {
         Some(ms) if ms >= 60_000 => format!("{}m {:02}s", ms / 60_000, ms / 1000 % 60),
@@ -259,9 +280,16 @@ fn human(v: &V, style: Style, columns: usize) -> String {
         "   "
     };
     buf += &format!("{gap}workers ≤{}", text(&v["workers"]));
-    if let Some(head) = waiting["jobs"].get(0) {
+    let running = dashboard::running(v, style, columns, None);
+    if !running.is_empty() {
+        buf += "\n\n";
+        buf += &running.join("\n");
+    }
+    for (i, head) in waiting["jobs"].as_array().into_iter().flatten().enumerate() {
+        let label = if i == 0 { "Oldest" } else { "Waiting" };
+        buf += &format!("\n\n{}   {}", style.title(label), text(&head["command"]));
         buf += &format!(
-            "\n  Oldest        {}   {}\n  Need / room   {} / {} cores{indent}{} / {} MiB",
+            "\n  Waited        {}   {}\n  Need / room   {} / {} cores{indent}{} / {} MiB",
             duration(&head["wait_ms"]),
             style.warn(wait_reason(head["reason"].as_str().unwrap_or("?"))),
             text(&head["required_cores"]),
@@ -279,11 +307,21 @@ fn human(v: &V, style: Style, columns: usize) -> String {
         }
     };
     buf += &format!(
-        "\n\n{}\n  CPU           {}{} / {} cores\n  RAM           {}{} / {} MiB{indent}room {} MiB",
+        "\n\n{}\n  CPU           {}{} / {} cores{indent}{}\n  RAM           {}{} / {} MiB{indent}{}\n  Available     {} MiB RAM",
+        style.title("Host usage"),
+        bar(&v["used_cores"], &pool["cores"]),
+        text(&v["used_cores"]), text(&pool["cores"]), percent(&v["cpu_pct"]),
+        bar(&v["used_mib"], &pool["ram_mib"]),
+        text(&v["used_mib"]), text(&pool["ram_mib"]), percent(&v["ram_pct"]),
+        text(&v["available_mib"]),
+    );
+    buf += &format!(
+        "\n\n{}\n  CPU           {}{} / {} cores{indent}room {} cores\n  RAM           {}{} / {} MiB{indent}room {} MiB",
         style.title("Reserved / host capacity"),
         bar(&pool["reserved_cores"], &pool["cores"]),
         text(&pool["reserved_cores"]),
         text(&pool["cores"]),
+        text(&v["room_cores"]),
         bar(&v["reserved_mib"], &pool["ram_mib"]),
         text(&v["reserved_mib"]),
         text(&pool["ram_mib"]),
@@ -307,17 +345,9 @@ fn human(v: &V, style: Style, columns: usize) -> String {
     }
     if let Some(stamp) = v["timestamp"].as_f64() {
         let clock = clock(stamp);
-        let val = |k: &str, unit: &str| {
-            if v[k].is_null() {
-                "?".to_owned()
-            } else {
-                format!("{}{unit}", v[k])
-            }
-        };
         buf += &format!(
-            "\n  {clock}      CPU {}{indent}swap out {}",
-            val("cpu_pct", "%"),
-            val("swapout_mib_s", " MiB/s")
+            "\n  {clock}      swap out {} MiB/s",
+            text(&v["swapout_mib_s"])
         );
     }
 
@@ -433,25 +463,40 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
             }
             next_recent = start + 10.;
         }
-        let mut v = view(base, policy);
+        // Take a short CPU sample for a single report or the first screen.
+        // Streaming JSON keeps its original unknown first interval. Never
+        // sleep while holding a queue lock.
+        let mut metrics = if !watch || (terminal.is_some() && last.is_none()) {
+            host::sample(None, || {
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(())
+            })?
+            .1
+        } else {
+            json!({"memory":host::memory_level(),"thermal":host::thermal_level()})
+        };
+        let snap = host::vm_snapshot();
+        if watch {
+            let reading = Reading {
+                time: monotonic(),
+                stamp: wall(),
+                cpu: host::cpu_ticks(),
+                swap: snap.map(|s| s.1),
+            };
+            let (cpu, swap) = reading.rates(last.as_ref());
+            metrics["timestamp"] = json!(reading.stamp);
+            if last.is_some() || terminal.is_none() {
+                metrics["cpu_pct"] = json!(cpu);
+            }
+            metrics["swapout_mib_s"] = json!(swap);
+            last = Some(reading);
+        }
+        let mut v = view(base, policy, metrics, snap);
         // Move both reports into the frame without cloning their nested objects.
         v["latest_review"] = review.take();
         v["recent_hour"] = recent.summary.take();
         if let Some(day) = &mut day {
             v["recent_day"] = day.summary.take();
-        }
-        if watch {
-            let reading = Reading {
-                time: start,
-                stamp,
-                cpu: host::cpu_ticks(),
-                swap: v["swapout_mib_total"].as_u64(),
-            };
-            let (cpu, swap) = reading.rates(last.as_ref());
-            v["timestamp"] = json!(stamp);
-            v["cpu_pct"] = json!(cpu);
-            v["swapout_mib_s"] = json!(swap);
-            last = Some(reading);
         }
         let mut stdout = io::stdout().lock();
         if let Some(screen) = &mut terminal {
@@ -725,11 +770,13 @@ mod tests {
         let p = Policy::parse(json!({})).unwrap();
         let machine = d.path().join("dev-limit-shared.lock");
         std::os::unix::fs::symlink("missing", &machine).unwrap();
-        let mut state = view(&d.path().join("queue"), &p);
+        let mut state = view(&d.path().join("queue"), &p, json!({}), None);
         state["latest_review"] = json!({"last_24h":{"light":{"count":5,"p95_ms":200}}});
         assert_eq!(state["machine_lock"], V::Null);
         assert_eq!(state["pool"]["busy"], 0);
         assert_eq!(state["reserved_mib"], 0);
+        assert!(state["used_mib"].is_null() && state["used_cores"].is_null());
+        assert!(state["room_cores"].is_null() && state["ram_pct"].is_null());
         assert!(!human(&state).contains("light"));
         state["memory"] = V::Null;
         state["memory_source"] = json!("vm-swap");

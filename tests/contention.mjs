@@ -407,6 +407,51 @@ test('all physical slots busy with fractional claims', async t => {
   assert.deepEqual([row.reserved_cores, row.workers], [0.75, 2])
 })
 
+test('status compares live host usage with reservations and identifies each job', async t => {
+  const q = fixture(t)
+  q.sensor(25, { available_mib: 24576 })
+  const holder = await q.holder('private-tag')
+  q.sensor(95, { available_mib: 8192 })
+  const pending = q.launch([...build, '--token', 'private-token'])
+  await pending.until('waiting (busy)')
+  const wait = await q.waiting()
+  assert.equal(wait.jobs[0].command, 'go build')
+  const status = q.status()
+  assert.deepEqual([status.cpu_pct, status.used_cores, status.used_mib, status.ram_pct],
+    [95, 11.4, 24576, 75])
+  assert.equal(status.pool.jobs.length, 1)
+  const [job] = status.pool.jobs
+  assert.equal(job.command, 'node hold.cjs')
+  assert.equal(job.slot, 1)
+  assert.ok(job.elapsed_ms >= 0 && job.workers > 0)
+  assert.equal(job.reserved_cores, status.pool.reserved_cores)
+  assert.equal(job.reserved_mib, status.reserved_mib)
+  const once = invoke(['--status', '--once'], { cwd: q.root, env: q.env })
+  for (const label of ['node hold.cjs', 'go build', 'Host busy', '95.0%', '75.0%']) {
+    assert.ok(once.includes(label), once)
+  }
+  for (const data of [once, JSON.stringify(status), ...[gate, slot].map(name => readFileSync(q.path(name), 'utf8'))]) {
+    assert.doesNotMatch(data, /private-tag|private-token|--token|\/hold\.cjs|\/node\b/)
+  }
+  await q.cancel(pending)
+  await q.release(holder)
+  assert.deepEqual(q.status().pool.jobs, [])
+  assert.doesNotMatch(readFileSync(q.log, 'utf8'), /hold\.cjs|go build|private-tag|private-token/)
+})
+
+test('status shows the launched worker option and ignores unrelated operands', async t => {
+  const q = fixture(t)
+  writeFileSync(q.path('go'), '#!/bin/sh\necho "$@" > launched\nwhile [ ! -e done ]; do /bin/sleep 0.05; done\n')
+  const child = q.launch(['go', 'test', '-p=99', './sensitive', '-args', '-p=42'], single)
+  await q.ready('launched')
+  const [job] = q.status().pool.jobs
+  assert.equal(job.command, 'go test -p=1')
+  assert.equal(job.workers, 1)
+  assert.equal(readFileSync(q.path('launched'), 'utf8').trim(), 'test -p=1 ./sensitive -args -p=42')
+  touch(q.path('done'))
+  await child.finish()
+})
+
 test('CPU reservations and release', async t => {
   const q = fixture(t)
   q.sensor(0)

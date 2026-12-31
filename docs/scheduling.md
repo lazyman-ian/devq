@@ -22,6 +22,32 @@ pressure every two seconds. Press `q` or Ctrl-C to quit. On 2.5.0, use
 `devq --explain -- swift test` and `devq status --json` give machine-readable
 snapshots. Actual admission can change as other jobs finish.
 
+### Compare current use with reservations
+
+In `status --json`, `pool.jobs` lists occupied slots. Each row includes
+`slot`, `command`, `workers`, `elapsed_ms`, `reserved_cores` and `reserved_mib`.
+Elapsed time starts at admission. One row represents one job, which can
+launch multiple workers. The worker cap stays fixed while reservations adapt.
+
+Command summaries contain the program, recognized operation or script
+filename, and supported parallelism options after adjustment. The queue
+stores the summaries in local lock files. It omits directories, environment
+assignments, inline code and other arguments. Timing logs omit the summaries.
+Script and task names can identify a project. Review them before sharing.
+
+| Reading | CPU | Memory |
+| --- | --- | --- |
+| Whole Mac, including running jobs | `cpu_pct` and `used_cores` | `ram_pct` and `used_mib` |
+| Current pool reservations | `pool.reserved_cores` | `reserved_mib` |
+| Estimated room for new work | `room_cores` | `room_mib` |
+
+CPU usage is the busy fraction of online cores over the sampling interval.
+Memory usage is physical RAM minus the queue's estimate of available memory.
+Memory reservations cover additional headroom as jobs grow. Room accounts
+for policy limits and reservations. Locks and pressure can still delay a job.
+Unknowns appear as `?` or JSON `null`. A single report takes a short CPU sample.
+Streaming JSON needs two readings for CPU usage and the swap-out rate.
+
 ## Limit queue time
 
 Starting in 2.2, preview a queue deadline with `why` or apply it to a job.
@@ -282,7 +308,8 @@ Priority is advisory and never suspends a running process.
 `waiting.jobs` lists each recorded wait in arrival order with its reason,
 elapsed time, sample age and CPU and memory needs versus available room
 at the last check. A busy gate can make `waiting` temporarily unknown.
-The list omits command arguments and process IDs.
+The command summary identifies the submitted operation. Worker flags appear
+once the scheduler has prepared the running command. Both lists omit process IDs.
 
 ### While a job runs
 

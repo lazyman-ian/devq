@@ -30,9 +30,12 @@ Examples
 
 Status
   In a foreground terminal, devq and devq status refresh every 2s.
+  Each slot shows its command summary, worker cap and resource reservations.
+  Compare host CPU and RAM use with devq reservations and remaining pool room.
+  Waiting jobs show the submitted operation and why it cannot start yet.
   Ctrl-L redraws the full screen on the next refresh.
   Press q or Ctrl-C to quit. Pipes, TERM=dumb and JSON default to one report.
-  --once              Print one detailed status report and exit.
+  --once              List all recorded jobs and print a detailed report.
   --watch             Keep refreshing even with redirected input/output or JSON.
   DEVQ_ASCII=1        Use ASCII charts if terminal symbols appear double-width.
 

@@ -161,13 +161,19 @@ verification. To run an external program named `init` or `doctor`, put
 
 ### Terminal and agent output
 
-Starting in 2.6, `devq status` opens a live dashboard in a foreground
-terminal. Every two seconds it samples the queue and host. Check how long
-the oldest job has waited and why. Reservation bars show how much of your Mac’s CPU
-and memory the queue has claimed. Host CPU usage and memory pressure show
-the load across the whole system. Live trends start when you open the dashboard.
-The layout adapts to narrow or short terminals. Press Ctrl-L to redraw the
-whole screen on the next sample.
+`devq status` refreshes every two seconds in a foreground terminal. Each
+occupied slot shows the running command summary, worker cap and elapsed time.
+For example, `go test -p=2` shows the limit passed to Go. The cap sets an
+upper bound on parallelism. CPU and RAM reservations can change as the job
+runs. Waiting jobs show the operation, wait time and reason. Use
+`devq status --once` to see every recorded job when space is tight.
+
+Compare **Host usage** with **Reserved by devq** on the same scale.
+Host usage includes all applications, including queued work that has started.
+The bars overlap in what they measure, so do not add them together.
+**Pool room** estimates how much capacity remains for new work.
+CPU and RAM trends start when you open the dashboard. Press Ctrl-L to
+redraw the whole screen on the next sample.
 
 Compare the last hour with the past 24 hours to see whether waits have grown.
 Each row counts pool jobs that ran and those that left the queue before

@@ -440,6 +440,8 @@ impl Job {
                 return Ok(code);
             }
             locks.describe(&mut details);
+            // Keep live command labels out of the timing record in details.
+            self.plan["command"] = json!(commands::summary::waiting(args));
             let admitted = scheduler::admit(
                 base,
                 self.workers,
@@ -456,6 +458,7 @@ impl Job {
             env.insert("DEV_LIMIT_ACTIVE".into(), "1".into());
             env.insert("DEV_LIMIT_LANE".into(), "pool".into());
             let cmd = self.prepare_child(args, &mut env);
+            guard.publish_command(&cmd);
             output::admitted(
                 guard.slot,
                 self.workers,

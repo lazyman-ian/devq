@@ -6,6 +6,7 @@ pub mod mobile;
 pub(crate) mod package;
 pub(crate) mod requirements;
 pub mod scripts;
+pub(crate) mod summary;
 mod targets;
 #[cfg(test)]
 mod tests;
