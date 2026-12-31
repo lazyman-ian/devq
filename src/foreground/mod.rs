@@ -257,7 +257,11 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
             .iter()
             .all(|(k, m)| row.plan.locks.get(k).is_some_and(|held| held >= m));
         ensure!(
-            !opts.resources && covered && row.workers > 0 && (!plan.pressure || row.plan.pressure),
+            !opts.resources
+                && covered
+                && row.workers > 0
+                && (!plan.pressure || row.plan.pressure)
+                && row.plan.covers_quotas(plan),
             "nested task requires resources outside the parent grant"
         );
         let inherited = env::var("DEV_LIMIT_WORKERS")
@@ -314,6 +318,7 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
             vars.insert("DEVQ_FOREGROUND".into(), permit.id.to_string());
             args[0] = argv::decode(binary.0.into_os_string());
             let mut cmd = child::command(&args, &vars);
+            let _receipt = store.arm(permit.id, &mut cmd)?;
             wait.check()?;
             Ok(cmd.spawn())
         })();
@@ -347,7 +352,7 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
             &store,
             &permit,
             plan,
-            prepared.launch.group,
+            prepared.launch.release_startup,
             &mut usage,
             estimate.as_ref().map_or(&[], |e| e.phases.as_slice()),
         );

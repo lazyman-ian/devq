@@ -51,6 +51,9 @@ In `status --json`, `pool.jobs` lists occupied slots. Each row includes
 `slot`, `command`, `workers`, `elapsed_ms`, `reserved_cores` and `reserved_mib`.
 Elapsed time starts at admission. One row represents one job, which can
 launch multiple workers. The worker cap stays fixed while reservations adapt.
+A job using a reduced reservation refreshes its reading every four seconds.
+After twelve seconds without an update, the scheduler counts at least the
+original reservation again.
 
 Command summaries contain the program, recognized operation or script
 filename, and supported parallelism options after adjustment. The queue

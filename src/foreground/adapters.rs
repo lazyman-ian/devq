@@ -39,6 +39,7 @@ pub(super) struct Launch {
     worker: Option<&'static str>,
     service: bool,
     pub group: Option<Partition>,
+    pub release_startup: bool,
     guards: Vec<PathBuf>,
     builtin: Option<&'static str>,
 }
@@ -205,6 +206,10 @@ impl Options<'_> {
                 (Partition::Simulator,None) if g!=Partition::Simulator || scopes==["ios-simulator"]),
                 "ineligible lock partition"
             );
+            // An extension can independently require the same lock.
+            // Only a startup lock introduced here may be released early.
+            req.launch.release_startup =
+                g == Partition::Download && !req.plan.locks.contains_key("partition:startup");
             let keys: &[&str] = match g {
                 Partition::Mobile => &["partition:mobile"],
                 Partition::Web | Partition::Download => &["partition:startup", "partition:web"],
@@ -325,5 +330,60 @@ impl Options<'_> {
             launch,
             trace,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Download(bool);
+    impl Plugin for Download {
+        fn id(&self) -> &'static str {
+            "download"
+        }
+        fn revision(&self) -> &str {
+            "1"
+        }
+        fn requirements(&self, _: &Task<'_>, out: &mut Requirements) -> Result<()> {
+            if self.0 {
+                out.lock("partition:startup", Access::Exclusive)?;
+            }
+            out.partition(Partition::Download)
+        }
+    }
+
+    #[test]
+    fn download_may_only_drop_its_own_startup_lock() {
+        let registry = plugins::Registry::default();
+        let pools = BTreeMap::new();
+        let args = ["--", "playwright", "install"].map(String::from);
+        let options = Options::parse(&args).unwrap();
+        for other in [false, true] {
+            let launch = options
+                .build(&[&Download(other)], &pools, &registry)
+                .unwrap();
+            assert_eq!(launch.launch.release_startup, !other);
+        }
+        let explicit =
+            ["--lock", "partition:startup", "--", "playwright", "install"].map(String::from);
+        let options = Options::parse(&explicit).unwrap();
+        assert!(options
+            .build(&[&Download(false)], &pools, &registry)
+            .is_err());
+    }
+
+    #[test]
+    fn nested_extensions_cannot_borrow_another_jobs_quota() {
+        let pools = BTreeMap::from([("browser".into(), 3), ("test".into(), 1)]);
+        let request = |pool: &str, n| {
+            let mut req = Requirements::default();
+            req.quota(pool, "suite", n).unwrap();
+            req.finish(&pools).unwrap()
+        };
+        let parent = request("browser", 2);
+        assert!(parent.covers_quotas(&request("browser", 1)));
+        assert!(!parent.covers_quotas(&request("browser", 3)));
+        assert!(!parent.covers_quotas(&request("test", 1)));
     }
 }

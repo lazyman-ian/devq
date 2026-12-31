@@ -7,6 +7,8 @@ job before upgrading. Update all wrappers, hooks and terminals together. The old
 queue cannot coordinate with version 3. Check `devq --version` and `devq status --json`
 before resuming. [Upgrade guide](https://github.com/lazyman-ian/devq/blob/v3.0.0/docs/upgrading.md).
 
+- Both `devq` and `dev-limit` handle `init` and `doctor` internally. Use `--`
+  before an external command with either name.
 - Foreground processes claim locks, quota and a CPU and memory budget in one
   transaction. Waiting jobs hold no resources. No background service is required.
 - Add shared and exclusive named locks, directory identity, quota pools, fixed

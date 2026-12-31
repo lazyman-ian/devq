@@ -96,6 +96,10 @@ pub(super) struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<(u32, u64)>,
     pub child: Option<Owner>,
+    #[serde(default)]
+    pub handoff: bool,
+    #[serde(default)]
+    pub observed_ms: Option<u64>,
     pub bypass: u8,
     pub reason: String,
     #[serde(default)]
@@ -115,7 +119,15 @@ impl Entry {
         let grant = (self.cores.max(self.workers), b.mib);
         match self.claim {
             None => grant,
-            Some(claim) if Owner::read(self.owner.pid).ok() == Some(self.owner) => claim,
+            Some(claim)
+                if self.observed_ms.is_some_and(|at| {
+                    super::display::now_ms()
+                        .checked_sub(at)
+                        .is_some_and(|age| age < 12_000)
+                }) && Owner::read(self.owner.pid).ok() == Some(self.owner) =>
+            {
+                claim
+            }
             // Never borrow against an observer that can no longer see a burst.
             Some((cpu, ram)) => (cpu.max(grant.0), ram.max(grant.1)),
         }
@@ -261,7 +273,11 @@ pub(super) fn configure(root: &Path, profile: String, args: &[String]) -> Result
                 .find(|e| e.id == id)
                 .context("unknown permit")?;
             ensure!(
-                entry.owner.gone() && entry.child.is_none_or(Owner::gone),
+                if entry.handoff {
+                    store.stopped(entry)
+                } else {
+                    entry.owner.gone() && entry.child.is_none_or(Owner::gone)
+                },
                 "owner or child still present or cannot be verified"
             );
             let mut txn = store.begin(None)?;
@@ -272,6 +288,7 @@ pub(super) fn configure(root: &Path, profile: String, args: &[String]) -> Result
             );
             txn.state.active.retain(|e| e.id != id);
             txn.commit()?;
+            store.disarm(id);
             return Ok(0);
         }
     }
@@ -372,6 +389,62 @@ impl<'a> Store<'a> {
             "inactive distribution or missing required plugins"
         );
         Ok(())
+    }
+    fn receipt(&self, id: u64) -> PathBuf {
+        self.root.join(format!("launch-{id}"))
+    }
+
+    // Record the PID before exec. A parent dying before this write may
+    // allow a peer to reclaim the grant, so check parentage *after* writing.
+    // A process orphaned before publication must never run user code.
+    pub fn arm(&self, id: u64, command: &mut std::process::Command) -> io::Result<File> {
+        use std::os::unix::process::CommandExt;
+        let receipt = open(&self.receipt(id), true)?;
+        let fd = receipt.as_raw_fd();
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: the caller keeps receipt open through spawn. Only
+        // async-signal-safe operations are permitted between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                let bytes = libc::getpid().to_ne_bytes();
+                if libc::write(fd, bytes.as_ptr().cast(), bytes.len()) != bytes.len() as isize
+                    || libc::getppid() != parent
+                {
+                    return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+                }
+                Ok(())
+            });
+        }
+        Ok(receipt)
+    }
+    pub fn disarm(&self, id: u64) {
+        let _ = std::fs::remove_file(self.receipt(id));
+    }
+    pub fn stopped(&self, e: &Entry) -> bool {
+        if !e.owner.gone() {
+            return false;
+        }
+        if let Some(child) = e.child {
+            return child.gone();
+        }
+        if !e.handoff {
+            return false;
+        }
+        let file = match open(&self.receipt(e.id), false) {
+            Ok(file) => file,
+            Err(err) => return err.kind() == io::ErrorKind::NotFound,
+        };
+        let mut buf = [0; 5];
+        match file.take(5).read(&mut buf) {
+            Ok(0) => true,
+            Ok(4) => {
+                let pid = i32::from_ne_bytes(buf[..4].try_into().unwrap());
+                pid > 0
+                    && Owner::read(pid as u32)
+                        .is_err_and(|err| err.raw_os_error() == Some(libc::ESRCH))
+            }
+            _ => false,
+        }
     }
     pub fn watch(&self) -> io::Result<crate::platform::Watch> {
         crate::platform::Watch::register(std::iter::once(self.gate.try_clone()))

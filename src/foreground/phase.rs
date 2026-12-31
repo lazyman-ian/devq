@@ -1,6 +1,6 @@
 //! Reuse the child wait loop for automatic memory feedback. Only reviewed
 //! downloads may narrow a startup lock. Pressure tests keep the entire pool.
-use super::{admit::Permit, state::Store, Partition, Plan};
+use super::{admit::Permit, state::Store, Plan};
 use crate::{
     child::sampling::Samples,
     host::{ProcessTree, Reading},
@@ -56,7 +56,7 @@ pub(super) fn wait(
     store: &Store<'_>,
     permit: &Permit,
     plan: &Plan,
-    group: Option<Partition>,
+    mut download: bool,
     phase: &mut Phase,
     phases: &[(u64, u64, usize)],
 ) -> io::Result<ExitStatus> {
@@ -66,7 +66,7 @@ pub(super) fn wait(
     if !plan.automatic || plan.pressure {
         return child.wait();
     }
-    let mut download = group == Some(Partition::Download);
+    let mut refreshed = 0;
     let claim = (permit.cores as usize * 4, permit.mib);
     let mut tree = ProcessTree::default();
     let start = Instant::now();
@@ -102,7 +102,8 @@ pub(super) fn wait(
         phase
             .samples
             .account(elapsed, quarters(published), quarters(next), phase.target);
-        if next != published || narrow {
+        let reduced = next.0 < permit.cores || next.1 < permit.mib;
+        if next != published || narrow || (reduced && ms.saturating_sub(refreshed) >= 4000) {
             let result = (|| -> anyhow::Result<()> {
                 let mut txn = store.begin(None)?;
                 let entry = txn
@@ -116,6 +117,7 @@ pub(super) fn wait(
                     })
                     .ok_or_else(|| anyhow::anyhow!("unbound child"))?;
                 entry.claim = Some(next);
+                entry.observed_ms = Some(super::display::now_ms());
                 if narrow {
                     entry.plan.locks.remove("partition:startup");
                 }
@@ -124,8 +126,9 @@ pub(super) fn wait(
             if let Err(err) = result {
                 phase.samples.partial = true;
                 eprintln!("devq: cannot publish phase: {err}");
-                break;
+                continue;
             }
+            refreshed = ms;
             published = next;
             if narrow {
                 download = false;

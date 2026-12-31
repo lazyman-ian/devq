@@ -37,6 +37,12 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(super) fn covers_quotas(&self, child: &Self) -> bool {
+        child
+            .quotas
+            .iter()
+            .all(|(name, need)| self.quotas.get(name).is_some_and(|held| held >= need))
+    }
     pub(super) fn conflict(&self, other: &Self) -> bool {
         if (self.pressure || other.pressure) && self.budget.is_some() && other.budget.is_some() {
             return true;

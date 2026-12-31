@@ -96,7 +96,7 @@ impl Sample {
             || matches!(thermal, "critical" | "serious")
         {
             0
-        } else if free.saturating_sub(headroom) < need.saturating_mul(2) {
+        } else if b.min == 1 && free.saturating_sub(headroom) < need.saturating_mul(2) {
             1
         } else {
             let room = live;
@@ -295,7 +295,9 @@ impl Permit {
             .context("missing permit")?;
         ensure!(entry.child.is_none(), "already started");
         entry.child = Some(child);
-        txn.publish(false)
+        txn.publish(false)?;
+        store.disarm(self.id);
+        Ok(())
     }
     pub fn finish(self, store: &Store<'_>) -> Result<()> {
         let mut txn = store.begin(None)?;
@@ -313,7 +315,11 @@ impl Permit {
             .waiting
             .iter()
             .any(|w| may_unblock(&w.plan, &w.reason, Some(&released.plan)));
-        txn.publish(notify)
+        txn.publish(notify)?;
+        if released.child.is_none() {
+            store.disarm(self.id);
+        }
+        Ok(())
     }
 }
 
@@ -324,12 +330,7 @@ fn reap(store: &Store<'_>, snapshot: &State, wait: Wait) -> Result<()> {
         .waiting
         .iter()
         .filter(|e| e.owner.gone())
-        .chain(
-            snapshot
-                .active
-                .iter()
-                .filter(|e| e.owner.gone() && e.child.is_some_and(Owner::gone)),
-        )
+        .chain(snapshot.active.iter().filter(|e| store.stopped(e)))
         .map(|e| e.id)
         .collect();
     if stale.is_empty() {
@@ -341,7 +342,11 @@ fn reap(store: &Store<'_>, snapshot: &State, wait: Wait) -> Result<()> {
     }
     txn.state.active.retain(|e| !stale.contains(&e.id));
     txn.state.waiting.retain(|e| !stale.contains(&e.id));
-    txn.commit()
+    txn.commit()?;
+    for id in stale {
+        store.disarm(id);
+    }
+    Ok(())
 }
 
 pub(super) fn acquire(
@@ -437,6 +442,8 @@ pub(super) fn acquire(
                 recorded
             },
             child: None,
+            handoff: true,
+            observed_ms: None,
             cold: sample.as_ref().is_some_and(|r| r.cold),
             cores: 0,
             workers,

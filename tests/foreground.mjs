@@ -131,12 +131,15 @@ try {
   assert.equal(run(['--budget','1:3:512','--','/usr/bin/printenv','DEVQ_WORKERS']),'1');
   fs.writeFileSync(host,JSON.stringify({...JSON.parse(fs.readFileSync(host)),available_mib:4096}));
   run(['--budget','2:3:9000',...command],64);
+  const normal=JSON.parse(fs.readFileSync(host));
+  fs.writeFileSync(host,JSON.stringify({...normal,available_mib:8000}));
+  run(['--max-wait','250ms','--budget','2:2:5000',...command]);
+  fs.writeFileSync(host,JSON.stringify(normal));
   const memory=start(['--budget','1:1:2048',...holder]);
   await until(()=>status().active[0]?.child);
   run(['--budget','1:1:2048','--max-wait','60ms',...command],124);
   memory.proc.stdin.end();
   await memory.done;
-  const normal=JSON.parse(fs.readFileSync(host));
   fs.writeFileSync(host,JSON.stringify({...normal,memory:null}));
   assert.equal(run(['--budget','1:3:512','--','/usr/bin/printenv','DEVQ_WORKERS']),'1');
   run(['--budget','2:3:512',...command],64);
@@ -278,12 +281,16 @@ try {
   }
   // No gate notification is emitted on SIGKILL. An already sleeping peer
   // must re-evaluate after both the owner and its recorded child are gone.
-  const owner = start([...lock('crash'), '--','/bin/sleep','0.4']);
+  const signal = path.join(root,'release-child');
+  const owner = start([...lock('crash'), '--',process.execPath,'-e',
+    "const t=setInterval(()=>{if(require('fs').existsSync(process.argv[1])) clearInterval(t)},15); setTimeout(()=>process.exit(3),8000).unref()", signal]);
   await until(()=>status().active[0]?.child);
-  const peer = start([...lock('crash'),'--max-wait','850ms',...command]);
+  const peer = start([...lock('crash'),'--max-wait','3s',...command]);
   await until(()=>status().waiting.length===1);
   owner.proc.kill('SIGKILL');
   await owner.done;
+  assert.equal(status().waiting.length,1);
+  fs.writeFileSync(signal,'');
   assert.equal((await peer.done)[0],0);
   const child = start([...lock('abandoned'),'--','/bin/sleep','0.6']);
   await until(()=>status().active[0]?.child);
@@ -295,7 +302,28 @@ try {
   run([...lock('abandoned'),'--max-wait','500ms',...command]);
   assert.deepEqual(status().active,[]);
   const ledger = path.join(root,'devq-profile','state.json');
-  // Simulate a crash after reservation but before recording a child's identity.
+  // Simulate loss before fork, then after the PID write but before parent binding.
+  for (const pid of [null,process.pid,2147483647]) {
+    const state=JSON.parse(fs.readFileSync(ledger));
+    const id=++state.revision;
+    state.active.push({id,owner:{pid:2147483647,start:[0,0]},handoff:true,
+      plan:why,workers:0,child:null,bypass:0,reason:'running'});
+    const receipt=path.join(root,'devq-profile','launch-'+id);
+    if(pid!==null){
+      const bytes=Buffer.alloc(4);
+      bytes.writeInt32LE(pid);
+      fs.writeFileSync(receipt,bytes,{mode:0o600});
+    }
+    fs.writeFileSync(ledger,JSON.stringify(state));
+    if(pid===process.pid){
+      run([...lock('device:a'),'--max-wait','60ms',...command],124);
+      run(['profile','resolve',String(id),'--confirmed-stopped'],64);
+      fs.writeFileSync(receipt,Buffer.alloc(0));
+    }
+    run([...lock('device:a'),'--max-wait','500ms',...command]);
+    assert(!fs.existsSync(receipt));
+  }
+  // An unmarked record has no handoff proof and requires manual resolution.
   const data=JSON.parse(fs.readFileSync(ledger));
   data.active.push({id:++data.revision,owner:{pid:2147483647,start:[0,0]},
     plan:why,workers:0,child:null,bypass:0,reason:'running'});

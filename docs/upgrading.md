@@ -13,6 +13,9 @@ user. Running two generations side by side can overcommit the same machine.
    Expect 3.x, a `foreground` scheduler and an empty `pool`. The stock build
    creates the default profile on first use. Use `devq doctor` to check hooks.
 4. Resume submissions. Before reverting, pause and drain the queue again.
+
+Both `devq` and `dev-limit` reserve `init` and `doctor` for built-in commands.
+Use `dev-limit -- init` or `dev-limit -- doctor` to run an external program.
    A custom distribution must switch profiles while idle before taking over.
 
 ## Update wrappers and settings

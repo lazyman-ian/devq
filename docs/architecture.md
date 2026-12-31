@@ -55,7 +55,11 @@ equivalent ownership, cancellation and argument handling.
 
 An owner is identified by process ID and start time. A dead parent can leave a
 live child. Other submissions can reclaim a bound entry after both identities
-are gone. If the parent died before recording a child, the entry stays reserved.
+are gone. During launch the child records its PID in a temporary file and
+checks that its parent is still present before executing the command. If the
+parent dies before it can bind the child, the next submission checks that
+file. It reclaims an abandoned launch and protects a live child. If the
+evidence is inconclusive, the reservation stays in place.
 Check `devq status --brief --json` and independently verify that the work has
 stopped before using `devq profile resolve ID --confirmed-stopped`. Resolution
 refuses a live owner, a live recorded child or a changed snapshot.
