@@ -6,7 +6,7 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { devq, installed, start, until, writeJson } from './support.mjs'
+import { devq, grantedWorkers, installed, start, until, writeJson } from './support.mjs'
 
 function cli(t) {
   const fixture = installed(t)
@@ -363,17 +363,13 @@ test('nested execution preserves raw streams, argv, status and worker budget', t
   const script = 'printf "%s %s\\n" "$DEV_LIMIT_LANE" "$DEV_LIMIT_WORKERS"; /bin/cat; exit 37'
   const input = Buffer.from('line one\n\x00\xff\n', 'latin1')
   const output = call(['--', devq, '--', '/bin/sh', '-c', script], { input, code: 37, env, encoding: null })
-  // A busy host can grant fewer workers than the static pool limit.
-  const timings = join(home, '.local/state/dev-limit/timings.jsonl')
-  const grant = JSON.parse(readFileSync(timings, 'utf8').trim()).workers
-  assert.ok(Number.isInteger(grant) && grant >= 1 && grant <= Math.min(2, budget()))
+  const grant = grantedWorkers(home, Math.min(2, budget()))
   assert.deepEqual(output, Buffer.concat([Buffer.from('pool ' + grant + '\n'), input]))
   // Node string arguments are UTF-8. Construct a raw Unix argv in the shell.
   const raw = call(['-c', 'exec "$1" -- /usr/bin/printf "%s" "$(printf \'spaces \\377行\')"', 'sh', devq],
     { program: '/bin/sh', env, encoding: null })
   assert.deepEqual(raw, Buffer.concat([Buffer.from('spaces '), Buffer.of(255), Buffer.from('行')]))
-  const logs = readFileSync(timings, 'utf8').trim().split('\n')
-  assert.equal(logs.length,2,'one timing per parent')
+  grantedWorkers(home, Math.min(2, budget()), 1)
 })
 
 test('status watch outputs JSON lines and handles SIGINT', async t => {

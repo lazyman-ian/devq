@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { installed, touch, writeJson } from './support.mjs'
+import { grantedWorkers, installed, touch, writeJson } from './support.mjs'
 
 function project(t) {
   const { home, config, call } = installed(t)
@@ -147,31 +147,35 @@ test('nested worker environment respects parent and smaller user limit', t => {
   writeFileSync(worker, '#!/bin/sh\nprintf "%s %s" "$DEV_LIMIT_WORKERS" "$TEST_WORKERS_OVERRIDE"\n', { mode: 0o700 })
   install('demo', { command: 'worker', max_workers: 2, worker_env: ['TEST_WORKERS_OVERRIDE'] })
   const env = { DEV_LIMIT_ACTIVE: '1', DEV_LIMIT_LANE: 'pool', DEV_LIMIT_WORKERS: '4' }
-  const limit = budget(2)
-  assert.equal(run(['--', worker], { env }), [limit, limit].join(' '))
+  const ceiling = budget(2)
+  const first = run(['--', worker], { env })
+  const grant = grantedWorkers(home, ceiling)
+  assert.equal(first, [grant, grant].join(' '))
   env.TEST_WORKERS_OVERRIDE = '1'
-  assert.equal(run(['--', worker], { env }).split(' ').at(-1), '1')
+  const capped = run(['--', worker], { env })
+  assert.equal(capped, [grantedWorkers(home, ceiling, 1), 1].join(' '))
   env.DEV_LIMIT_WORKERS = '1'
   env.TEST_WORKERS_OVERRIDE = '8'
   assert.equal(run(['--', worker], { env }), '1 1')
-  assert.ok(existsSync(join(home, '.local/state/dev-limit/timings.jsonl')), 'environment alone cannot bypass the queue')
+  assert.equal(grantedWorkers(home, 1, 2), 1)
 })
 
 test('port isolation preserves Jest eligibility and the parent worker budget', t => {
-  const { install, app, run, explain, budget } = project(t)
+  const { install, app, home, run, explain, budget } = project(t)
   install('ports', { marker: 'package.json', isolated_ports: true })
   install('pool', { command: 'pnpm', max_workers: 4, worker_env: ['APP_WORKERS'] })
   writeJson(join(app, 'package.json'), { scripts: { test: 'jest' } })
   const pnpm = join(app, 'pnpm')
   writeFileSync(pnpm, '#!/bin/sh\nprintf "%s\\n" "$DEV_LIMIT_WORKERS" "$APP_WORKERS" "$NODE_OPTIONS" "$@"\nexit 19\n', { mode: 0o700 })
   const env = { DEV_LIMIT_ACTIVE: '1', DEV_LIMIT_WORKERS: '2', APP_WORKERS: '1', NODE_OPTIONS: '--no-warnings' }
-  for (const [pattern, shared] of [['ordinary', false], ['test:e2e', true]]) {
+  const ceiling = budget(2)
+  for (const [i, [pattern, shared]] of [['ordinary', false], ['test:e2e', true]].entries()) {
     const args = [pnpm, 'test', '-t', pattern]
     const plan = explain(...args)
     assert.equal(plan.history_runner, shared ? undefined : 'jest')
     assert.deepEqual(plan.locks, shared ? ['worktree'] : [])
     const [workers, appWorkers, options, ...argv] = run(['--', ...args], { env, code: 19 }).trimEnd().split('\n')
-    assert.equal(Number(workers), budget(2))
+    assert.equal(Number(workers), grantedWorkers(home, ceiling, i))
     assert.equal(appWorkers, '1')
     assert.ok(options.startsWith('--no-warnings'))
     assert.equal(options.split('dev_limit_jest.cjs').length - 1, shared ? 0 : 1)

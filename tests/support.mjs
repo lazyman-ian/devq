@@ -38,6 +38,16 @@ export function invoke(args, { cwd, env, input = '', code = 0, program = devq, e
   return result.stdout
 }
 
+// Static worker limits are ceilings. Host pressure can reduce the grant at runtime.
+export function grantedWorkers(home, ceiling, index = 0) {
+  const path = join(home, '.local/state/dev-limit/timings.jsonl')
+  const rows = readFileSync(path, 'utf8').trim().split('\n')
+  assert.equal(rows.length, index + 1, 'one timing per admitted parent')
+  const grant = JSON.parse(rows[index]).workers
+  assert.ok(Number.isInteger(grant) && grant >= 1 && grant <= ceiling)
+  return grant
+}
+
 export function installed(t) {
   const home = temporary(t)
   const env = { HOME: home, PATH: process.env.PATH, TMPDIR: home }
