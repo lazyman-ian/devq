@@ -73,7 +73,7 @@ fn describe(mut argv: &[String], running: bool) -> String {
                 words.push(arg);
                 break;
             }
-            "node" if args.iter().any(|s| s == "--test") => &["--test"],
+            "node" if arg.starts_with('-') => &["--test"],
             "node" | "python" | "ruby" | "sh" | "bash" | "zsh" => {
                 if matches!(arg, "-c" | "-lc" | "-e") {
                     words.push(arg);
@@ -131,12 +131,7 @@ fn describe(mut argv: &[String], running: bool) -> String {
             "git" => &["commit", "push", "fetch", "pull", "status"],
             _ => &[],
         };
-        if let Some(op) = args.iter().find(|a| actions.contains(&a.as_str())) {
-            words.push(op);
-        }
-        if running {
-            worker_flags(&mut words, tool, args);
-        }
+        operation(&mut words, tool, args, actions, running);
         break;
     }
     let mut label = words.join(" ");
@@ -151,7 +146,76 @@ fn describe(mut argv: &[String], running: bool) -> String {
     }
 }
 
-fn worker_flags<'a>(words: &mut Vec<&'a str>, tool: &str, args: &'a [String]) {
+// Skip option operands before looking for either an action or a worker flag.
+// A scheme named "test", for example, is not a test action.
+fn takes_value(tool: &str, flag: &str) -> bool {
+    match tool {
+        "xcodebuild" => matches!(
+            flag,
+            "-scheme"
+                | "-target"
+                | "-project"
+                | "-workspace"
+                | "-configuration"
+                | "-sdk"
+                | "-destination"
+                | "-arch"
+                | "-testPlan"
+                | "-derivedDataPath"
+                | "-resultBundlePath"
+                | "-archivePath"
+                | "-xcconfig"
+                | "-toolchain"
+                | "-clonedSourcePackagesDirPath"
+        ),
+        "go" => matches!(
+            flag,
+            "-C" | "-exec"
+                | "-tags"
+                | "-ldflags"
+                | "-gcflags"
+                | "-mod"
+                | "-modfile"
+                | "-overlay"
+                | "-toolexec"
+        ),
+        "swift" => matches!(
+            flag,
+            "--package-path"
+                | "--configuration"
+                | "-c"
+                | "--scratch-path"
+                | "-Xswiftc"
+                | "-Xcc"
+                | "-Xlinker"
+                | "-Xcxx"
+        ),
+        "cargo" => matches!(
+            flag,
+            "-C" | "-Z"
+                | "--config"
+                | "--color"
+                | "--bin"
+                | "--example"
+                | "--package"
+                | "-p"
+                | "--features"
+                | "--manifest-path"
+                | "--target"
+        ),
+        "git" => matches!(flag, "-C" | "-c" | "--git-dir" | "--work-tree"),
+        "node" => matches!(flag, "-r" | "--require" | "--import" | "--loader"),
+        _ => false,
+    }
+}
+
+fn operation<'a>(
+    words: &mut Vec<&'a str>,
+    tool: &str,
+    args: &'a [String],
+    actions: &[&str],
+    running: bool,
+) {
     let flags: &[&str] = match tool {
         "go" => &["-p"],
         "swift" => &["--jobs", "-j", "--num-workers"],
@@ -168,17 +232,42 @@ fn worker_flags<'a>(words: &mut Vec<&'a str>, tool: &str, args: &'a [String]) {
         "playwright" => &["--workers", "-j"],
         "turbo" => &["--concurrency"],
         "node" => &["--test-concurrency"],
-        _ => return,
+        _ => &[],
     };
     let count = |s: &str| (1..=9).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
-    for (i, a) in args.iter().enumerate() {
-        if matches!(tool, "jest" | "jest-cli")
-            && matches!(a.as_str(), "--runInBand" | "--run-in-band" | "-i")
+    let start = words.len();
+    let mut action = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(a) = args.next() {
+        if takes_value(tool, a) {
+            args.next();
+            continue;
+        }
+        // Node scripts and run subcommands can receive options without a "--".
+        // The first program operand ends the launcher's option region.
+        if !a.starts_with('-') {
+            if tool == "node" || action == Some("run") && matches!(tool, "go" | "swift" | "cargo") {
+                break;
+            }
+            if action.is_none() && matches!(tool, "go" | "swift") && !actions.contains(&a) {
+                break;
+            }
+        }
+        if action.is_none() && actions.contains(&a) {
+            action = Some(a);
+            words.insert(start, a);
+            if !running {
+                break;
+            }
+        } else if !running {
+            continue;
+        } else if matches!(tool, "jest" | "jest-cli")
+            && matches!(a, "--runInBand" | "--run-in-band" | "-i")
         {
             words.push(a);
-        } else if flags.contains(&a.as_str()) {
-            if let Some(value) = args.get(i + 1).filter(|s| count(s)) {
-                words.extend([a.as_str(), value.as_str()]);
+        } else if flags.contains(&a) {
+            if let Some(value) = args.next().filter(|s| count(s)) {
+                words.extend([a, value]);
             }
         } else if flags.iter().any(|f| {
             a.strip_prefix(f)
@@ -186,6 +275,40 @@ fn worker_flags<'a>(words: &mut Vec<&'a str>, tool: &str, args: &'a [String]) {
         }) {
             words.push(a);
         }
+    }
+}
+
+#[test]
+fn run_commands_hide_options_owned_by_the_launched_program() {
+    for (cmd, label) in [
+        ("go run main.go -p 8080", "go run"),
+        ("go -C test run -p 3 ./app -p=40", "go run -p 3"),
+        ("go run -tags prod -p=2 main.go -p=88", "go run -p=2"),
+        ("go tool custom -p=42", "go"),
+        ("swift run --jobs 2 App -j 99", "swift run --jobs 2"),
+        ("node app.js --test --test-concurrency=7", "node app.js"),
+        ("node --test tests.js --test-concurrency=9", "node --test"),
+    ] {
+        let args: Vec<_> = cmd.split_whitespace().map(String::from).collect();
+        assert_eq!(running(&args), label, "{cmd}");
+    }
+}
+
+#[test]
+fn option_values_do_not_choose_the_displayed_action() {
+    for (cmd, label) in [
+        ("xcodebuild -scheme test build", "xcodebuild build"),
+        (
+            "xcodebuild -project build -target clean test",
+            "xcodebuild test",
+        ),
+        ("xcodebuild -scheme archive", "xcodebuild"),
+        ("cargo -C test build", "cargo build"),
+        ("go -C build test", "go test"),
+    ] {
+        let args: Vec<_> = cmd.split_whitespace().map(String::from).collect();
+        assert_eq!(waiting(&args), label, "{cmd}");
+        assert_eq!(running(&args), label, "{cmd}");
     }
 }
 
