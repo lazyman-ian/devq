@@ -281,6 +281,68 @@ test('late unlock cannot override an expired wait', async t => {
   await q.finished(q.launch(build, exclusive))
 })
 
+const services = ['xcrun', 'simctl', 'spawn', 'booted', 'launchctl', 'list']
+
+test('simulator service listing only narrows the exact isolated invocation', t => {
+  const q = fixture(t)
+  const cwd = q.worktree('mobile')
+  const scopes = ['worktree', 'ios-simulator']
+  const id = 'ABCDEF01-2345-6789-abcd-0123456789ab'
+  const named = ['/usr/bin/xcrun', 'simctl', 'spawn', id, 'launchctl', 'list']
+  const program = q.path('devq')
+  symlinkSync(devq, program)
+  const plan = JSON.parse(invoke(['why', '--json', '--rules', '--', ...services], { program, cwd, env: q.env }))
+  assert.deepEqual(plan.locks, scopes)
+  assert.equal(plan.machine_lock_rule, undefined)
+  assert.deepEqual(plan.rule_trace.resources, [{ rule: 'device', result: 'ios-simulator' }])
+  assert.deepEqual(q.explain(named, { cwd }).locks, scopes)
+  assert.deepEqual(q.explain(services).locks, ['machine'])
+  const alone = ['worktree', 'machine']
+  for (const mode of [exclusive, single]) assert.deepEqual(q.explain(services, { cwd, ...mode }).locks, alone)
+  for (const key of ['DEVELOPER_DIR', 'TOOLCHAINS']) {
+    q.env[key] = '/other'
+    assert.deepEqual(q.explain(services, { cwd }).locks, alone)
+    delete q.env[key]
+  }
+  for (const args of [
+    [...services, 'label'], [...services, '--', 'ignored'], [...services.slice(0, -1), 'stop'],
+    services.with(3, 'all'), services.with(3, id.replace('-', '0')), services.with(3, id.replace('A', 'Z')),
+    services.with(4, 'other'), services.with(0, './xcrun'), ['pnpm', 'exec', ...services],
+    ['bash', '-lc', services.join(' ')], ['bash', '-lc', services.join(' ') + ' | grep example'],
+  ]) assert.deepEqual(q.explain(args, { cwd }).locks, alone, args.join(' '))
+})
+
+for (const browserFirst of [true, false]) {
+  test(`simulator service listing can overlap an isolated browser, browser first: ${browserFirst}`, async t => {
+    const q = fixture(t)
+    const web = q.worktree('web'), mobile = q.worktree('mobile')
+    touch(join(web, '.devq/isolated-browser'))
+    for (const name of ['playwright', 'xcrun', 'simctl']) {
+      const script = `#!${node}\nprocess.argv.push(${JSON.stringify(q.path(name + '.started'))})\n`
+      writeFileSync(q.path(name), script + holdScript, { mode: 0o700 })
+    }
+    const browser = () => q.launch(['playwright', 'test'], { cwd: web })
+    const probe = () => q.launch(services, { cwd: mobile })
+    const first = browserFirst ? browser() : probe()
+    const [a, b] = browserFirst ? ['playwright.started', 'xcrun.started'] : ['xcrun.started', 'playwright.started']
+    await q.ready(a)
+    const second = browserFirst ? probe() : browser()
+    await q.ready(b)
+    assert.equal(q.status().mobile_locks['ios-simulator'], true)
+    const same = q.launch(services, { cwd: web })
+    await same.until('waiting for worktree lock')
+    await q.cancel(same)
+    const competing = q.launch(['simctl', 'boot', 'other'])
+    await competing.until('waiting for ios-simulator lock')
+    await q.cancel(competing)
+    await q.expired(q.launch(pending, { options: ['--max-wait=250ms', '--exclusive'] }))
+    assert.equal(q.status().pool.busy, 2)
+    await q.release([first, a])
+    await q.release([second, b])
+    assert.ok(!existsSync(q.path('simctl.started')))
+  })
+}
+
 test('mobile groups share capacity but respect machine exclusion', async t => {
   const q = fixture(t)
   for (const name of ['simctl', 'devicectl', 'adb']) {

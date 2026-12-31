@@ -52,6 +52,8 @@ Mobile development
 Device queries share the CPU and memory pool. Finite actions serialize per group
 (ios-simulator, ios-device, android-device). Recognized interactive debugging
 and live logs run directly without a slot or lock unless explicitly queued.
+With isolated_ports, a direct xcrun simctl spawn booted launchctl list can
+use the worktree and ios-simulator locks. Check with devq why --json --rules.
 
 init and doctor detect installed clients. Review Codex hooks in /hooks.
 DSH Desktop can share the Claude Code hook via its plugin.

@@ -471,6 +471,18 @@ on a busy lock and releases its locks before sleeping for pool capacity.
 Waiting for a lock consumes no slot. Once admitted, the job keeps its locks
 through execution.
 
+In a worktree with an [`isolated_ports` rule](plugins.md#browser-locks),
+`devq -- xcrun simctl spawn booted launchctl list` takes the worktree and
+`ios-simulator` locks. This lets an isolated headless Playwright test in
+another worktree run alongside the service listing. Other simulator jobs
+still wait. Use `devq why --json --rules -- xcrun simctl spawn booted launchctl list`
+to check the locks without contacting the simulator.
+
+The command must start with `xcrun` or `/usr/bin/xcrun` and select `booted`
+or one simulator UUID. Shell wrappers, extra arguments, `DEVELOPER_DIR`
+or `TOOLCHAINS` overrides, `--single` and `--exclusive` keep machine
+exclusion for this listing.
+
 `xcodebuild test` and `test-without-building` use the group matching
 an explicit `-destination` platform. Mixed simulator and hardware destinations
 or a destination with only an ID take the machine lock. Build-only actions
