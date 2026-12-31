@@ -154,7 +154,7 @@ test('nested worker environment respects parent and smaller user limit', t => {
   env.DEV_LIMIT_WORKERS = '1'
   env.TEST_WORKERS_OVERRIDE = '8'
   assert.equal(run(['--', worker], { env }), '1 1')
-  assert.ok(!existsSync(join(home, '.local/state')))
+  assert.ok(existsSync(join(home, '.local/state/dev-limit/timings.jsonl')), 'environment alone cannot bypass the queue')
 })
 
 test('port isolation preserves Jest eligibility and the parent worker budget', t => {

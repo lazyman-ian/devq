@@ -45,8 +45,22 @@ pub fn shell_entry(entry: &Path) -> Result<String> {
 }
 
 pub fn pre_tool_use(payload: &Value, registry: &Registry, entry: &Path) -> Value {
-    let queued = decode_pre_tool_use(payload)
-        .is_some_and(|request| commands::requires_queue(request.command, request.cwd, registry));
+    inspect(payload, registry, entry, &[])
+}
+
+pub(crate) fn inspect(
+    payload: &Value,
+    registry: &Registry,
+    entry: &Path,
+    extensions: &[&dyn crate::foreground::Plugin],
+) -> Value {
+    let queued = decode_pre_tool_use(payload).is_some_and(|request| {
+        if extensions.is_empty() {
+            commands::requires_queue(request.command, request.cwd, registry)
+        } else {
+            commands::requires_with(request.command, request.cwd, registry, extensions)
+        }
+    });
     if !queued {
         return json!({});
     }

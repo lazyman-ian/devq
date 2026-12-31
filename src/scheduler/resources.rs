@@ -99,30 +99,27 @@ pub(super) fn admission_sample(
     Ok((after, metrics))
 }
 
-pub(super) fn swap_hold(gate: &File, total: u64, now: f64, cfg: &V) -> io::Result<bool> {
-    let seconds = cfg["swap_hold_seconds"].as_f64().unwrap();
+pub(crate) type SwapWindow = (f64, f64, f64);
+
+pub(crate) fn swap_window(
+    previous: Option<SwapWindow>,
+    total: u64,
+    now: f64,
+    seconds: f64,
+    burst: f64,
+) -> SwapWindow {
     let total = total as f64;
     let (mut since, mut baseline, mut until) = (now, total, 0.0);
-    let mut buf = [0; 128];
-    let n = gate.read_at(&mut buf, 0)?;
-    if let Ok(text) = std::str::from_utf8(&buf[..n]) {
-        let nums = text
-            .split_whitespace()
-            .map(str::parse::<f64>)
-            .collect::<Result<Vec<_>, _>>();
-        if let Ok(nums) = nums {
-            if let [time, prev, end] = nums.as_slice() {
-                if (0.0..=30.0).contains(&(now - time)) && (0.0..=total).contains(prev) {
-                    since = *time;
-                    baseline = *prev;
-                }
-                if *end > now && end - now <= seconds {
-                    until = *end;
-                }
-            }
+    if let Some((time, prev, end)) = previous {
+        if (0.0..=30.0).contains(&(now - time)) && (0.0..=total).contains(&prev) {
+            since = time;
+            baseline = prev;
+        }
+        if end > now && end - now <= seconds {
+            until = end;
         }
     }
-    if total - baseline >= cfg["swap_burst_mib"].as_f64().unwrap() {
+    if total - baseline >= burst {
         until = now + seconds;
         since = now;
         baseline = total;
@@ -130,6 +127,28 @@ pub(super) fn swap_hold(gate: &File, total: u64, now: f64, cfg: &V) -> io::Resul
         since = now;
         baseline = total;
     }
+    (since, baseline, until)
+}
+
+pub(super) fn swap_hold(gate: &File, total: u64, now: f64, cfg: &V) -> io::Result<bool> {
+    let mut buf = [0; 128];
+    let n = gate.read_at(&mut buf, 0)?;
+    let previous = std::str::from_utf8(&buf[..n]).ok().and_then(|text| {
+        let mut fields = text.split_whitespace();
+        let point = (
+            fields.next()?.parse().ok()?,
+            fields.next()?.parse().ok()?,
+            fields.next()?.parse().ok()?,
+        );
+        fields.next().is_none().then_some(point)
+    });
+    let (since, baseline, until) = swap_window(
+        previous,
+        total,
+        now,
+        cfg["swap_hold_seconds"].as_f64().unwrap(),
+        cfg["swap_burst_mib"].as_f64().unwrap(),
+    );
     let line = format!("{since} {baseline} {until}");
     gate.write_all_at(format!("{line:<128}").as_bytes(), 0)?;
     Ok(until > now)

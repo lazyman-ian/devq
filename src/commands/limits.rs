@@ -251,7 +251,7 @@ fn configured(env: &Env, key: &str, ceiling: usize) -> usize {
     }
 }
 
-fn vitest_workers(env: &Env, workers: usize) -> usize {
+pub(crate) fn vitest_workers(env: &Env, workers: usize) -> usize {
     configured(env, "VITEST_MAX_FORKS", workers).min(configured(env, "VITEST_MAX_THREADS", workers))
 }
 

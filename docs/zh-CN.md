@@ -9,7 +9,7 @@ devq 根据当前负载和历史记录，决定任务何时启动、能用多少
 
 ## 安装和试跑
 
-正在使用 1.x？请先等运行中和排队中的任务全部结束，再按[升级指南](upgrading.md)统一切换版本。
+正在使用 1.x 或 2.x？请先等运行中和排队中的任务全部结束，再按[升级指南](upgrading.md)统一切换版本。
 
 ```sh
 brew install lazyman-ian/goku/devq
@@ -94,6 +94,13 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 | `devq` 或 `devq status` | 在交互式终端实时观察队列 |
 | `devq status --once` | 打印一次详细报告，有记录时会列出锁等待和最近一次日报 |
 | `devq status --watch` | 每两秒刷新一次，输出到管道时也会持续刷新。加上 `--json` 可每行输出一个 JSON 对象 |
+| `devq status --brief --json` | 按运行和等待列出任务编号，省略命令摘要 |
+| `devq --lock tcp:8080 -- ./serve-test` | 独占指定资源 |
+| `devq --share dataset -- ./read` | 允许多个读取者同时使用资源 |
+| `devq --directory out -- ./generate` | 保护已有的输出目录 |
+| `devq profile switch --pool browser=3` | 在空闲的已初始化队列上替换配额池列表 |
+| `devq --quota browser=1 -- ./check` | 申请一个已配置的名额 |
+| `devq --budget 1:3:2048 -- ./build` | 申请一至三个工作进程并预留 2048 MiB |
 | `devq why -- cargo test` | 预览调度决策，不执行命令 |
 | `devq --exclusive -- ./reset-simulator.sh` | 申请整机独占锁 |
 | `devq --single -- ./quick-check` | 为短任务申请一个工作进程 |
@@ -262,16 +269,16 @@ Hook 可识别小型 Shell 脚本内的常见测试命令、后台 `yes > /dev/n
 
 被识别的压测通过最外层 `devq --` 启动时，会等资源池清空，运行到退出前保留整个 CPU 预算。动态生成的命令和脱离进程树的任务仍可能绕过调度。
 
-## 从 1.x 升级
+## 升级到 3.x
 
-**先暂停提交新任务，等所有运行中和排队中的 1.x 任务自然结束，再统一升级。**
+**先暂停提交新任务，等所有运行中和排队中的 1.x 或 2.x 任务自然结束，再统一升级。**
 两个版本使用不同的名额锁，混用可能超出设备预算。保留现有锁文件。
 使用 Homebrew 时运行 `brew update` 和 `brew upgrade lazyman-ian/goku/devq`。
-用 `devq --version` 确认终端和编程助手都切换到了 2.x。
+用 `devq --version` 确认终端和编程助手都切换到了 3.x。
 
 - 普通命令去掉 `--light` 和 `--heavy`。需要单个工作进程时用 `--single`，需要独占机器锁时用 `--exclusive`。
 - 默认配置为 `{}`。若旧配置中有 `workers: 3`，删除该项才能让单任务按设备负载自动扩展。
-- 状态脚本改读 `pool.busy` 和 `pool.reserved_cores`。沙箱按需允许新版名额锁，详见[升级指南](upgrading.md)。
+- 状态脚本改读 `pool.busy` 和 `pool.reserved_cores`。沙箱按需允许新版队列目录，详见[升级指南](upgrading.md)。
 
 ## 延伸阅读
 

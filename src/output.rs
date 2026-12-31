@@ -110,6 +110,11 @@ pub fn wait_reason(reason: &str) -> &str {
         "recent-swapout" => "Recent swap activity",
         "fairness" => "Earlier job has priority",
         "slots" => "Pool slot pending",
+        "lock" => "Resource lock",
+        "quota" => "Quota",
+        "turn" => "Earlier job has priority",
+        "reserved" => "CPU or RAM budget",
+        "sample" => "Host sample",
         other => other,
     }
 }

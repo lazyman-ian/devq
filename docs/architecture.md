@@ -1,42 +1,32 @@
 # How devq decides when to start a job
 
-Each invocation owns its foreground child. The processes coordinate through
-per-user file locks. Three questions have different answers and lifetimes.
-
-| Question | Owner | Lifetime |
-| --- | --- | --- |
-| What will this command need? | [Command classification](../src/commands.rs), [plugins](../src/plugins.rs) and [history](../src/history.rs) produce a worker ceiling, lock scopes and forecast. | One invocation |
-| What fits now? | [Admission](../src/scheduler/admission.rs) evaluates that plan against one sample, the current capacity and the [queue turn](../src/scheduler/waiters.rs). | One attempt |
-| Who owns capacity? | [Pool](../src/scheduler/pool.rs) publishes the claim while holding the admission gate and the slot lock. [Feedback](../src/scheduler/controller.rs) can revise the claim. | From publication until the owner closes the slot |
-
-The [resource request](../src/commands/requirements.rs) keeps the original
-shared-service match alongside the resulting lock plan. A worktree can cover
-the port requirement while the launch still needs the original restriction
-on history-based worker tuning. [Rule tracing](plugins.md#explain-a-match)
-explains these decisions before admission. Only the scheduler acquires locks.
-
-The [plugin loader](../src/plugins/loader.rs) validates a whole directory
-before exposing its rules. Only the installed set participates in matching.
-[`devq plugins check`](plugins.md#check-a-proposed-set) uses the same parser
-and returns a description without loading the user's current plugins.
+Each invocation owns its foreground child. A short per-user file lock protects
+one [resource table](../src/foreground/state.rs). Processes do their own
+planning, host sampling, child supervision and cleanup. No service runs between jobs.
 
 ```mermaid
 flowchart TD
-    A[Classify and forecast] --> B[Acquire resource locks]
-    A --> X[Explain forecast and stop]
-    B --> C[Under the admission gate, sample host and scan slots]
-    C --> D[Determine turn and evaluate plan]
-    D -->|Wait| E[Refresh waiter and release gate and resources]
-    E -->|Wake or timeout| B
-    D -->|Grant| F[Lock slot and publish claim]
-    F --> G[Account for backfill and release gate]
-    G --> H[Run child and update claim]
-    H --> I[Close locks, record outcome and notify]
+    A[Resolve command, plugins and forecast] --> X[Explain and stop]
+    A --> B[Sample host if a budget is needed]
+    B --> C[Check the full request under the gate]
+    C -->|Wait| D[Record waiter and release gate]
+    D -->|Wake| B
+    C -->|Grant| E[Publish all claims and release gate]
+    E --> F[Run child and update claim]
+    F --> G[Release, notify and record outcome]
 ```
 
-Direct and nested routes leave before pool admission. A nested command
-inherits its enclosing budget. See [scheduling](scheduling.md) for the
-resource rules and [agent integration](agents.md) for the hook boundary.
+The [planner](../src/foreground/plan.rs) combines named locks, quotas and a
+worker and memory budget. [Adapters](../src/foreground/adapters.rs) add
+constraints. A host can compile a trusted Rust extension into a separate
+executable. It runs with the caller's permissions. The stock CLI loads
+[declarative plugins](plugins.md) from the user directory.
+
+The [admission loop](../src/foreground/admit.rs) rechecks the profile and
+available quantities under the gate. It replaces the table atomically, then
+unlocks before starting the command. A notification prompts another check.
+It never grants ownership. The [controller](../src/foreground/phase.rs)
+can revise reservations while the worker ceiling stays fixed.
 
 ## Where a new integration belongs
 
@@ -63,53 +53,22 @@ equivalent ownership, cancellation and argument handling.
 
 ## Why these boundaries matter
 
-**Keep foreground ownership local.** A central scheduler could maintain
-one complete queue and choose the next job directly. It would also need
-to survive restarts and reconcile children owned by other processes.
-devq keeps signal forwarding, exit status and slot lifetime in the parent
-that launched the command. The trade-off is a serialized sampling step and
-an incomplete view of waiters. Keep history reads and command inspection
-outside the admission gate.
+An owner is identified by process ID and start time. A dead parent can leave a
+live child. Other submissions can reclaim a bound entry after both identities
+are gone. If the parent died before recording a child, the entry stays reserved.
+Check `devq status --brief --json` and independently verify that the work has
+stopped before using `devq profile resolve ID --confirmed-stopped`. Resolution
+refuses a live owner, a live recorded child or a changed snapshot.
 
-**Reproduce a decision without a live Mac sample.** The [rust-analyzer
-architecture](https://rust-analyzer.github.io/book/contributing/architecture.html)
-keeps analysis inputs in memory and keeps I/O outside analysis. In devq,
-the outer loop supplies age, sensor readings, usage and queue order.
-`Plan::decide` returns either a grant with a slot number, workers and
-initial CPU claim, or a typed wait reason. Diagnostics render the result.
-Changing a log label cannot change whether a job waits.
-
-**Commit only a successful start reservation.** The [Kubernetes Scheduling
-Framework](https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/)
-separates scheduling, reservation and cleanup, and uses events to trigger
-reconsideration. Here a release event prompts a fresh attempt. The gate
-covers the scan, decision and publication so two processes cannot both
-spend the same headroom. A failed slot write drops the file handles before
-any backfill is charged. Cancellation tries to withdraw a waiter without
-blocking. A stale waiter expires, while slot ownership follows the kernel
-lock. Advisory queue records can be missing on a read-only gate.
-
-**Keep priority when filling a gap.** [Slurm
-backfill](https://slurm.schedmd.com/sched_config.html#backfill) uses job
-time limits to protect expected starts. Local commands rarely have reliable
-time limits. devq protects a slot and resource amounts, and spaces out
-exceptions. For example, if the head needs four cores and only one is free
-after six seconds, the earliest registered one-core job can take the
-opportunity even if that job arrived less than two seconds ago. The policy
-cannot guarantee a start time.
+Profile changes require an empty queue. The stock executable shares a versioned
+profile across package upgrades. A compiled distribution also binds the image
+and extension revisions. Direct routes skip admission. Nested work can reuse
+a verified ancestor's grant within its limits.
 
 ## Check a change
 
-- For prediction changes compare `--explain` with admission at the same
-  age. Both use `Forecast`. A pressure test always forecasts the entire pool.
-  With a smaller pool than the historical demand, the initial reservation
-  stays within the current budget. Live usage may later exceed it.
-- For policy changes replay the inputs in the [admission tests](../src/scheduler/admission.rs).
-  Vary age, spare cores, memory pressure, swap and slot availability independently.
-  Exercise ordering with explicit arrival times and process IDs in the
-  [waiter tests](../src/scheduler/waiters.rs).
-- For changes to ownership, signals or wakeups run the
-  [compatibility](../tests/queue_compat.mjs) and [contention](../tests/contention.mjs)
-  suites through [the check script](../scripts/check.sh). These use isolated
-  fixture locks and real competing processes. Keep the tick cache, waiter
-  extension and whole-core slot prefix readable across versions.
+Run [the check script](../scripts/check.sh) on macOS. The [foreground tests](../tests/foreground.mjs)
+exercise competing claims, cancellation, timeouts, recovery, host readings
+and profile transitions. The [panel test](../tests/panel.mjs) uses the same
+isolated queue for the dashboard and child. A separate fixture runs the
+historical protocol tests as a reference. It is never installed.

@@ -20,8 +20,10 @@ export function fixture(binary, cwd, sensor, config) {
     mkdirSync(join(cwd, '.config/devq'), { recursive: true })
     writeFileSync(join(cwd, '.config/devq/config.json'), JSON.stringify(config))
   }
+  const foreground = /^devq (?:[3-9]|[1-9][0-9]+)\./.test(execFileSync(binary,['--version'],options))
+  if (foreground) execFileSync(binary, ['profile','init'],options)
   const policy = JSON.parse(execFileSync(binary, ['--show-policy'], options))
-  assert.equal(policy.lock_file, lock, 'requires an isolated fixture lock')
+  assert.equal(policy.lock_file, foreground ? join(cwd,'devq-profile','gate') : lock, 'requires an isolated fixture lock')
   assert.deepEqual(policy.timing_logs, logs, 'requires isolated timing logs')
   assert.equal(policy.sample.cpu_pct, sensor.cpu_pct)
   assert.equal(policy.available_mib, sensor.available_mib)

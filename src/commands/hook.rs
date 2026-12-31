@@ -5,7 +5,11 @@ use std::iter::Peekable;
 use std::str::Chars;
 use std::sync::LazyLock;
 
-type Context<'a> = Option<(&'a crate::plugins::Registry, &'a std::path::Path)>;
+type Context<'a> = Option<(
+    &'a crate::plugins::Registry,
+    &'a std::path::Path,
+    &'a [&'a dyn crate::foreground::Plugin],
+)>;
 
 // Even with a scheme action, -showBuildSettings only prints settings.
 const XCODE_QUERIES: &[&str] = &[
@@ -77,7 +81,7 @@ fn segment(words: &[String], depth: usize, ctx: Context<'_>) -> bool {
     if matches!(name, "devq" | "dev-limit" | "dev_limit.py") {
         return false;
     }
-    if ctx.is_some_and(|(plugins, cwd)| {
+    if ctx.is_some_and(|(plugins, cwd, _)| {
         plugins.requires_hook(words, || super::command_worktree(&words.join(" "), cwd))
     }) {
         return true;
@@ -138,7 +142,10 @@ fn segment(words: &[String], depth: usize, ctx: Context<'_>) -> bool {
     ) {
         return false;
     }
-    if ctx.is_some_and(|(_, cwd)| super::scripts::inspect(cwd, words).is_some()) {
+    if ctx.is_some_and(|(_, cwd, extensions)| {
+        (name == "node" && extensions.iter().any(|p| p.nested_suite(name, args)))
+            || super::scripts::inspect(cwd, words).is_some()
+    }) {
         return true;
     }
     match name {
@@ -370,7 +377,16 @@ pub fn requires_queue(
     cwd: &std::path::Path,
     registry: &crate::plugins::Registry,
 ) -> bool {
-    needs_queue_at(command, 0, Some((registry, cwd)))
+    requires_with(command, cwd, registry, &[])
+}
+
+pub(crate) fn requires_with(
+    command: &str,
+    cwd: &std::path::Path,
+    registry: &crate::plugins::Registry,
+    extensions: &[&dyn crate::foreground::Plugin],
+) -> bool {
+    needs_queue_at(command, 0, Some((registry, cwd, extensions)))
 }
 
 #[test]

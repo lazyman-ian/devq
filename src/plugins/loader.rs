@@ -33,6 +33,21 @@ fn read_plugin(bytes: &[u8]) -> Result<Plugin> {
     Ok(plugin)
 }
 
+pub(crate) fn compiled<'a>(docs: impl Iterator<Item = &'a [u8]>) -> Result<Registry> {
+    let mut names = HashSet::new();
+    let mut plugins = Vec::new();
+    for bytes in docs {
+        let plugin = read_plugin(bytes)?;
+        ensure!(
+            names.insert(plugin.name.clone()),
+            "duplicate plugin name {:?}",
+            plugin.name
+        );
+        plugins.push(plugin);
+    }
+    Ok(Registry(plugins))
+}
+
 /// Missing user configuration is normal on a fresh installation.
 pub fn load(dir: &Path) -> Result<Registry> {
     // Existing installations may use a symlink for the plugin directory.

@@ -1,5 +1,5 @@
 //! Preserve the caller's terminal and exit status. Single foreground job per invocation.
-mod sampling;
+pub(crate) mod sampling;
 use crate::platform::{child_usage, ChildUsage};
 use crate::scheduler::Admission;
 use anyhow::Result;
@@ -78,7 +78,7 @@ pub fn capture(argv: &[String], timeout_secs: u64, input: Option<&[u8]>) -> Resu
     Ok(result)
 }
 
-fn command(args: &[String], env: &HashMap<String, String>) -> Command {
+pub(crate) fn command(args: &[String], env: &HashMap<String, String>) -> Command {
     // Inherit non-Unicode entries too. prepare only adds or overrides named keys.
     let mut c = Command::new(crate::argv::encode(&args[0]));
     c.args(args[1..].iter().map(|s| crate::argv::encode(s)))
@@ -100,7 +100,7 @@ pub fn preflight(name: &str) -> Option<i32> {
     missing.then(|| spawn_error(io::Error::from_raw_os_error(libc::ENOENT)))
 }
 
-fn spawn_error(error: io::Error) -> i32 {
+pub(crate) fn spawn_error(error: io::Error) -> i32 {
     eprintln!("devq: {error}");
     if error.kind() == io::ErrorKind::NotFound {
         127
@@ -178,19 +178,27 @@ pub fn run(
         Ok(p) => p,
         Err(e) => return Ok(spawn_error(e)),
     };
-    PID.store(child.id() as i32, SeqCst);
-    // Cover the interval between the last cancellation check and publishing the pid.
-    if let Some(sig) = received() {
-        unsafe {
-            libc::kill(child.id() as i32, sig);
-        }
-    }
+    track(child.id());
     // Include spawn overhead only for commands that actually launched.
     *started = Some(start);
     let status = measured_wait(&mut child, start, before, admission, details);
-    PID.store(0, SeqCst);
+    untrack();
     let status = status?;
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+pub(crate) fn track(pid: u32) {
+    PID.store(pid as i32, SeqCst);
+    // Cover the interval between the last cancellation check and publishing the pid.
+    if let Some(sig) = received() {
+        unsafe {
+            libc::kill(pid as i32, sig);
+        }
+    }
+}
+
+pub(crate) fn untrack() {
+    PID.store(0, SeqCst);
 }

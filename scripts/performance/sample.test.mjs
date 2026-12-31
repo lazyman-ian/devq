@@ -24,6 +24,7 @@ for (const [failure, expected] of [
     t.after(() => rmSync(root, { recursive: true, force: true }))
     const fake = join(root, 'fake')
     writeFileSync(fake, `#!/bin/sh
+if [ "$1" = --version ]; then echo "devq 2.6.1"; exit 0; fi
 if [ "$1" != --show-policy ]; then
   touch ../started
   exit ${failure === 'exit' ? 7 : 0}

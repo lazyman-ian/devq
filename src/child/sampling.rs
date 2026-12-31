@@ -7,8 +7,9 @@ use crate::{
 };
 
 #[derive(Default)]
-pub(super) struct Samples {
-    controller: Controller,
+pub(crate) struct Samples {
+    pub(crate) rate: Option<f64>,
+    pub(crate) controller: Controller,
     cpu_high: f64,
     scan_us: u64,
     max_processes: usize,
@@ -94,6 +95,7 @@ impl Samples {
         if !missing && seconds.is_finite() {
             self.cpu_high = self.cpu_high.max(seconds);
         }
+        self.rate = rate;
         self.partial |= rate.is_none();
         // Waiting for I/O can be intentional. Report prolonged inactivity
         // without changing the exit status, ignoring locks or killing jobs.

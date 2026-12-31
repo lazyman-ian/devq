@@ -6,13 +6,13 @@ use super::{
 use crate::plugins::Effects;
 use std::path::Path;
 
-#[derive(serde::Serialize, PartialEq)]
+#[derive(serde::Serialize, PartialEq, Clone)]
 pub(crate) struct Cause {
     rule: MachineRule,
     result: &'static str,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 pub(crate) struct Requirements {
     pub locks: LockPlan,
     // A port-isolated service is still ineligible for history-based Jest launch.

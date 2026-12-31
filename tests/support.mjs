@@ -101,7 +101,7 @@ export function start(t, args, { program = devq, stdin = 'ignore', ...options },
   return job
 }
 
-export function queue(t, { config = { workers: 3 }, stubPath = false } = {}) {
+export function queue(t, { config = { workers: 3 }, stubPath = false, foreground = false } = {}) {
   const children = []
   const root = temporary(t, children)
   const home = join(root, 'home')
@@ -123,8 +123,9 @@ export function queue(t, { config = { workers: 3 }, stubPath = false } = {}) {
   sensor(20)
   writeJson(policy, config)
   const inspect = (args, cwd = root) => JSON.parse(invoke(args, { cwd, env }))
+  if (foreground) invoke(['profile', 'init'], { cwd: root, env })
   const info = inspect(['--show-policy'])
-  assert.equal(info.lock_file, lock, 'requires --features fixtures')
+  assert.equal(info.lock_file, foreground ? join(root, 'devq-profile/gate') : lock, 'requires --features fixtures')
   assert.equal(info.timing_logs[0], log)
 
   function explain(args, { cwd = root, mode } = {}) {

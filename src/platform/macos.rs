@@ -26,6 +26,13 @@ pub fn monotonic() -> f64 {
 // Resolve the same directory across terminals and sandboxed clients, regardless
 // of HOME, the working directory and process-specific TMPDIR.
 pub fn queue_dir() -> Result<PathBuf> {
+    if cfg!(all(
+        feature = "isolated-cli",
+        not(feature = "fixtures"),
+        not(test)
+    )) {
+        return Ok(crate::home());
+    }
     let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
     // SAFETY: confstr writes at most buf.len() bytes including the trailing NUL.
     let n = unsafe {

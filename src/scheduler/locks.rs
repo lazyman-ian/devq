@@ -337,7 +337,7 @@ impl ReleaseEvents {
     }
 }
 
-pub(super) fn pause(seconds: f64) -> Result<()> {
+pub(crate) fn pause(seconds: f64) -> Result<()> {
     check_cancel()?;
     let millis = (seconds * 1000.0).ceil() as i32;
     // SAFETY: zero descriptors and a NULL array implement an interruptible sleep.

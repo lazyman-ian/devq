@@ -2,7 +2,6 @@
 mod hook;
 pub(crate) mod limits;
 pub mod mobile;
-#[cfg(any(test, feature = "fixtures"))]
 pub(crate) mod package;
 pub(crate) mod requirements;
 pub mod scripts;
@@ -24,6 +23,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use targets::bounded_target;
+
+pub(crate) use hook::requires_with;
+pub(crate) fn apply_grant(
+    args: &[String],
+    env: &mut std::collections::HashMap<String, String>,
+    workers: usize,
+    kind: &str,
+) -> Vec<String> {
+    limits::prepare(args, env, workers, kind)
+}
 
 fn gate_script(task: &str) -> bool {
     !task.contains('\n')
@@ -263,7 +272,14 @@ fn wrapped_command<'a>(name: &str, args: &'a [String]) -> Option<&'a [String]> {
     (!inner.is_empty()).then_some(inner)
 }
 
-pub fn classify(mut argv: &[String], bounded: bool) -> String {
+pub fn classify(argv: &[String], bounded: bool) -> String {
+    classify_with(argv, bounded, &[])
+}
+pub(crate) fn classify_with(
+    mut argv: &[String],
+    bounded: bool,
+    extensions: &[&dyn crate::foreground::Plugin],
+) -> String {
     // Inspect paths relative to this invocation, including changes while queued.
     let cwd = Path::new(".");
     let mut package = false;
@@ -284,6 +300,9 @@ pub fn classify(mut argv: &[String], bounded: bool) -> String {
         package |= name != "env";
         argv = inner;
     };
+    if extensions.iter().any(|p| p.nested_suite(name, args)) {
+        return "nested-suite".into();
+    }
     if matches!(name, "pre-commit" | "pre-push") {
         return format!("git-{name}");
     }
@@ -358,17 +377,20 @@ pub fn history_runner(args: &[String], kind: &str, shared: bool) -> Option<Strin
         )
         .unwrap()
     });
-    if !matches!(kind, "suite" | "project" | "other")
-        || shared
-        || args
-            .iter()
-            .any(|a| INTEGRATION_TARGET.is_match(a) || PROTECTED.is_match(a))
+    if shared || !matches!(kind, "suite" | "project" | "other") {
+        return None;
+    }
+    // Most commands cannot supply a learned runner. Avoid compiling both
+    // exclusion expressions unless there is a candidate to protect.
+    let runner = bounded_target(args, Path::new("."), 0, true)
+        .filter(|r| matches!(*r, "jest" | "vitest"))?;
+    if args
+        .iter()
+        .any(|a| INTEGRATION_TARGET.is_match(a) || PROTECTED.is_match(a))
     {
         return None;
     }
-    bounded_target(args, Path::new("."), 0, true)
-        .filter(|r| matches!(*r, "jest" | "vitest"))
-        .map(String::from)
+    Some(runner.to_owned())
 }
 
 /// Only fixed labels may be logged. Do not return arbitrary filenames or arguments.
@@ -590,7 +612,7 @@ pub enum MachineRule {
     MobileFallback,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 pub struct LockPlan {
     pub names: Vec<String>,
     pub machine_rule: Option<MachineRule>,
@@ -604,13 +626,52 @@ impl LockPlan {
     }
 }
 
+fn might_share(text: &str) -> bool {
+    [
+        "e2e",
+        "accept",
+        "playwright",
+        "maestro",
+        "agent-device",
+        "simctl",
+        "prepush",
+        "pre-push",
+        "push-gate",
+        "drive:",
+        "adb",
+        "git push",
+        "expo run",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+}
+#[cfg(test)]
+#[test]
+fn prefilter_covers_each_literal_in_shared_pattern() {
+    for alternative in SHARED.as_str().split('|') {
+        let literal = alternative
+            .trim_start_matches(r"\b")
+            .trim_end_matches(r"\b");
+        assert!(
+            SHARED.is_match(literal) && might_share(literal),
+            "{alternative}"
+        );
+    }
+}
+
 fn shared_rules(text: &str) -> impl Iterator<Item = MachineRule> + '_ {
-    SHARED.find_iter(text).map(|m| match m.as_str() {
-        "playwright" => MachineRule::Browser,
-        "maestro" | "agent-device" | "simctl" | "adb" | "expo run" => MachineRule::Device,
-        "prepush" | "pre-push" | "push-gate" | "git push" => MachineRule::GitPush,
-        _ => MachineRule::SharedService,
-    })
+    // Compiling the shared-resource regex at each process start is costly.
+    // The common negative path needs no regex or Unicode boundary checks.
+    might_share(text)
+        .then(|| SHARED.find_iter(text))
+        .into_iter()
+        .flatten()
+        .map(|m| match m.as_str() {
+            "playwright" => MachineRule::Browser,
+            "maestro" | "agent-device" | "simctl" | "adb" | "expo run" => MachineRule::Device,
+            "prepush" | "pre-push" | "push-gate" | "git push" => MachineRule::GitPush,
+            _ => MachineRule::SharedService,
+        })
 }
 
 // Playwright and device suites have the same scheduling kind. Do not
@@ -663,7 +724,12 @@ pub(crate) fn executable_file(path: &Path) -> bool {
     path.is_file() && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
 }
 
-pub fn git_route(args: &[String]) -> Option<String> {
+pub(crate) fn git_operation(args: &[String]) -> Option<usize> {
+    let i = git_program(args)?;
+    args.get(i)?;
+    Some(i)
+}
+fn git_program(args: &[String]) -> Option<usize> {
     let executable = args.first()?;
     if basename(executable) != "git" {
         return None;
@@ -705,6 +771,10 @@ pub fn git_route(args: &[String]) -> Option<String> {
             _ => break,
         }
     }
+    Some(i)
+}
+pub fn git_route(args: &[String]) -> Option<String> {
+    let i = git_operation(args)?;
     let op = args.get(i)?.as_str();
     match op {
         "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "branch"

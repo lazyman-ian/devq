@@ -1,10 +1,33 @@
 # How devq schedules work
 
-Every queued foreground invocation competes for the same macOS user's slots across
-terminals, projects, and agents. File locks coordinate the processes without a
-daemon. A nested invocation inherits the active budget. Servers and file
-watchers launched as queued jobs hold a slot until they exit. Inspecting
-the queue with `devq status` takes no slot.
+Foreground processes share a per-user queue on macOS. The scheduler
+acquires a job's resources together. A waiting job holds none of them.
+Servers and watchers keep their grants until exit. A nested invocation
+can inherit an ancestor's worker grant but cannot acquire extra resources.
+Inspecting the queue consumes no capacity.
+
+## Resource requests
+
+```sh
+devq --lock tcp:8080 -- ./integration
+devq --share data -- ./read
+devq --lock data -- ./write
+devq --directory out -- ./generate
+devq profile switch --pool browser=3
+devq --quota browser=1 --budget 1:2:2048 -- ./browser-check
+```
+
+Use the same key for readers and writers. Directories must exist and are
+matched by filesystem identity. Use a common protection root for subdirectories.
+A quota is counted against a named pool. First use initializes the stock
+profile. Alternatively, use `profile init --pool browser=3` before the first
+submission. Switching replaces the full pool list and requires an idle queue.
+
+A budget gives the minimum and maximum workers and a memory reservation in
+MiB. Fixed budgets still obey host pressure and policy limits. An unclassified
+command requesting just a lock or quota can run without a worker grant.
+Add a budget for CPU-intensive helpers. Named locks coordinate participating
+commands and cannot stop other programs from using a port or directory.
 
 ## Follow one job
 
@@ -31,7 +54,7 @@ launch multiple workers. The worker cap stays fixed while reservations adapt.
 
 Command summaries contain the program, recognized operation or script
 filename, and supported parallelism options after adjustment. The queue
-stores the summaries in local lock files. It omits directories, environment
+stores the summaries in the local queue table. It omits directories, environment
 assignments, inline code and other arguments. Timing logs omit the summaries.
 Script and task names can identify a project. Review them before sharing.
 
@@ -63,28 +86,12 @@ Use a positive whole duration in milliseconds, seconds or minutes, such as
 shows the requested limit in milliseconds. Direct and nested invocations
 do not wait for a new slot.
 
-One monotonic deadline covers preflight, resource locks, the admission
-gate, sampling and all pool retries. The deadline starts when the job
-joins the queue, after classification. Time asleep on macOS does not
-count against this limit. A grant succeeds only if the final
-check under the gate precedes that deadline. Once granted, the job keeps
-its full runtime and exit status. The deadline does not limit startup
-overhead or the time it takes to report the outcome.
+One monotonic deadline covers planning, gate contention, sampling and retries.
+The scheduler checks it before spawning the command. A running command
+retains its normal runtime and exit status. Waiters watch for changes to
+the queue and process exits. They fall back to timed retries when an
+event source is unavailable. Ctrl-C interrupts the wait.
 
-With `--max-wait`, a job waiting for the machine lock can retry as soon
-as macOS reports an unlock. Another reader may still hold the lock, so
-the job must acquire it before proceeding. This also works with older
-devq releases that close the same lock file.
-
-If notifications are unavailable or eight notifications leave the job
-blocked, it continues on the regular retry timer. Timed resource waits
-use a 20 ms timer for the first 500 ms, then up to 60 ms between retries.
-The final 100 ms use the shorter interval. Without a deadline, devq blocks
-on the lock.
-
-The submitting terminal reports lock scope or the reason for waiting,
-elapsed milliseconds and CPU and memory needs versus room on stderr.
-`?` indicates a missing reading. Ctrl-C still interrupts a wait.
 On expiry, devq prints `queue timeout, command not started`, exits 124
 and leaves no command scheduled for later execution. The timing record
 has `queue_timeout: true` and a null `run_ms`. A child can itself exit 124.
@@ -214,10 +221,9 @@ the per-job ceiling. The protected memory is one eighth of physical RAM
 (512–8192 MiB). A new command requests one sixteenth (512–4096 MiB).
 
 At admission devq checks both live CPU headroom below 85% and the remaining
-core budget after active reservations. Starts in the last two seconds also
-count against live headroom while the sample catches up. At 70% CPU or fair
-thermal pressure, new jobs get at most two workers. Serious heat allows one
-worker only when the pool is empty. At 85% CPU or critical heat, new jobs wait.
+core budget after active reservations. At 70% CPU or fair thermal pressure,
+new jobs get at most two workers. Serious or critical heat, non-normal
+memory pressure or CPU usage of 85% or more pauses admission.
 
 ### Optional short-job CPU trial
 
@@ -258,19 +264,14 @@ peaks can restore a previously demonstrated worker count when room covers
 three requests. CPU limits, pressure checks and explicit ceilings still
 apply. Repeated sustained CPU above the worker count is accounted for
 separately, including when the latest run was quiet.
-Critical memory pressure or a burst of swap-outs pauses
-admission. A waiting job holds no pool slot. A slot release or a reduction
-of at least one core or 512 MiB wakes waiters. They also retry after 1.75
-seconds so a recent tick baseline can still be used.
-If the memory pressure sensor is unavailable, `memory_source` shows
-`vm-swap` when VM counters are available. With less than one eighth of RAM
-left after reserves, that fallback allows at most one worker per new job.
-Without VM counters, only an empty pool can admit one worker.
-The admission gate caches raw CPU ticks for up to two seconds. A job that
-runs for at least a second can refresh the cache as it exits. With no usable
-baseline, the minimum sample window is 50 ms on hosts with eight or more
-logical cores and 100 ms on smaller hosts. Each launch checks current load,
-temperature and memory.
+If a new job and another starting job both lack reliable history, the
+scheduler leaves room for each initial estimate to double while the
+earlier job still holds its initial reserve. This guard ends as its
+measured growth reserve drops. A lone cold job uses its normal estimate.
+A swap burst pauses budgeted starts. With unknown pressure and usable VM
+counters, a tight margin limits concurrency. Unavailable VM counters
+prevent admission. The gate caches raw CPU ticks for up to two seconds.
+Jobs waiting for fresh measurements retry within 1.75 seconds.
 
 ### Recognized pressure tests
 
@@ -287,29 +288,16 @@ processes can escape cooperative scheduling.
 
 ### Who starts next
 
-Runnable registered peers share spare workers. An older waiter that fits
-has priority over a conflicting lock request even in the first two seconds.
-After two seconds, the oldest eligible waiter gets priority for one slot,
-its CPU threshold and its memory request. Other jobs can use the surplus.
-If the oldest still cannot fit after six seconds, one smaller job may start
-using the reserved capacity. The earliest registered waiter that fits
-gets that opportunity even during its first two seconds. Each such start
-increases the time before the next opportunity to 12, 18, then 24 seconds.
-Host pressure and resource locks still apply.
+[Waiters](../src/foreground/admit.rs) record a ticket and their complete
+request. An earlier writer can block new readers. A task missing one lock
+does not retain unrelated locks. After three bypasses a quota or reservation
+waiter can block later requests for the same quantity. A sleeping process
+rechecks the table before admission. The table holds up to 256 active and
+waiting jobs together.
 
-The [waiting list](../src/scheduler/waiters.rs) uses the existing admission
-lock after the tick cache. It tracks up to 128 pool waiters. Existing retries
-refresh entries, so a crashed client's entry expires after six seconds.
-Cancellation attempts immediate removal. Older clients, clients with a
-read-only gate and jobs still acquiring resource locks may be absent.
-Priority is advisory and never suspends a running process.
-
-`devq status` shows the oldest pool wait. In `devq status --json`,
-`waiting.jobs` lists each recorded wait in arrival order with its reason,
-elapsed time, sample age and CPU and memory needs versus available room
-at the last check. A busy gate can make `waiting` temporarily unknown.
-The command summary identifies the submitted operation. Worker flags appear
-once the scheduler has prepared the running command. Both lists omit process IDs.
+`status --json` lists recorded waits and current room under `waiting.jobs`.
+`status --brief --json` returns active and waiting arrays with job IDs
+and no command summaries.
 
 ### While a job runs
 
@@ -323,8 +311,8 @@ After the initial baseline, CPU increases take effect at the next reading.
 For decreases, the [controller](../src/scheduler/controller.rs) retains
 the preceding interval's rate and smooths the drop toward the current rate
 with a two-second half-life. The largest of these rates is rounded up to
-a quarter core with a minimum of 0.25. The pool adds these fractions before rounding up to whole cores
-for new workers. Each job still needs its own slot.
+a quarter core with a minimum of 0.25. The foreground table rounds each claim up to whole cores
+and respects the job's minimum worker request.
 Available memory already reflects resident pages. The extra reservation
 covers the gap from current RSS to the recent peak plus 25% of that peak,
 rounded up to 128 MiB increments with a minimum of 128 MiB.
@@ -332,15 +320,13 @@ If RSS grows by at least 128 MiB and at least one eighth of the previous
 reading, devq also allows for another second of growth, capped at current
 RSS, and checks again after 500 ms.
 
-After warmup, one missed sample adds a quarter core and 128 MiB to the
-previous target. Further misses restore at least the initial reservation.
-A fresh baseline is required before computing another rate. Each tree scan
+An incomplete reading restores at least the initial claim. Each tree scan
 has a soft five-millisecond budget checked every eight processes. The next
 scan gets eight milliseconds if the last saw at least 64 processes. The
 limit is 512 processes. A disappearing child or falling CPU counter can
 trigger one retry within the same budget. A deadline or capacity hit slows the next scan to
 four seconds. A system call can overrun the deadline.
-Updates skip a busy admission lock and retry at a later sample. Short peaks
+Short peaks
 can fall between samples, and jobs can become busy together after capacity
 has been reused. devq adjusts future admissions without suspending jobs.
 
@@ -538,7 +524,7 @@ activity. Restart a waiting job to pick up policy changes.
 ## Evaluate policy changes
 
 The wait loop supplies measurements, the controller proposes a reservation
-and the [pool](../src/scheduler/pool.rs) publishes it under the admission
+and the [foreground process](../src/foreground/phase.rs) publishes it under the admission
 lock. The timing row includes `claim_stats` with time-weighted published
 cores and extra MiB, release and increase counts, and skipped updates.
 `scan_stats` reports total elapsed microseconds spent scanning, the largest

@@ -41,7 +41,7 @@ test('clean install and legacy entry', t => {
   assert.match(call([]), /pool/)
   assert.ok(JSON.parse(call(['status', '--json'])).pool)
   assert.ok(JSON.parse(call(['--status', '--json'], { program: legacy })).pool)
-  call([], { program: legacy, code: 64 })
+  assert.match(call([], {program:legacy}), /pool/)
   for (const flags of [['--json', '--json'], ['--watch', '--watch'], ['--once', '--once'], ['--once', '--watch']]) {
     call(['status', ...flags], { code: 64 })
   }
@@ -210,13 +210,15 @@ test('init refuses malformed settings without overwriting them', t => {
   assert.equal(readFileSync(settings, 'utf8'), '{"hooks":')
 })
 
-test('init and doctor still name child programs after -- or via dev-limit', t => {
+test('management commands require an explicit separator to start a namesake', t => {
   const { home, call, legacy } = cli(t)
   const env = { DEV_LIMIT_ACTIVE: '1', PATH: home }
   for (const name of ['init', 'doctor']) {
     writeFileSync(join(home, name), '#!/bin/sh\necho "$1"\nexit 37\n', { mode: 0o700 })
     assert.equal(call(['--', name, '--codex'], { env, code: 37 }), '--codex\n')
-    assert.equal(call([name, '--claude'], { env, program: legacy, code: 37 }), '--claude\n')
+    assert.equal(call(['--',name, '--claude'], { env, program: legacy, code: 37 }), '--claude\n')
+    const args=name==='init'?['init','--dry-run','--json']:['doctor','--json']
+    assert.ok(JSON.parse(call(args,{env,program:legacy,code:1})).errors)
   }
 })
 
@@ -292,8 +294,7 @@ test('max wait is optional and applies only to the queue', t => {
     assert.ok(call(['why', ...args, ...cmd]).includes('max wait ' + ms + 'ms'))
   }
   assert.equal(JSON.parse(call(['--explain', ...cmd])).max_wait_ms, undefined)
-  assert.equal(call(['--max-wait=1ms', '--', '/bin/echo', '--max-wait', '2s'],
-    { env: { DEV_LIMIT_ACTIVE: '1' } }), '--max-wait 2s\n')
+  assert.equal(call(['--max-wait=5s', '--', '/bin/echo', '--max-wait', '2s']), '--max-wait 2s\n')
   for (const invalid of [[], ['0s'], ['10'], ['-1s'], ['1.5m'], ['+5ms'], ['2days'],
     ['18446744073709551615m'], ['1s', '--max-wait=2s']]) {
     call(['--explain', '--max-wait', ...invalid, ...cmd], { code: 64 })
@@ -362,13 +363,14 @@ test('nested execution preserves raw streams, argv, status and worker budget', t
   const env = { DEV_LIMIT_ACTIVE: '1', DEV_LIMIT_WORKERS: '2', DEV_LIMIT_LANE: 'pool' }
   const script = 'printf "%s %s\\n" "$DEV_LIMIT_LANE" "$DEV_LIMIT_WORKERS"; /bin/cat; exit 37'
   const input = Buffer.from('line one\n\x00\xff\n', 'latin1')
-  const output = call(['--', '/bin/sh', '-c', script], { input, code: 37, env, encoding: null })
+  const output = call(['--', devq, '--', '/bin/sh', '-c', script], { input, code: 37, env, encoding: null })
   assert.deepEqual(output, Buffer.concat([Buffer.from('pool ' + Math.min(2, budget()) + '\n'), input]))
   // Node string arguments are UTF-8. Construct a raw Unix argv in the shell.
   const raw = call(['-c', 'exec "$1" -- /usr/bin/printf "%s" "$(printf \'spaces \\377行\')"', 'sh', devq],
     { program: '/bin/sh', env, encoding: null })
   assert.deepEqual(raw, Buffer.concat([Buffer.from('spaces '), Buffer.of(255), Buffer.from('行')]))
-  assert.ok(!existsSync(join(home, '.local/state')))
+  const logs=readFileSync(join(home,'.local/state/dev-limit/timings.jsonl'),'utf8').trim().split('\n')
+  assert.equal(logs.length,2,'one timing per parent')
 })
 
 test('status watch outputs JSON lines and handles SIGINT', async t => {

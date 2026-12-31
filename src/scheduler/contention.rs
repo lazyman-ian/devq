@@ -56,14 +56,28 @@ pub struct Interval {
 
 impl Recorder {
     pub fn start(&self, base: &Path, name: &str, shared: bool, waiting: bool) -> Interval {
+        self.interval(
+            base.with_file_name(name),
+            commands::lock_scope(name),
+            shared,
+            waiting,
+        )
+    }
+    pub(crate) fn interval(
+        &self,
+        resource: impl Hash,
+        scope: &str,
+        shared: bool,
+        waiting: bool,
+    ) -> Interval {
         let mut key = DefaultHasher::new();
-        base.with_file_name(name).hash(&mut key);
+        resource.hash(&mut key);
         Interval {
             trace: self.0.clone(),
             span: Span {
                 // Anonymous correlation keys fit exactly in JSON number readers.
                 key: key.finish() >> 12,
-                scope: commands::lock_scope(name).to_owned(),
+                scope: scope.to_owned(),
                 shared,
                 waiting,
                 start_us: micros(),
