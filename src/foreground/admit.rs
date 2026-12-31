@@ -327,7 +327,7 @@ impl Permit {
 
 // Never infer child exit from a dead parent. Collect evidence outside the gate
 // and apply it only to an unchanged snapshot. A missing binding is ambiguous.
-fn reap(store: &Store<'_>, snapshot: &State, wait: Wait) -> Result<()> {
+pub(super) fn reap(store: &Store<'_>, snapshot: &State, wait: Option<Wait>) -> Result<()> {
     let stale: Vec<_> = snapshot
         .waiting
         .iter()
@@ -338,8 +338,11 @@ fn reap(store: &Store<'_>, snapshot: &State, wait: Wait) -> Result<()> {
     if stale.is_empty() {
         return Ok(());
     }
-    let mut txn = store.begin(Some(wait))?;
-    if snapshot.revision != txn.state.revision {
+    let mut txn = store.begin(wait)?;
+    if snapshot.revision != txn.state.revision
+        || snapshot.generation != txn.state.generation
+        || snapshot.profile != txn.state.profile
+    {
         return Ok(());
     }
     txn.state.active.retain(|e| !stale.contains(&e.id));
@@ -368,9 +371,9 @@ pub(super) fn acquire(
     let result = (|| loop {
         wait.check()?;
         if ticket.is_some() {
-            reap(store, &store.read()?, wait)?
+            reap(store, &store.read()?, Some(wait))?
         } else {
-            reap(store, initial, wait)?
+            reap(store, initial, Some(wait))?
         }
         let started = monotonic();
         let mut sample = plan

@@ -296,7 +296,8 @@ pub(super) fn configure(root: &Path, profile: String, args: &[String]) -> Result
             let id = id.parse::<u64>()?;
             let store = Store::open(root)?;
             let snapshot = store.read()?;
-            snapshot.verify(&profile)?;
+            // A replacement executable may need to drain the old profile.
+            // Recovery verifies the stored format and never activates a profile.
             let entry = snapshot
                 .active
                 .iter()
@@ -313,7 +314,8 @@ pub(super) fn configure(root: &Path, profile: String, args: &[String]) -> Result
             let mut txn = store.begin(None)?;
             ensure!(
                 txn.state.revision == snapshot.revision
-                    && txn.state.generation == snapshot.generation,
+                    && txn.state.generation == snapshot.generation
+                    && txn.state.profile == snapshot.profile,
                 "state changed during verification"
             );
             txn.state.active.retain(|e| e.id != id);
@@ -341,6 +343,7 @@ pub(super) fn configure(root: &Path, profile: String, args: &[String]) -> Result
     } else {
         ensure!(verb == "switch", "expected profile init or switch");
         let store = Store::open(root)?;
+        super::admit::reap(&store, &store.read()?, None)?;
         let mut txn = store.begin(None)?;
         ensure!(
             txn.state.active.is_empty() && txn.state.waiting.is_empty(),

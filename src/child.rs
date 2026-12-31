@@ -85,8 +85,13 @@ pub(crate) fn command(args: &[String], env: &HashMap<String, String>) -> Command
         .envs(env);
     c
 }
+// Match Darwin execvp's _PATH_DEFPATH only when PATH is absent.
+pub(crate) fn search_path() -> std::ffi::OsString {
+    std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into())
+}
+
 // Only conclude ENOENT when every candidate is absent. Permission
-// failures, unusual files, and an unset PATH belong to exec itself.
+// failures and unusual files belong to exec itself.
 pub fn preflight(name: &str) -> Option<i32> {
     let program = crate::argv::encode(name);
     let absent = |path: &std::path::Path| {
@@ -95,7 +100,7 @@ pub fn preflight(name: &str) -> Option<i32> {
     let missing = if name.contains('/') {
         absent(std::path::Path::new(&program))
     } else {
-        std::env::split_paths(&std::env::var_os("PATH")?).all(|dir| absent(&dir.join(&program)))
+        std::env::split_paths(&search_path()).all(|dir| absent(&dir.join(&program)))
     };
     missing.then(|| spawn_error(io::Error::from_raw_os_error(libc::ENOENT)))
 }

@@ -55,6 +55,10 @@ try {
     const found = spawnSync(bin,[...lock('path-check'),'--','true'],{...opts,env:{...env,PATH:root+':/usr/bin'}});
     assert.equal(found.status,0,found.stderr.toString());
   }
+  for (const [PATH,expected] of [[undefined,0],['',127]]) {
+    const found = spawnSync(bin,[...lock('path-check'),'--','echo','ok'],{...opts,env:{...env,PATH}});
+    assert.equal(found.status,expected,found.stderr.toString());
+  }
   const copy = path.join(root,'other-build');
   fs.copyFileSync(bin,copy);
   run(['why',...command],64,copy);
@@ -346,6 +350,8 @@ try {
     if(pid===process.pid){
       run([...lock('device:a'),'--max-wait','60ms',...command],124);
       run(['profile','resolve',String(id),'--confirmed-stopped'],64);
+      run(['profile','resolve',String(id),'--confirmed-stopped'],64,copy);
+      run(['profile','switch'],64,copy);
       // Reuse the live PID but place the handoff before this process was born.
       const earlier=fs.readFileSync(receipt);
       earlier.writeBigUInt64LE(1n,4);
@@ -360,13 +366,22 @@ try {
     plan:why,workers:0,child:null,bypass:0,reason:'running'});
   fs.writeFileSync(ledger,JSON.stringify(data));
   run([...lock('device:a'),'--max-wait','50ms',...command],124);
-  run(['profile','resolve',String(data.revision),'--confirmed-stopped']);
+  // An upgrade can replace the original executable before recovery.
+  run(['profile','switch'],64,copy);
+  run(['profile','resolve',String(data.revision),'--confirmed-stopped'],0,copy);
+  run(['why',...command],64,copy);
   run(['profile','resolve',String(data.revision),'--confirmed-stopped'],64);
   run([...lock('device:a'),...command]);
   fs.writeFileSync(host,JSON.stringify({...normal,memory:null,swapouts:256}));
   run(['--max-wait','100ms',...command],124);
   run(['--single','--max-wait','100ms',...command],124);
   run([...lock('still-light'),...command]);
+  const abandoned=JSON.parse(fs.readFileSync(ledger));
+  abandoned.waiting.push({...data.active[0],id:++abandoned.revision,reason:'locked'});
+  fs.writeFileSync(ledger,JSON.stringify(abandoned));
+  run(['profile','switch'],0,copy);
+  run(['profile','switch']);
+  assert.deepEqual(status().waiting,[]);
   fs.writeFileSync(ledger,'corrupt');
   run(['--hook'],64);
   run([...lock('other'),...command],64);

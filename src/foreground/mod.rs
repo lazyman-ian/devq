@@ -37,7 +37,7 @@ fn target(name: &str) -> Option<(PathBuf, u64, u64)> {
     if Path::new(&name).components().count() > 1 {
         return identify(name.into_owned().into());
     }
-    env::split_paths(&env::var_os("PATH")?).find_map(|dir| identify(dir.join(&name)))
+    env::split_paths(&child::search_path()).find_map(|dir| identify(dir.join(&name)))
 }
 
 fn git_route(args: &[String], plugins: &[&dyn Plugin]) -> Option<&'static str> {
@@ -200,6 +200,8 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
     let wait = Wait::new(monotonic(), opts.timeout);
     let registry = registry(extensions)?;
     let prepared = opts.build(extensions, &initial.pools, &registry)?;
+    // --single limits queued workers. Live debugger sessions stay direct
+    // unless the caller requests isolation or the plugin needs preparation.
     if !opts.resources
         && !opts.adapter
         && opts.mode != Some("--exclusive")
