@@ -99,6 +99,7 @@ try {
   assert.deepEqual(status().active,[]);
   fs.writeFileSync(host,JSON.stringify({cores:8,ram_mib:8192,cpu_pct:5,memory:'normal',thermal:'nominal',available_mib:4096,swapouts:0}));
   assert.equal(run(['--budget','2:3:512','--','/usr/bin/printenv','DEVQ_WORKERS']),'3');
+  assert.equal(run([...lock('argv0'),'--','sh','-c','printf "%s" "$0"']),'sh');
   // Waiting for a quota must never reserve CPU on behalf of the waiter.
   const full = start(['--quota','browser=2',...holder]);
   await until(()=>status().active[0]?.child);

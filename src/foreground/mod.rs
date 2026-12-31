@@ -21,7 +21,10 @@ pub use plan::{Access, Budget, Plugin, Requirements, Task};
 use std::{
     collections::HashMap,
     env,
-    os::unix::{fs::MetadataExt, process::ExitStatusExt},
+    os::unix::{
+        fs::MetadataExt,
+        process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -307,6 +310,8 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
             vars.insert("DEVQ_FOREGROUND".into(), permit.id.to_string());
             args[0] = argv::decode(binary.0.into_os_string());
             let mut cmd = child::command(&args, &vars);
+            // Pin the executable path without changing the program's invocation name.
+            cmd.arg0(argv::encode(&opts.args[0]));
             let _receipt = store.arm(permit.id, &mut cmd)?;
             wait.check()?;
             Ok(cmd.spawn())

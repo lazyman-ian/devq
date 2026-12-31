@@ -47,8 +47,10 @@ snapshots. Actual admission can change as other jobs finish.
 
 ### Compare current use with reservations
 
-In `status --json`, `pool.jobs` lists occupied slots. Each row includes
-`slot`, `command`, `workers`, `elapsed_ms`, `reserved_cores` and `reserved_mib`.
+In `status --json`, `pool.jobs` lists running jobs in admission order.
+The `slot` field is the job ID assigned at submission. Jobs can start out of
+order, so IDs need not be consecutive or sorted. Each row also includes
+`command`, `workers`, `elapsed_ms`, `reserved_cores` and `reserved_mib`.
 Elapsed time starts at admission. One row represents one job, which can
 launch multiple workers. The worker cap stays fixed while reservations adapt.
 A job using a reduced reservation refreshes its reading every four seconds.
