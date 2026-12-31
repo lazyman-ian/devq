@@ -38,6 +38,16 @@ export function invoke(args, { cwd, env, input = '', code = 0, program = devq, e
   return result.stdout
 }
 
+// Static worker limits are ceilings. Host pressure can reduce the grant at runtime.
+export function grantedWorkers(home, ceiling, index = 0) {
+  const path = join(home, '.local/state/dev-limit/timings.jsonl')
+  const rows = readFileSync(path, 'utf8').trim().split('\n')
+  assert.equal(rows.length, index + 1, 'one timing per admitted parent')
+  const grant = JSON.parse(rows[index]).workers
+  assert.ok(Number.isInteger(grant) && grant >= 1 && grant <= ceiling)
+  return grant
+}
+
 export function installed(t) {
   const home = temporary(t)
   const env = { HOME: home, PATH: process.env.PATH, TMPDIR: home }
@@ -101,7 +111,7 @@ export function start(t, args, { program = devq, stdin = 'ignore', ...options },
   return job
 }
 
-export function queue(t, { config = { workers: 3 }, stubPath = false } = {}) {
+export function queue(t, { config = { workers: 3 }, stubPath = false, foreground = false } = {}) {
   const children = []
   const root = temporary(t, children)
   const home = join(root, 'home')
@@ -123,8 +133,9 @@ export function queue(t, { config = { workers: 3 }, stubPath = false } = {}) {
   sensor(20)
   writeJson(policy, config)
   const inspect = (args, cwd = root) => JSON.parse(invoke(args, { cwd, env }))
+  if (foreground) invoke(['profile', 'init'], { cwd: root, env })
   const info = inspect(['--show-policy'])
-  assert.equal(info.lock_file, lock, 'requires --features fixtures')
+  assert.equal(info.lock_file, foreground ? join(root, 'devq-profile/gate') : lock, 'requires --features fixtures')
   assert.equal(info.timing_logs[0], log)
 
   function explain(args, { cwd = root, mode } = {}) {

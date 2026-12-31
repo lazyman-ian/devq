@@ -6,7 +6,7 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { devq, installed, start, until, writeJson } from './support.mjs'
+import { devq, grantedWorkers, installed, start, until, writeJson } from './support.mjs'
 
 function cli(t) {
   const fixture = installed(t)
@@ -210,13 +210,14 @@ test('init refuses malformed settings without overwriting them', t => {
   assert.equal(readFileSync(settings, 'utf8'), '{"hooks":')
 })
 
-test('init and doctor still name child programs after -- or via dev-limit', t => {
+test('dev-limit cannot turn a child command into a configuration change', t => {
   const { home, call, legacy } = cli(t)
   const env = { DEV_LIMIT_ACTIVE: '1', PATH: home }
-  for (const name of ['init', 'doctor']) {
+  for (const name of ['init', 'doctor', 'profile', 'plugins', 'status', 'why', 'help']) {
     writeFileSync(join(home, name), '#!/bin/sh\necho "$1"\nexit 37\n', { mode: 0o700 })
     assert.equal(call(['--', name, '--codex'], { env, code: 37 }), '--codex\n')
-    assert.equal(call([name, '--claude'], { env, program: legacy, code: 37 }), '--claude\n')
+    const arg = name === 'profile' ? 'switch' : '--claude'
+    assert.equal(call([name, arg], { env, program: legacy, code: 37 }), arg + '\n')
   }
 })
 
@@ -292,8 +293,7 @@ test('max wait is optional and applies only to the queue', t => {
     assert.ok(call(['why', ...args, ...cmd]).includes('max wait ' + ms + 'ms'))
   }
   assert.equal(JSON.parse(call(['--explain', ...cmd])).max_wait_ms, undefined)
-  assert.equal(call(['--max-wait=1ms', '--', '/bin/echo', '--max-wait', '2s'],
-    { env: { DEV_LIMIT_ACTIVE: '1' } }), '--max-wait 2s\n')
+  assert.equal(call(['--max-wait=5s', '--', '/bin/echo', '--max-wait', '2s']), '--max-wait 2s\n')
   for (const invalid of [[], ['0s'], ['10'], ['-1s'], ['1.5m'], ['+5ms'], ['2days'],
     ['18446744073709551615m'], ['1s', '--max-wait=2s']]) {
     call(['--explain', '--max-wait', ...invalid, ...cmd], { code: 64 })
@@ -362,13 +362,14 @@ test('nested execution preserves raw streams, argv, status and worker budget', t
   const env = { DEV_LIMIT_ACTIVE: '1', DEV_LIMIT_WORKERS: '2', DEV_LIMIT_LANE: 'pool' }
   const script = 'printf "%s %s\\n" "$DEV_LIMIT_LANE" "$DEV_LIMIT_WORKERS"; /bin/cat; exit 37'
   const input = Buffer.from('line one\n\x00\xff\n', 'latin1')
-  const output = call(['--', '/bin/sh', '-c', script], { input, code: 37, env, encoding: null })
-  assert.deepEqual(output, Buffer.concat([Buffer.from('pool ' + Math.min(2, budget()) + '\n'), input]))
+  const output = call(['--', devq, '--', '/bin/sh', '-c', script], { input, code: 37, env, encoding: null })
+  const grant = grantedWorkers(home, Math.min(2, budget()))
+  assert.deepEqual(output, Buffer.concat([Buffer.from('pool ' + grant + '\n'), input]))
   // Node string arguments are UTF-8. Construct a raw Unix argv in the shell.
   const raw = call(['-c', 'exec "$1" -- /usr/bin/printf "%s" "$(printf \'spaces \\377行\')"', 'sh', devq],
     { program: '/bin/sh', env, encoding: null })
   assert.deepEqual(raw, Buffer.concat([Buffer.from('spaces '), Buffer.of(255), Buffer.from('行')]))
-  assert.ok(!existsSync(join(home, '.local/state')))
+  grantedWorkers(home, Math.min(2, budget()), 1)
 })
 
 test('status watch outputs JSON lines and handles SIGINT', async t => {

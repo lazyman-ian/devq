@@ -18,6 +18,7 @@ const MAX_BYTES: u64 = 64 * 1024;
 pub(crate) mod proposal;
 
 mod loader;
+pub(crate) use loader::compiled;
 pub use loader::{check, load};
 
 fn valid_name(name: &str) -> bool {
@@ -32,7 +33,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 // Each optional prefix is an uppercase identifier beginning with a letter.
-fn valid_worker_key(mut key: &str) -> bool {
+pub(crate) fn valid_worker_key(mut key: &str) -> bool {
     while !matches!(
         key,
         "WORKERS"
@@ -68,7 +69,7 @@ fn valid_marker(marker: &str) -> bool {
 #[derive(Default)]
 pub struct Registry(Vec<Plugin>);
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq, Clone)]
 pub struct Effects {
     pub names: Vec<String>,
     pub max_workers: Option<usize>,

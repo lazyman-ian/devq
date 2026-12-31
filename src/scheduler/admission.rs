@@ -20,7 +20,7 @@ impl Usage {
     }
 }
 
-pub(super) struct Limits {
+pub(crate) struct Limits {
     pub cores: usize,
     pub pool: usize,
     ram: u64,
@@ -259,14 +259,14 @@ fn memory_budget(
     }
 }
 
-pub(super) struct Plan {
+pub(crate) struct Plan {
     pub limits: Limits,
     pub forecast: Forecast,
     pub workers: usize,
     pub need: u64,
 }
 
-pub(super) struct Capacity {
+pub(crate) struct Capacity {
     pub active: usize,
     pub free: Option<usize>,
     pub cpu: usize,
@@ -275,7 +275,7 @@ pub(super) struct Capacity {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) struct Grant {
+pub(crate) struct Grant {
     pub number: usize,
     pub workers: usize,
     pub cores: usize,
@@ -288,7 +288,33 @@ pub(super) struct Decision {
 }
 
 impl Plan {
-    pub fn decide(
+    // The foreground table has already resolved lock and quota priority.
+    // Keep the CPU trial and historical memory exceptions in one allocator.
+    pub(crate) fn foreground(
+        &self,
+        age: f64,
+        cpu_wait_ms: u64,
+        metrics: &V,
+        room: &Capacity,
+        competing: bool,
+    ) -> Result<(Grant, usize), &'static str> {
+        let turn = Turn::default();
+        let decision = self.decide(
+            age,
+            if competing { 0 } else { cpu_wait_ms },
+            &Sample::new(metrics, false),
+            room,
+            &turn,
+        );
+        match decision.outcome {
+            Ok(grant) => Ok((grant, decision.required)),
+            Err(Reason::CpuWait) => Err("cpu-wait"),
+            Err(Reason::MemoryWait) => Err("headroom"),
+            Err(_) => Err("pressure"),
+        }
+    }
+
+    pub(super) fn decide(
         &self,
         age: f64,
         cpu_wait_ms: u64,

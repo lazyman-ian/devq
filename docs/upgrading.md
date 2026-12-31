@@ -1,35 +1,28 @@
-# Moving from devq 1.x to 2.x
+# Moving to devq 3.x
 
 ## Plan the switch
 
-Version 2 replaces the two queues with one CPU and memory pool. Their slot
-locks differ. Mixing versions can admit more work than the Mac can handle.
+Version 3 replaces the old lock protocol with a single resource table per macOS
+user. Running two generations side by side can overcommit the same machine.
 
-1. Pause new submissions from shells, agents and Git hooks. Let running
-   **and waiting** jobs finish. Check the submitting terminals as well as
-   `devq status`. A waiting command can be alive without holding a slot.
-2. Update wrappers and any monitoring scripts using the tables below.
-   Keep existing lock files in place.
-3. Upgrade all entry points used by the same macOS user. For Homebrew,
-   run `brew update` and `brew upgrade lazyman-ian/goku/devq`. For manual
-   installations, keep the matching Jest helper beside the executable.
-4. Check the binary selected by each agent and terminal. An absolute path
-   in a hook can point to a different copy than the shell uses.
+1. Pause submissions from terminals, agents, wrappers and Git hooks. Wait for
+   all running **and waiting** jobs to finish. Leave existing lock files alone.
+2. Update each entry point together. For Homebrew, run `brew update` and
+   `brew upgrade lazyman-ian/goku/devq`. Keep the Jest helper beside the binary.
+3. Run `devq --version`, `devq --show-policy` and `devq status --json`.
+   Expect 3.x, a `foreground` scheduler and an empty `pool`. The stock build
+   creates the default profile on first use. Use `devq doctor` to check hooks.
+4. Resume submissions. Before reverting, pause and drain the queue again.
 
-```sh
-command -v devq
-devq --version
-devq --show-policy
-devq why -- cargo test
-devq status --json
-```
-
-Expect version 2.x, a `balanced` scheduler and a `pool` object in status.
-If reverting to 1.x, let the entire 2.x queue drain first.
+Use `devq` for management commands such as `init`, `doctor` and `profile switch`.
+The `dev-limit` wrapper treats a leading program name as an external command.
+For example, `dev-limit profile switch` is equivalent to `devq -- profile switch`.
+The wrapper accepts explicit options such as `--status` and rejects empty input.
+   A custom distribution must switch profiles while idle before taking over.
 
 ## Update wrappers and settings
 
-| Intent | Command in 2.x |
+| Intent | Command in 3.x |
 | --- | --- |
 | Let devq choose the available capacity | `devq -- command` |
 | Limit a supported tool to one worker | `devq --single -- command` |
@@ -57,17 +50,11 @@ Keep custom limits only where you intend them.
 
 The hook remains `devq --hook`. If a sandbox restricts lock writes, use
 `lock_file` from `devq --show-policy` to locate the per-user lock directory.
-Pool slots use `dev-limit-pool-N.lock` for N from 1 through `adaptive.cores`.
-Retain access to admission, memory and applicable resource locks. Limit
-new permissions to the files required by that client.
+Allow file creation, atomic replacement and event observation in that
+directory. Keep the directory private to the user. The stable gate and
+`state.json` must remain together. Do not remove them to clear a wait.
 
-| Measurement | Field in 2.x |
-| --- | --- |
-| Active jobs | `pool.busy` in `status --json` |
-| CPU reserved across active jobs | `pool.reserved_cores` in `status --json`, possibly fractional |
-| Additional memory reserved and remaining | `reserved_mib` and `room_mib` in `status --json` |
-| Recent queue wait distribution | `last_24h.pool` from `--queue-status` after a new `--queue-review` |
-
-Treat a null reading as unknown. A process may be updating a reservation.
-See [scheduling](scheduling.md) for the distinction between worker limits,
-reserved capacity and measured use.
+Read `pool.busy`, `pool.jobs` and `waiting.count` in `status --json`. Treat
+`slot` as a job ID. A lock-only job can have no worker allocation.
+Use `status --brief --json` for a smaller snapshot. It omits command
+summaries and sensor data. See [scheduling](scheduling.md) for examples.

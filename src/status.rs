@@ -17,7 +17,7 @@ use std::{
 };
 use terminal::Terminal;
 
-fn held(path: &Path) -> Option<bool> {
+pub(crate) fn held(path: &Path) -> Option<bool> {
     conflicts(path, libc::LOCK_SH)
 }
 fn conflicts(path: &Path, mode: i32) -> Option<bool> {
@@ -40,11 +40,17 @@ fn conflicts(path: &Path, mode: i32) -> Option<bool> {
 fn view(base: &Path, policy: &Policy, mut v: V, snap: Option<(u64, u64)>) -> V {
     let cores = policy.adaptive["cores"].as_u64().unwrap() as usize;
     let ram = policy.adaptive["ram_mib"].as_u64().filter(|&n| n > 0);
+    host_view(&mut v, cores, ram, snap);
+    let available = snap.map(|s| s.0);
+    v["workers"] = json!(policy.workers);
+    queue_view(base, policy, v, cores, available)
+}
+
+pub(crate) fn host_view(v: &mut V, cores: usize, ram: Option<u64>, snap: Option<(u64, u64)>) {
     let available = snap.map(|s| s.0);
     let used = ram
         .zip(available)
         .and_then(|(total, free)| total.checked_sub(free));
-    v["workers"] = json!(policy.workers);
     v["used_cores"] = json!(v["cpu_pct"]
         .as_f64()
         .map(|pct| (pct * cores as f64).round() / 100.));
@@ -54,6 +60,12 @@ fn view(base: &Path, policy: &Policy, mut v: V, snap: Option<(u64, u64)>) -> V {
         .map(|(n, total)| (n as f64 * 1000. / total as f64).round() / 10.));
     v["available_mib"] = json!(available);
     v["swapout_mib_total"] = json!(snap.map(|s| s.1));
+    if v["memory"].is_null() && snap.is_some() {
+        v["memory_source"] = json!("vm-swap");
+    }
+}
+
+fn queue_view(base: &Path, policy: &Policy, mut v: V, cores: usize, available: Option<u64>) -> V {
     v["admitting"] = json!(held(&base.with_file_name("dev-limit-admission.lock")));
     v["machine_lock"] = json!(held(&base.with_file_name("dev-limit-shared.lock")));
     if v["machine_lock"] == false {
@@ -61,9 +73,6 @@ fn view(base: &Path, policy: &Policy, mut v: V, snap: Option<(u64, u64)>) -> V {
             &base.with_file_name(crate::commands::MACHINE),
             libc::LOCK_EX
         ));
-    }
-    if v["memory"].is_null() && snap.is_some() {
-        v["memory_source"] = json!("vm-swap");
     }
     for (scope, file) in crate::commands::mobile::SCOPES {
         v["mobile_locks"][scope] = json!(held(&base.with_file_name(file)));
@@ -338,6 +347,9 @@ fn human(v: &V, style: Style, columns: usize) -> String {
     );
     let (admission, machine) = locks(v, style);
     buf += &format!("\n  Locks         admission {admission}{indent}machine {machine}");
+    if v["devices_busy"] == true {
+        buf += &format!("\n  Devices       {}", style.warn("busy"));
+    }
     for (scope, _) in crate::commands::mobile::SCOPES {
         if v["mobile_locks"][scope] == true {
             buf += &format!("\n  Mobile        {scope} {}", style.warn("busy"));
@@ -431,6 +443,16 @@ fn options(flags: &[String], interactive: bool, agent: bool) -> Result<(bool, bo
 }
 
 pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
+    show_from(base, flags, |metrics, snap| {
+        Ok(view(base, policy, metrics, snap))
+    })
+}
+
+pub(crate) fn show_from(
+    base: &Path,
+    flags: &[String],
+    frame: impl Fn(V, Option<(u64, u64)>) -> Result<V>,
+) -> Result<i32> {
     let style = Style::for_stream(&io::stdout());
     let owns_screen = style.terminal && terminal::foreground(libc::STDOUT_FILENO);
     let interactive = owns_screen && terminal::foreground(libc::STDIN_FILENO);
@@ -491,7 +513,7 @@ pub fn show(base: &Path, policy: &Policy, flags: &[String]) -> Result<i32> {
             metrics["swapout_mib_s"] = json!(swap);
             last = Some(reading);
         }
-        let mut v = view(base, policy, metrics, snap);
+        let mut v = frame(metrics, snap)?;
         // Move both reports into the frame without cloning their nested objects.
         v["latest_review"] = review.take();
         v["recent_hour"] = recent.summary.take();

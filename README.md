@@ -34,7 +34,7 @@ No daemon, account or initial configuration required.
 
 ## Install and run
 
-Already on 1.x? Let all running and queued jobs finish, then follow the
+Already on 1.x or 2.x? Let all running and queued jobs finish, then follow the
 [migration guide](docs/upgrading.md) before switching versions.
 
 ```sh
@@ -143,6 +143,13 @@ every 200 ms. Shared pages can count more than once.
 | `devq status --once` | Print one detailed report, including lock waits and the latest daily review when available |
 | `devq status --watch` | Refresh every two seconds, even in a pipe. Add `--json` for one JSON object per line |
 | `devq why -- cargo test` | Preview the scheduling decision without running the command |
+| `devq status --brief --json` | List active and waiting job IDs without command summaries |
+| `devq --lock tcp:8080 -- ./serve-test` | Hold a named lock exclusively |
+| `devq --share dataset -- ./read` | Allow concurrent readers of the same key |
+| `devq --directory out -- ./generate` | Protect an existing output directory |
+| `devq profile switch --pool browser=3` | Replace the quota pool list on an idle, initialized queue |
+| `devq --quota browser=1 -- ./check` | Consume one unit from the configured pool |
+| `devq --budget 1:3:2048 -- ./build` | Request one to three workers and reserve 2048 MiB |
 | `devq --exclusive -- ./reset-simulator.sh` | Request exclusive access to the machine-wide shared resource |
 | `devq --single -- ./quick-check` | Request one worker for a short independent helper |
 | `devq --max-wait 30s -- cargo test` | Allow up to 30 seconds for admission. The test can run longer |
@@ -276,13 +283,11 @@ them before copying the ones you need into the user directory.
 ls "$(brew --prefix lazyman-ian/goku/devq)/share/devq/examples/plugins"
 ```
 
-## Upgrading from 1.x
+## Upgrading to 3.x
 
-**Wait for all 1.x jobs, including queued jobs, to finish before upgrading.**
-Version 2 uses a single resource pool with different slot locks. Update
-wrappers that pass `--light` or `--heavy` and check for an old `workers` cap.
-The [migration guide](docs/upgrading.md) covers configuration, agent
-sandboxes and status consumers.
+**Drain running and waiting jobs before upgrading every entry point.**
+Older releases use independent queues. See the [upgrade guide](docs/upgrading.md)
+for the cutover, sandbox access and monitoring changes.
 
 ## Install without Homebrew
 

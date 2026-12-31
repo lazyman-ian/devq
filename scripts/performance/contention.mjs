@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -20,8 +20,17 @@ export function fixture(binary, cwd, sensor, config) {
     mkdirSync(join(cwd, '.config/devq'), { recursive: true })
     writeFileSync(join(cwd, '.config/devq/config.json'), JSON.stringify(config))
   }
+  const foreground = /^devq (?:[3-9]|[1-9][0-9]+)\./.test(execFileSync(binary,['--version'],options))
+  if (foreground) {
+    // A stock invocation can auto-initialize its real profile. The fixture
+    // refuses even --version without its explicit, absolute test path.
+    const guard = spawnSync(binary, ['--version'], { ...options, env: { HOME: cwd } })
+    assert.equal(guard.status, 64, 'requires an isolated fixture binary')
+    assert.match(guard.stderr, /isolated/)
+    execFileSync(binary, ['profile', 'init'], options)
+  }
   const policy = JSON.parse(execFileSync(binary, ['--show-policy'], options))
-  assert.equal(policy.lock_file, lock, 'requires an isolated fixture lock')
+  assert.equal(policy.lock_file, foreground ? join(cwd,'devq-profile','gate') : lock, 'requires an isolated fixture lock')
   assert.deepEqual(policy.timing_logs, logs, 'requires isolated timing logs')
   assert.equal(policy.sample.cpu_pct, sensor.cpu_pct)
   assert.equal(policy.available_mib, sensor.available_mib)

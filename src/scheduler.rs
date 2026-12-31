@@ -1,7 +1,7 @@
 //! Each job first acquires its resource locks. A short admission lock
 //! serializes the host sample and claim. No capacity is held while waiting.
 mod admission;
-pub(crate) use admission::Forecast;
+pub(crate) use admission::{Capacity, Forecast, Limits, Plan as AdmissionPlan};
 pub(crate) mod contention;
 pub(crate) mod controller;
 mod locks;
@@ -11,11 +11,13 @@ mod waiters;
 
 use crate::{check_cancel, host, monotonic};
 use anyhow::Result;
+pub(crate) use locks::pause;
 #[cfg(test)]
 pub(crate) use locks::try_lock;
-use locks::{admission_gate, flock, pause, slot_paths, ReleaseEvents};
+use locks::{admission_gate, flock, slot_paths, ReleaseEvents};
 pub use locks::{notify_release, Resources};
 use resources::admission_sample;
+pub(crate) use resources::{swap_window, SwapWindow};
 use serde_json::{json, Value as V};
 use std::{fs::File, path::Path};
 
@@ -68,6 +70,10 @@ impl std::fmt::Display for QueueTimeout {
 }
 
 impl Wait {
+    pub(crate) fn timed(self) -> bool {
+        self.deadline.is_some()
+    }
+
     pub fn new(since: f64, limit_ms: Option<u64>) -> Self {
         Self {
             since,
@@ -79,7 +85,7 @@ impl Wait {
         ((monotonic() - self.since) * 1000.).round_ties_even() as u64
     }
 
-    fn check(self) -> Result<()> {
+    pub(crate) fn check(self) -> Result<()> {
         check_cancel()?;
         if self.deadline.is_some_and(|end| monotonic() >= end) {
             return Err(anyhow::Error::msg(QueueTimeout));
@@ -87,7 +93,7 @@ impl Wait {
         Ok(())
     }
 
-    fn bound(self, seconds: f64) -> f64 {
+    pub(crate) fn bound(self, seconds: f64) -> f64 {
         self.deadline
             .map_or(seconds, |end| (end - monotonic()).clamp(0., seconds))
     }

@@ -2,6 +2,8 @@
 
 只要给命令加上 `devq --`，它就能加入队列。需要提醒助手自动重试时，再接入 PreToolUse。钩子只返回判断，命令仍由调用方执行，原有审批继续生效。
 
+从 1.x 或 2.x 切换前，请先阅读[升级指南](upgrading.md)。
+
 ## 让编程助手读取队列
 
 用 `devq status --json` 读取一次快照，或用 `devq status --watch --json` 在每次刷新时读取一行 JSON。

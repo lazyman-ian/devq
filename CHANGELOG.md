@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.0.0
+
+**Breaking change.** Pause submissions and drain every running and waiting 1.x or 2.x
+job before upgrading. Update all wrappers, hooks and terminals together. The old
+queue cannot coordinate with version 3. Check `devq --version` and `devq status --json`
+before resuming. [Upgrade guide](https://github.com/lazyman-ian/devq/blob/v3.0.0/docs/upgrading.md).
+
+- Foreground processes claim locks, quota and a CPU and memory budget in one
+  transaction. Waiting jobs hold no resources. No background service is required.
+- Add shared and exclusive named locks, directory identity, quota pools, fixed
+  budgets and a compact queue snapshot. A host can compile trusted extensions
+  into a separate distribution. The stock command still accepts v1 JSON plugins.
+- Use historical forecasts, live process measurements and additional memory
+  headroom when several new workloads start together. Keep pressure tests
+  exclusive to the pool and enforce Jest limits through package scripts.
+- Status reports use job IDs in the slot field. The brief JSON format lists
+  active and waiting jobs without their command summaries.
+
 ## 2.6.1 — 2026-12-30
 
 - Jobs [waiting for the machine lock with `--max-wait`](https://github.com/lazyman-ian/devq/blob/v2.6.1/docs/scheduling.md#limit-queue-time)

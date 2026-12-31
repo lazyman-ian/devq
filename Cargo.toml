@@ -1,6 +1,6 @@
 [package]
 name = "devq"
-version = "2.6.1"
+version = "3.0.0"
 edition = "2021"
 description = "A shared, adaptive build and test queue for macOS"
 repository = "https://github.com/lazyman-ian/devq"
@@ -31,6 +31,12 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+[profile.cli-test]
+inherits = "release"
+
 [features]
 # Compiled only for deterministic compatibility and lock tests. Never deploy this binary.
 fixtures = []
+# Run the stock CLI suites in their temporary homes on a configured Mac.
+# Never deploy this build. Sensor and lock overrides remain disabled.
+isolated-cli = []

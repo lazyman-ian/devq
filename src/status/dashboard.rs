@@ -227,6 +227,9 @@ fn resources(v: &V, s: Style, width: usize) -> Vec<String> {
     }
     let (admission, machine) = locks(v, s);
     rows.push(format!("Locks  machine {machine}  admission {admission}"));
+    if v["devices_busy"] == true {
+        rows.push(format!("Busy    {}", s.warn("devices")));
+    }
     let mobile: Vec<_> = crate::commands::mobile::SCOPES
         .iter()
         .filter_map(|(scope, _)| (v["mobile_locks"][scope] == true).then_some(*scope))

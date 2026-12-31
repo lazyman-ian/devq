@@ -24,6 +24,7 @@ for (const [failure, expected] of [
     t.after(() => rmSync(root, { recursive: true, force: true }))
     const fake = join(root, 'fake')
     writeFileSync(fake, `#!/bin/sh
+if [ "$1" = --version ]; then echo "devq 2.6.1"; exit 0; fi
 if [ "$1" != --show-policy ]; then
   touch ../started
   exit ${failure === 'exit' ? 7 : 0}
@@ -43,3 +44,16 @@ JSON
     assert.deepEqual(readdirSync(root).sort(), shouldStart ? ['fake', 'started'] : ['fake'])
   })
 }
+
+test('reject stock profiles before running any mutating probe', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'devq-stock-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const fake = join(root, 'stock')
+  writeFileSync(fake, `#!/bin/sh
+if [ "$1" = --version ]; then echo "devq 3.0.0"; exit 0; fi
+touch ../called
+exit 1
+`, { mode: 0o700 })
+  await assert.rejects(contention(fake, root, 1), /isolated fixture binary/)
+  assert.deepEqual(readdirSync(root), ['stock'])
+})
