@@ -342,7 +342,7 @@ impl Plan {
         room: &Capacity,
         turn: &Turn,
     ) -> Result<Grant, Reason> {
-        let held = turn.reserve;
+        let held = turn.reserve.as_ref();
         // Only count waits caused by a peer when the unreserved budget fits.
         let priority_wait = (held.is_some() || turn.lock_conflict)
             && room.free.is_some()

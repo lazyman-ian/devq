@@ -12,14 +12,17 @@ use std::{
 
 const OFFSET: u64 = 1024;
 const MAX: usize = 128;
-const MAX_BYTES: usize = MAX * 256;
+// Include space for a bounded command label on every waiting job.
+const MAX_BYTES: usize = MAX * (256 + 128);
 const TTL: f64 = RECHECK * 3.;
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub(super) struct Entry {
     pub since: f64,
     pub pid: u32,
     pub seen: f64,
+    #[serde(default, rename = "cmd", skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     // Optional in DQW1. Old readers retain their normal stale-entry TTL.
     #[serde(default, rename = "d", skip_serializing_if = "Option::is_none")]
     pub deadline: Option<f64>,
@@ -166,20 +169,20 @@ impl Queue {
                 continue;
             }
             if older.is_none() {
-                older = Some(*e);
+                older = Some(e);
                 let cooldown = 3. * RECHECK * (1. + e.passes.min(3) as f64);
                 if fits || now - e.last_pass.max(e.since) < cooldown {
-                    turn.reserve = Some(*e);
+                    turn.reserve = Some(e.clone());
                 } else {
                     turn.backfill = Some(e.pid);
                 }
             } else if turn.backfill.is_some() && fits {
                 // Earlier runnable peers take the single opportunity first.
-                turn.reserve = older;
+                turn.reserve = older.cloned();
                 turn.backfill = None;
             }
         }
-        if let Some(e) = turn.reserve {
+        if let Some(e) = &turn.reserve {
             if cpu >= e.cpu && mem.is_none_or(|m| m >= e.mib) {
                 turn.peers = turn.peers.saturating_sub(1)
             }
@@ -208,6 +211,7 @@ impl Queue {
             .iter()
             .map(|e| {
                 json!({
+                    "command":e.command.as_deref().filter(|s| crate::commands::summary::valid(s)),
                     "wait_ms":((now-e.since)*1000.).round() as u64,
                     "backfills":e.passes,"reason":e.reason,"required_cores":e.cpu,
                     "room_cores":(!e.cpu_unknown).then_some(e.room),
@@ -284,6 +288,7 @@ mod tests {
     #[test]
     fn first_runnable_peer_gets_the_single_backfill_even_before_two_seconds() {
         let head = Entry {
+            command: None,
             since: 1.,
             seen: 8.,
             deadline: None,
@@ -302,9 +307,9 @@ mod tests {
             since: 7.,
             pid: 32,
             cpu: 1,
-            ..head
+            ..head.clone()
         };
-        let q = Queue(vec![head, peer]);
+        let q = Queue(vec![head.clone(), peer]);
         let turn = q.turn(99, 7.5, 8., 1, Some(4096), Default::default());
         assert_eq!(turn.backfill, None);
         assert_eq!(turn.reserve.unwrap().pid, head.pid);
@@ -313,10 +318,34 @@ mod tests {
     }
 
     #[test]
+    fn a_full_queue_keeps_labels_and_rejects_terminal_controls() -> anyhow::Result<()> {
+        let file = tempfile::tempfile()?;
+        let mut rows: Vec<Entry> = (1..=MAX)
+            .map(|pid| {
+                serde_json::from_value(json!({
+                    "since":1.5,"seen":5.,"pid":pid,"cpu":1,"room":0,"mib":128,
+                    "memory_room":null,"reason":"cpu-wait","cmd":"x".repeat(112)
+                }))
+                .unwrap()
+            })
+            .collect();
+        rows[0].command = Some("\x1b[2J".into());
+        let queue = Queue(rows);
+        assert!(queue.status(5.)["jobs"][0]["command"].is_null());
+        queue.save(&file);
+        let saved = Queue::read(&file, 5.);
+        assert_eq!(saved.0.len(), MAX);
+        assert_eq!(saved.0.last().unwrap().pid as usize, MAX);
+        assert_eq!(saved.status(5.)["jobs"][1]["command"], "x".repeat(112));
+        Ok(())
+    }
+
+    #[test]
     fn bounded_turns_expire_and_keep_the_tick_cache() -> anyhow::Result<()> {
         let file = tempfile::tempfile()?;
         let mut q = Queue::default();
         let mut w = Entry {
+            command: None,
             since: 1.,
             seen: 5.,
             deadline: None,
@@ -332,7 +361,7 @@ mod tests {
             scopes: Default::default(),
         };
         file.write_all_at(&[1; 1024], 0)?;
-        q.refresh(&file, w);
+        q.refresh(&file, w.clone());
         w.pid = 26;
         w.since = 2.;
         q.refresh(&file, w);
@@ -367,7 +396,7 @@ mod tests {
                 .pid,
             25
         );
-        let mut head = q.0[0];
+        let mut head = q.0[0].clone();
         head.seen = 8.;
         head.passes = 0;
         head.last_pass = 0.;

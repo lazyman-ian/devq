@@ -11,15 +11,31 @@ use std::{io, os::unix::fs::FileExt, path::PathBuf};
 
 impl Usage {
     pub fn reserved_cores(&self) -> V {
-        if self.quarters.is_multiple_of(4) {
-            json!(self.quarters / 4)
-        } else {
-            json!(self.quarters as f64 / 4.)
-        }
+        cores(self.quarters)
+    }
+
+    pub fn room_cores(&self, metrics: &V, policy: &V) -> Option<usize> {
+        metrics["cpu_pct"].as_f64()?;
+        Some(Sample::new(metrics, false).cpu_room(&admission::Limits::from_policy(policy), self))
+    }
+}
+
+fn cores(quarters: usize) -> V {
+    if quarters.is_multiple_of(4) {
+        json!(quarters / 4)
+    } else {
+        json!(quarters as f64 / 4.)
     }
 }
 
 fn scan(paths: &[PathBuf]) -> Result<(Usage, Option<usize>)> {
+    scan_slots(paths, |_, _, _, _| {})
+}
+
+fn scan_slots(
+    paths: &[PathBuf],
+    mut visit: impl FnMut(&File, usize, f64, Claim),
+) -> Result<(Usage, Option<usize>)> {
     let mut used = Usage::default();
     let mut free = None;
     for (i, path) in paths.iter().enumerate() {
@@ -48,6 +64,7 @@ fn scan(paths: &[PathBuf]) -> Result<(Usage, Option<usize>)> {
                 used.active += 1;
                 used.quarters = used.quarters.saturating_add(quarters);
                 used.mib = used.mib.saturating_add(ram);
+                visit(&f, i + 1, start, (quarters, ram));
                 continue;
             }
         }
@@ -61,13 +78,33 @@ fn usage(base: &Path, cores: usize) -> Option<Usage> {
     Some(snapshot(base, cores)?.0)
 }
 
-pub fn snapshot(base: &Path, cores: usize) -> Option<(Usage, V)> {
+// Keep display data off the admission path. The timestamp ties the label to
+// this particular claim even when the same slot is reused.
+const LABEL_OFFSET: u64 = 128;
+const LABEL_BYTES: usize = 192;
+
+fn slot_status(file: &File, slot: usize, start: f64, (quarters, mib): Claim) -> V {
+    let mut buf = [0; LABEL_BYTES];
+    let label = file
+        .read_exact_at(&mut buf, LABEL_OFFSET)
+        .ok()
+        .and_then(|_| serde_json::from_slice::<(f64, usize, &str)>(&buf).ok())
+        .filter(|&(stamp, workers, command)| {
+            stamp == start && workers > 0 && crate::commands::summary::valid(command)
+        });
+    json!({"slot":slot,"command":label.map(|l|l.2),"workers":label.map(|l|l.1),
+        "elapsed_ms":((monotonic()-start)*1000.).round() as u64,
+        "reserved_cores":cores(quarters),"reserved_mib":mib})
+}
+
+pub fn snapshot(base: &Path, cores: usize) -> Option<(Usage, V, Vec<V>)> {
     let gate = match read_existing(&base.with_file_name("dev-limit-admission.lock")) {
         Ok(g) => g,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Some((
                 Usage::default(),
                 waiters::Queue::default().status(monotonic()),
+                vec![],
             ))
         }
         Err(_) => return None,
@@ -75,10 +112,12 @@ pub fn snapshot(base: &Path, cores: usize) -> Option<(Usage, V)> {
     if !acquire(&gate, libc::LOCK_SH, false).ok()? {
         return None;
     }
-    Some((
-        scan(&slot_paths(base, cores)).ok()?.0,
-        waiters::status(&gate),
-    ))
+    let mut jobs = Vec::new();
+    let (usage, _) = scan_slots(&slot_paths(base, cores), |file, slot, start, claim| {
+        jobs.push(slot_status(file, slot, start, claim));
+    })
+    .ok()?;
+    Some((usage, waiters::status(&gate), jobs))
 }
 
 enum Attempt {
@@ -260,6 +299,7 @@ fn attempt(
         Err(reason) => {
             let entry = waiters::Entry {
                 pid,
+                command: job.plan["command"].as_str().map(str::to_owned),
                 passes: 0,
                 last_pass: 0.,
                 scopes,
@@ -328,6 +368,15 @@ fn publish(file: &File, (quarters, mib): Claim, start: f64) -> io::Result<()> {
 }
 
 impl Admission {
+    // Best effort while the slot is exclusively held. No new lock or file.
+    pub fn publish_command(&self, argv: &[String]) {
+        let label = crate::commands::summary::running(argv);
+        let mut buf = [b' '; LABEL_BYTES];
+        if serde_json::to_writer(&mut buf[..], &(self.claim.start, self.workers, label)).is_ok() {
+            let _ = self.claim.owner.write_all_at(&buf, LABEL_OFFSET);
+        }
+    }
+
     pub fn cache_exit(&self) {
         if monotonic() - self.claim.start < 1. {
             return;
@@ -571,6 +620,7 @@ mod tests {
         let paths = slot_paths(&base, 3);
         let start = monotonic() - 10.;
         let mut job = claimed_job(&base, start)?;
+        job.publish_command(&["cargo".into(), "test".into()]);
         assert_eq!(job.protect_phase(2., (1, 128)), (1, 128));
         assert_eq!(job.protect_phase(3., (1, 128)), (12, 128));
         assert_eq!(job.protect_phase(6., (20, 128)), (20, 128));
@@ -586,6 +636,10 @@ mod tests {
         assert_eq!(job.original(), (12, 4096));
         assert_eq!(usage(&base, 3).unwrap().mib, 128);
         assert_eq!(usage(&base, 3).unwrap().reserved_cores(), json!(0.25));
+        let jobs = snapshot(&base, 3).unwrap().2;
+        assert_eq!(jobs[0]["command"], "cargo test");
+        assert_eq!(jobs[0]["workers"], 3);
+        assert_eq!(jobs[0]["reserved_cores"], 0.25);
         let mut old = [0; 64];
         job.claim.owner.read_exact_at(&mut old, 0)?;
         assert_eq!(
@@ -597,6 +651,9 @@ mod tests {
         serde_json::to_writer(&mut reused[..], &(1, 128, start + 1.))?;
         job.claim.owner.write_all_at(&reused, 0)?;
         assert_eq!(usage(&base, 3).unwrap().reserved_cores(), json!(1));
+        let jobs = snapshot(&base, 3).unwrap().2;
+        assert!(jobs[0]["command"].is_null() && jobs[0]["workers"].is_null());
+        assert_eq!(jobs[0]["reserved_mib"], 128);
         assert_eq!(scan(&paths)?.1, Some(2));
         job.update((16, 1024))?;
         assert_eq!(usage(&base, 3).unwrap().quarters, 16);
