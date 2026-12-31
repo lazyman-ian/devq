@@ -47,6 +47,14 @@ try {
   assert.equal(why.budget,null);
   assert.equal(why.locks['device:a'],'exclusive');
   assert.equal(status().revision,0);
+  // The owner lacks execute permission despite the world execute bit.
+  if (process.getuid() !== 0) {
+    const denied = path.join(root,'true');
+    fs.writeFileSync(denied,'#!/bin/sh\nexit 37\n',{mode:0o601});
+    fs.chmodSync(denied,0o601);
+    const found = spawnSync(bin,[...lock('path-check'),'--','true'],{...opts,env:{...env,PATH:root+':/usr/bin'}});
+    assert.equal(found.status,0,found.stderr.toString());
+  }
   const copy = path.join(root,'other-build');
   fs.copyFileSync(bin,copy);
   run(['why',...command],64,copy);
@@ -138,8 +146,14 @@ try {
   const memory=start(['--budget','1:1:2048',...holder]);
   await until(()=>status().active[0]?.child);
   run(['--budget','1:1:2048','--max-wait','60ms',...command],124);
+  // Limited backfill applies when headroom would fit without active reservations.
+  const large=start(['--budget','1:1:2048',...command]);
+  await until(()=>status().waiting.length===1);
+  for(let i=0;i<3;i++)run(['--budget','1:1:128','--max-wait','500ms',...command]);
+  run(['--budget','1:1:128','--max-wait','100ms',...command],124);
   memory.proc.stdin.end();
   await memory.done;
+  assert.equal((await large.done)[0],0);
   fs.writeFileSync(host,JSON.stringify({...normal,memory:null}));
   assert.equal(run(['--budget','1:3:512','--','/usr/bin/printenv','DEVQ_WORKERS']),'1');
   run(['--budget','2:3:512',...command],64);

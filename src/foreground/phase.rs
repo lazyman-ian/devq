@@ -124,8 +124,13 @@ pub(super) fn wait(
                 txn.publish(narrow || next.0 < published.0 || next.1 < published.1)
             })();
             if let Err(err) = result {
+                if !phase.samples.partial {
+                    eprintln!("devq: cannot publish phase: {err}");
+                }
                 phase.samples.partial = true;
-                eprintln!("devq: cannot publish phase: {err}");
+                if !complete {
+                    break;
+                }
                 continue;
             }
             refreshed = ms;

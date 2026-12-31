@@ -6,7 +6,7 @@
 
 ## 更新命令
 
-`devq` 与 `dev-limit` 都将 `init` 和 `doctor` 作为内置命令。要运行同名外部程序，请写 `dev-limit -- init` 或 `dev-limit -- doctor`。
+用 `devq init` 和 `devq doctor` 管理集成。`dev-limit` 要求提供命令，遇到这两个名称时会运行同名外部程序。使用 `devq` 启动同名外部程序时请写 `devq -- init` 或 `devq -- doctor`。
 
 - 默认使用 `devq -- command`，移除旧的 `--light` 和 `--heavy`。
 - 限制单个工作进程时使用 `devq --single -- command`。

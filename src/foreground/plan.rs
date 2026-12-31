@@ -37,11 +37,24 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub(super) fn covers_quotas(&self, child: &Self) -> bool {
-        child
-            .quotas
-            .iter()
-            .all(|(name, need)| self.quotas.get(name).is_some_and(|held| held >= need))
+    pub(super) fn covers(&self, child: &Self, workers: u32, need: u64) -> bool {
+        workers > 0
+            && child.budget.as_ref().is_none_or(|b| {
+                workers >= b.min
+                    && self
+                        .budget
+                        .as_ref()
+                        .is_some_and(|held| held.mib >= b.mib.max(need))
+            })
+            && (!child.pressure || self.pressure)
+            && child
+                .locks
+                .iter()
+                .all(|(k, m)| self.locks.get(k).is_some_and(|held| held >= m))
+            && child
+                .quotas
+                .iter()
+                .all(|(name, need)| self.quotas.get(name).is_some_and(|held| held >= need))
     }
     pub(super) fn conflict(&self, other: &Self) -> bool {
         if (self.pressure || other.pressure) && self.budget.is_some() && other.budget.is_some() {

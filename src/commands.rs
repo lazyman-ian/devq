@@ -717,11 +717,22 @@ fn private_ports() -> &'static Regex {
 }
 
 pub(crate) fn executable_file(path: &Path) -> bool {
+    path.is_file() && executable_access(path)
+}
+
+pub(crate) fn executable_access(path: &Path) -> bool {
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
     // SAFETY: c_path stays live for the whole call and includes a NUL terminator.
-    path.is_file() && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+    unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::X_OK,
+            libc::AT_EACCESS,
+        ) == 0
+    }
 }
 
 pub(crate) fn git_operation(args: &[String]) -> Option<usize> {

@@ -374,6 +374,20 @@ mod tests {
     }
 
     #[test]
+    fn nested_budget_must_fit_the_grant_and_inherited_worker_cap() {
+        let request = |min, mib| {
+            let mut req = Requirements::default();
+            req.budget(min, 8, mib).unwrap();
+            req.finish(&BTreeMap::new()).unwrap()
+        };
+        let parent = request(1, 512);
+        assert!(parent.covers(&request(2, 512), 2, 512));
+        assert!(!parent.covers(&request(3, 256), 2, 256));
+        assert!(!parent.covers(&request(1, 513), 2, 0));
+        assert!(!parent.covers(&request(1, 128), 2, 1024));
+    }
+
+    #[test]
     fn nested_extensions_cannot_borrow_another_jobs_quota() {
         let pools = BTreeMap::from([("browser".into(), 3), ("test".into(), 1)]);
         let request = |pool: &str, n| {
@@ -382,8 +396,8 @@ mod tests {
             req.finish(&pools).unwrap()
         };
         let parent = request("browser", 2);
-        assert!(parent.covers_quotas(&request("browser", 1)));
-        assert!(!parent.covers_quotas(&request("browser", 3)));
-        assert!(!parent.covers_quotas(&request("test", 1)));
+        assert!(parent.covers(&request("browser", 1), 1, 0));
+        assert!(!parent.covers(&request("browser", 3), 1, 0));
+        assert!(!parent.covers(&request("test", 1), 1, 0));
     }
 }

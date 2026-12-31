@@ -41,7 +41,7 @@ test('clean install and legacy entry', t => {
   assert.match(call([]), /pool/)
   assert.ok(JSON.parse(call(['status', '--json'])).pool)
   assert.ok(JSON.parse(call(['--status', '--json'], { program: legacy })).pool)
-  assert.match(call([], {program:legacy}), /pool/)
+  call([], { program: legacy, code: 64 })
   for (const flags of [['--json', '--json'], ['--watch', '--watch'], ['--once', '--once'], ['--once', '--watch']]) {
     call(['status', ...flags], { code: 64 })
   }
@@ -210,15 +210,13 @@ test('init refuses malformed settings without overwriting them', t => {
   assert.equal(readFileSync(settings, 'utf8'), '{"hooks":')
 })
 
-test('management commands require an explicit separator to start a namesake', t => {
+test('dev-limit cannot turn a child command into a configuration change', t => {
   const { home, call, legacy } = cli(t)
   const env = { DEV_LIMIT_ACTIVE: '1', PATH: home }
   for (const name of ['init', 'doctor']) {
     writeFileSync(join(home, name), '#!/bin/sh\necho "$1"\nexit 37\n', { mode: 0o700 })
     assert.equal(call(['--', name, '--codex'], { env, code: 37 }), '--codex\n')
-    assert.equal(call(['--',name, '--claude'], { env, program: legacy, code: 37 }), '--claude\n')
-    const args=name==='init'?['init','--dry-run','--json']:['doctor','--json']
-    assert.ok(JSON.parse(call(args,{env,program:legacy,code:1})).errors)
+    assert.equal(call([name, '--claude'], { env, program: legacy, code: 37 }), '--claude\n')
   }
 })
 

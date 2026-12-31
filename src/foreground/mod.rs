@@ -29,7 +29,7 @@ fn target(name: &str) -> Option<(PathBuf, u64, u64)> {
     let name = argv::encode(name);
     let identify = |path: PathBuf| {
         let m = path.metadata().ok()?;
-        (m.is_file() && m.mode() & 0o111 != 0).then_some((path, m.dev(), m.ino()))
+        (m.is_file() && commands::executable_access(&path)).then_some((path, m.dev(), m.ino()))
     };
     if Path::new(&name).components().count() > 1 {
         return identify(name.into_owned().into());
@@ -252,27 +252,16 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
             .find(|e| Some(e.id) == ticket && e.owner.ancestor())
             .context("invalid nested foreground owner")?;
         // A child may consume its parent's grant but cannot wait for upgrades.
-        let covered = plan
-            .locks
-            .iter()
-            .all(|(k, m)| row.plan.locks.get(k).is_some_and(|held| held >= m));
-        ensure!(
-            !opts.resources
-                && covered
-                && row.workers > 0
-                && (!plan.pressure || row.plan.pressure)
-                && row.plan.covers_quotas(plan),
-            "nested task requires resources outside the parent grant"
-        );
-        let inherited = env::var("DEV_LIMIT_WORKERS")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(row.workers);
         let limit = row
             .workers
-            .min(inherited)
-            .min(plan.budget.as_ref().map_or(u32::MAX, |b| b.max));
+            .min(estimate.as_ref().map_or(u32::MAX, |e| e.ceiling));
+        ensure!(
+            !opts.resources
+                && row
+                    .plan
+                    .covers(plan, limit, estimate.as_ref().map_or(0, |e| e.need)),
+            "nested task requires resources outside the parent grant"
+        );
         let mut vars = env_map();
         let command = prepared.prepare(opts.args, limit, &mut vars);
         return Ok(child::exec(&command, &vars));
@@ -413,7 +402,18 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
 
 pub(crate) fn dispatch(extensions: &[&dyn Plugin]) -> Result<i32> {
     let root = state::directory()?;
-    let args: Vec<_> = env::args_os().skip(1).map(argv::decode).collect();
+    let mut argv = env::args_os();
+    let wrapper = argv
+        .next()
+        .is_some_and(|name| Path::new(&name).ends_with("dev-limit"));
+    let mut args: Vec<_> = argv.map(argv::decode).collect();
+    if wrapper {
+        ensure!(!args.is_empty(), "dev-limit requires a command");
+        // A command wrapper must never turn a child name into a configuration write.
+        if matches!(args[0].as_str(), "init" | "doctor") {
+            args.insert(0, "--".into());
+        }
+    }
     if args == ["--version"] || args == ["-V"] {
         println!("devq {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
