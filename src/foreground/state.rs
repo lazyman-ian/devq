@@ -72,12 +72,42 @@ impl Owner {
             p.pbi_ppid,
         ))
     }
+
+    // A PID born after the child's handoff cannot be the original child.
+    // Use Darwin absolute ticks on both sides so wall clock adjustments
+    // cannot turn a live child into a stale reservation.
+    fn launch_gone(pid: i32, written_at: u64) -> bool {
+        if pid <= 0 || written_at == 0 {
+            return false;
+        }
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+        // SAFETY: the buffer matches the requested kernel layout.
+        if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, usage.as_mut_ptr().cast()) }
+            == 0
+        {
+            // SAFETY: the kernel filled the buffer on success.
+            unsafe { usage.assume_init() }.ri_proc_start_abstime > written_at
+        } else {
+            Self::read(pid as u32).is_err_and(|err| err.raw_os_error() == Some(libc::ESRCH))
+        }
+    }
+
     pub fn gone(self) -> bool {
         match Self::read(self.pid) {
             Ok(now) => now != self,
             Err(e) => e.raw_os_error() == Some(libc::ESRCH),
         }
     }
+}
+
+#[test]
+fn handoff_clock_and_kernel_start_time_share_units() {
+    let pid = std::process::id() as i32;
+    // SAFETY: this reads the same Darwin clock used in the child.
+    #[allow(deprecated)]
+    let now = unsafe { libc::mach_absolute_time() };
+    assert!(!Owner::launch_gone(pid, now));
+    assert!(Owner::launch_gone(pid, 1));
 }
 
 #[derive(Serialize, Deserialize)]
@@ -406,7 +436,13 @@ impl<'a> Store<'a> {
         // async-signal-safe operations are permitted between fork and exec.
         unsafe {
             command.pre_exec(move || {
-                let bytes = libc::getpid().to_ne_bytes();
+                // The libc binding is deprecated in favor of the mach2 crate.
+                // Read Darwin's raw clock directly without allocating after fork.
+                #[allow(deprecated)]
+                let written_at = libc::mach_absolute_time();
+                let mut bytes = [0u8; 12];
+                bytes[..4].copy_from_slice(&libc::getpid().to_ne_bytes());
+                bytes[4..].copy_from_slice(&written_at.to_ne_bytes());
                 if libc::write(fd, bytes.as_ptr().cast(), bytes.len()) != bytes.len() as isize
                     || libc::getppid() != parent
                 {
@@ -434,15 +470,13 @@ impl<'a> Store<'a> {
             Ok(file) => file,
             Err(err) => return err.kind() == io::ErrorKind::NotFound,
         };
-        let mut buf = [0; 5];
-        match file.take(5).read(&mut buf) {
+        let mut buf = [0; 13];
+        match file.take(13).read(&mut buf) {
             Ok(0) => true,
-            Ok(4) => {
-                let pid = i32::from_ne_bytes(buf[..4].try_into().unwrap());
-                pid > 0
-                    && Owner::read(pid as u32)
-                        .is_err_and(|err| err.raw_os_error() == Some(libc::ESRCH))
-            }
+            Ok(12) => Owner::launch_gone(
+                i32::from_ne_bytes(buf[..4].try_into().unwrap()),
+                u64::from_ne_bytes(buf[4..12].try_into().unwrap()),
+            ),
             _ => false,
         }
     }

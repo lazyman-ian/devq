@@ -19,9 +19,25 @@ pub(super) struct Phase {
     stable: usize,
     last: u64,
     previous: f64,
-    pub target: Claim,
+    target: Claim,
+    held: Claim,
 }
 impl Phase {
+    fn account(&mut self, elapsed: f64, published: Claim) {
+        self.samples
+            .account(elapsed, self.held, published, self.target);
+        self.held = published;
+    }
+
+    pub fn close(&mut self, elapsed: f64, prior_peak: u64, cumulative_peak: u64) -> u64 {
+        self.account(elapsed, self.held);
+        // RUSAGE_CHILDREN retains the largest peak across earlier probes.
+        if cumulative_peak > prior_peak {
+            self.samples.peak.max(cumulative_peak)
+        } else {
+            self.samples.peak
+        }
+    }
     fn observe(&mut self, elapsed: f64, read: Reading, claim: Claim) -> bool {
         let mib = read.rss.div_ceil(1 << 20);
         let dt = elapsed - self.previous;
@@ -60,6 +76,9 @@ pub(super) fn wait(
     phase: &mut Phase,
     phases: &[(u64, u64, usize)],
 ) -> io::Result<ExitStatus> {
+    let claim = (permit.cores as usize * 4, permit.mib);
+    phase.held = claim;
+    phase.target = claim;
     let Some(b) = &plan.budget else {
         return child.wait();
     };
@@ -67,7 +86,6 @@ pub(super) fn wait(
         return child.wait();
     }
     let mut refreshed = 0;
-    let claim = (permit.cores as usize * 4, permit.mib);
     let mut tree = ProcessTree::default();
     let start = Instant::now();
     let mut published = (permit.cores, permit.mib);
@@ -99,9 +117,6 @@ pub(super) fn wait(
             (published.0.max(permit.cores), published.1.max(permit.mib))
         };
         let quarters = |(cpu, mib): (u32, u64)| (cpu as usize * 4, mib);
-        phase
-            .samples
-            .account(elapsed, quarters(published), quarters(next), phase.target);
         let reduced = next.0 < permit.cores || next.1 < permit.mib;
         if next != published || narrow || (reduced && ms.saturating_sub(refreshed) >= 4000) {
             let result = (|| -> anyhow::Result<()> {
@@ -128,6 +143,7 @@ pub(super) fn wait(
                     eprintln!("devq: cannot publish phase: {err}");
                 }
                 phase.samples.partial = true;
+                phase.account(elapsed, quarters(published));
                 if !complete {
                     break;
                 }
@@ -139,12 +155,30 @@ pub(super) fn wait(
                 download = false;
             }
         }
+        phase.account(elapsed, quarters(published));
         if !complete {
             break;
         }
     }
     child.wait()
 }
+#[test]
+fn final_interval_uses_the_published_minimum_and_excludes_prior_children() {
+    let mut phase = Phase {
+        held: (8, 512),
+        target: (1, 64),
+        ..Phase::default()
+    };
+    phase.account(1.0, (4, 256));
+    phase.samples.peak = 96;
+    assert_eq!(phase.close(4.0, 800, 800), 96);
+    let mut row = serde_json::json!({});
+    phase.samples.finish(&mut row, 0.0, 4.0);
+    assert_eq!(row["claim_stats"]["mean_cores"], 1.25);
+    assert_eq!(row["claim_stats"]["mean_mib"], 320.0);
+    assert_eq!(Phase::default().close(0.1, 50, 80), 80);
+}
+
 #[test]
 fn stable_phase_requires_both_low_growth_and_headroom() {
     let check = |time, cpu, rss| {

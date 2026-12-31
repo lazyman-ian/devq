@@ -337,15 +337,19 @@ try {
       plan:why,workers:0,child:null,bypass:0,reason:'running'});
     const receipt=path.join(root,'devq-profile','launch-'+id);
     if(pid!==null){
-      const bytes=Buffer.alloc(4);
+      const bytes=Buffer.alloc(12);
       bytes.writeInt32LE(pid);
+      bytes.writeBigUInt64LE(0xffff_ffff_ffff_ffffn,4);
       fs.writeFileSync(receipt,bytes,{mode:0o600});
     }
     fs.writeFileSync(ledger,JSON.stringify(state));
     if(pid===process.pid){
       run([...lock('device:a'),'--max-wait','60ms',...command],124);
       run(['profile','resolve',String(id),'--confirmed-stopped'],64);
-      fs.writeFileSync(receipt,Buffer.alloc(0));
+      // Reuse the live PID but place the handoff before this process was born.
+      const earlier=fs.readFileSync(receipt);
+      earlier.writeBigUInt64LE(1n,4);
+      fs.writeFileSync(receipt,earlier);
     }
     run([...lock('device:a'),'--max-wait','500ms',...command]);
     assert(!fs.existsSync(receipt));

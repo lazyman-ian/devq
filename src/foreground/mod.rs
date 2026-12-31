@@ -352,18 +352,11 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
         );
         child::untrack();
         let status = exit.context("child exit not confirmed, retaining resources")?;
-        let grant = (permit.cores as usize * 4, permit.mib);
         permit.finish(&store)?;
         if plan.budget.is_some() {
             let after = crate::platform::child_usage();
             let elapsed = (monotonic() - began).max(0.001);
-            let held = if usage.samples.count > 0 {
-                usage.target
-            } else {
-                grant
-            };
-            usage.samples.account(elapsed, held, held, held);
-            let peak = usage.samples.peak.max(after.peak_mib);
+            let peak = usage.close(elapsed, before.peak_mib, after.peak_mib);
             if peak > 0 {
                 timing.row["peak_mib"] = serde_json::json!(peak);
             }
