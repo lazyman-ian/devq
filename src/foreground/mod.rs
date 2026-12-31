@@ -354,10 +354,17 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
         );
         child::untrack();
         let status = exit.context("child exit not confirmed, retaining resources")?;
+        // Releasing a permit may wait on another writer. Keep that delay
+        // out of child runtime and utilization forecasts.
+        let measurement = plan.budget.as_ref().map(|_| {
+            timing.end = Some(wait.elapsed_ms());
+            (
+                (monotonic() - began).max(0.001),
+                crate::platform::child_usage(),
+            )
+        });
         permit.finish(&store)?;
-        if plan.budget.is_some() {
-            let after = crate::platform::child_usage();
-            let elapsed = (monotonic() - began).max(0.001);
+        if let Some((elapsed, after)) = measurement {
             let peak = usage.close(elapsed, before.peak_mib, after.peak_mib);
             if peak > 0 {
                 timing.row["peak_mib"] = serde_json::json!(peak);

@@ -182,7 +182,8 @@ fn evaluate(
         });
         let needs_capacity = matches!(earlier.reason(), "quota" | "reserved" | "pressure");
         if (earlier.plan.conflict(plan)
-            && ((!needs_capacity && !occupied(&earlier.plan)) || blocks_same))
+            && ((!needs_capacity && (earlier.bypass >= 3 || !occupied(&earlier.plan)))
+                || blocks_same))
             || (earlier.bypass >= 3
                 && competes_for_capacity(earlier, plan)
                 && !occupied(&earlier.plan))
@@ -484,7 +485,10 @@ pub(super) fn acquire(
                     }
                 }
                 for earlier in s.waiting.iter_mut().take_while(|e| e.id < id) {
-                    if competes_for_capacity(earlier, plan) {
+                    // Alternating A and B arrivals must eventually let A+B drain.
+                    if competes_for_capacity(earlier, plan)
+                        || (earlier.reason() == "lock" && earlier.plan.conflict(plan))
+                    {
                         earlier.bypass = earlier.bypass.saturating_add(1);
                     }
                 }

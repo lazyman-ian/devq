@@ -13,6 +13,7 @@ use std::path::Path;
 pub(super) struct Timing {
     pub row: Value,
     pub start: Option<u64>,
+    pub end: Option<u64>,
     recorder: Recorder,
     held: Vec<Interval>,
 }
@@ -64,6 +65,7 @@ impl Timing {
         Self {
             row,
             start: None,
+            end: None,
             recorder: Recorder::default(),
             held: Vec::new(),
         }
@@ -118,7 +120,7 @@ impl Timing {
     ) {
         self.held.clear();
         self.recorder.finish(&mut self.row);
-        let total = wait.elapsed_ms();
+        let total = self.end.unwrap_or_else(|| wait.elapsed_ms());
         let row = &mut self.row;
         row["wait_ms"] = json!(self.start.unwrap_or(total));
         row["run_ms"] = json!(self.start.map(|n| total.saturating_sub(n)));

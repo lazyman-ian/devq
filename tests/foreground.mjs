@@ -78,6 +78,10 @@ try {
   const b=start([...lock('out'),...lock('device:a'),'--quota','browser=2',...holder]);
   await until(()=>status().waiting.length===1);
   run([...lock('out'),'--quota','browser=2',...command]);
+  // A waiter needing both locks permits bounded use of its free lock.
+  for(let i=0;i<2;i++)run([...lock('out'),'--max-wait','500ms',...command]);
+  run([...lock('out'),'--max-wait','60ms',...command],124);
+  run([...lock('unrelated'),...command]);
   run([...lock('device:a'),'--max-wait','40ms',...command],124);
   run(['--quota','browser=3',...command],64);
   fs.writeFileSync(host,JSON.stringify({cores:8,ram_mib:8192,cpu_pct:5,memory:'normal',thermal:'nominal',available_mib:4096,swapouts:0}));
@@ -88,6 +92,13 @@ try {
   run(['--quota','browser=1','--max-wait','50ms',...command],124);
   b.proc.stdin.end();
   assert.equal((await b.done)[0],0);
+  // --exclusive takes the machine lock, not the whole CPU/memory pool.
+  const machine = start(['--exclusive','--budget','1:1:128',...holder]);
+  await until(()=>status().active[0]?.child);
+  run(['--budget','1:1:512','--max-wait','700ms',...command]);
+  run(['--budget','1:1:512','--share','machine','--max-wait','60ms',...command],124);
+  machine.proc.stdin.end();
+  assert.equal((await machine.done)[0],0);
   const reader = start(['--share','device:a',...holder]);
   await until(()=>status().active.length===1);
   run(['--share','device:a',...command]);

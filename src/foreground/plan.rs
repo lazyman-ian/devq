@@ -159,6 +159,8 @@ impl Requirements {
         Ok(())
     }
     pub(super) fn finish(mut self, pools: &BTreeMap<String, u32>) -> Result<Plan> {
+        // --exclusive serializes lock and quota users. A CPU/memory-only
+        // job intentionally stays independent of the machine lock.
         if !self.plan.locks.is_empty() || !self.purposes.is_empty() {
             self.lock("machine", Access::Shared)?;
         }
