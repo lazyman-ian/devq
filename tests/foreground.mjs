@@ -315,6 +315,52 @@ try {
   fs.writeFileSync(pnpm,'#!/bin/sh\nprintenv NODE_OPTIONS\nprintenv JEST_MAX_WORKERS\n',{mode:0o700});
   const preload=run(['--single','--',pnpm,'run','test','--maxWorkers=9']);
   assert.match(preload,/dev_limit_jest\.cjs.*\n1$/);
+  // Run after the cold-start cases because this records a cat sample.
+  // JSON and CLI requests compete for the same resources. An interrupted
+  // waiter must never inherit the owner's locks or quota.
+  const plugins = path.join(root,'.config/devq/plugins.d');
+  fs.mkdirSync(plugins,{recursive:true});
+  const suite = path.join(plugins,'suite.json');
+  const quota = (purpose,count=1) => ({pool:'browser',purpose,count});
+  const register = rules => fs.writeFileSync(suite,JSON.stringify({version:4,name:'suite',rules:rules.map(({command,...require})=>({when:{command},require}))}));
+  register([{command:'cat',quotas:[quota('test'),quota('test'),quota('setup')],
+    locks:[{key:'tcp:080',access:'exclusive'}],budget:{min:1,max:2,mib:512}}]);
+  const planned = JSON.parse(run(['why','--json','--rules',...holder])).plan;
+  assert.deepEqual(planned.quotas,{browser:2});
+  assert.equal(planned.locks['tcp:80'],'exclusive');
+  const pluginOwner = start(holder);
+  await until(()=>status().active[0]?.child);
+  run([...lock('tcp:80'),'--max-wait','60ms',...command],124);
+  run(['--quota','browser=1','--max-wait','60ms',...command],124);
+  run([...lock('unrelated'),...command]);
+  const pluginWaiter = start(holder);
+  await until(()=>status().waiting.length===1);
+  pluginWaiter.proc.kill('SIGTERM');
+  assert.equal((await pluginWaiter.done)[0],143);
+  assert.equal(status().waiting.length,0);
+  run(['--share','tcp:80','--max-wait','60ms',...command],124);
+  pluginOwner.proc.stdin.end();
+  assert.equal((await pluginOwner.done)[0],0);
+  run(['--quota','browser=2',...lock('tcp:80'),...command]);
+  register([{command:'cat',quotas:[quota('build',3)]}]);
+  run(['why','--json',...holder],64);
+  register([{command:'cat',quotas:[{pool:'missing',purpose:'a',count:1}]}]);
+  run(['why','--json',...holder],64);
+  // Automatic admission cannot grant the whole pool on this host, or
+  // parallelize a job that needs more than half the usable memory.
+  fs.writeFileSync(host,JSON.stringify({...normal,cores:4,cpu_pct:0,ram_mib:16384,available_mib:16384}));
+  fs.writeFileSync(config,'{"workers":4}');
+  const workers = ['--max-wait','500ms','--','/usr/bin/printenv','DEVQ_WORKERS'];
+  for (const [min,mib] of [[3,128],[2,9000]]) {
+    register([{command:'printenv',budget:{min,max:min,mib}}]);
+    run(workers,64);
+    assert.equal(status().waiting.length,0);
+    assert.equal(run(['--budget',`${min}:${min}:${mib}`,...workers]),String(min));
+  }
+  register([{command:'printenv',budget:{min:2,max:2,mib:128}}]);
+  assert.equal(run(workers),'2');
+  fs.unlinkSync(config);
+  fs.unlinkSync(suite);
   fs.writeFileSync(host,JSON.stringify(busy));
   const live=start(['--lock','cancelled',...holder]);
   await until(()=>status().active[0]?.child);

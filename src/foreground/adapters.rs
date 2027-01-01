@@ -203,6 +203,13 @@ impl Options<'_> {
         if let Some(max) = effects.max_workers {
             req.budget(1, max as u32, 1)?;
         }
+        // An additional lock or quota cannot turn an automatically budgeted
+        // command into a resource-only invocation.
+        let default_budget =
+            req.plan.locks.is_empty() && req.purposes.is_empty() && req.plan.budget.is_none();
+        for request in &effects.requests {
+            request.apply(&mut req)?;
+        }
         // Decide before adding default device requirements. Bypassing those
         // is safe only if the caller and every plugin left the request empty.
         let direct_debug = kind == commands::mobile::DEBUG
@@ -274,13 +281,12 @@ impl Options<'_> {
             == Some("jest");
         req.plan.pressure =
             commands::scripts::inspect(&cwd, args) == Some(commands::scripts::Work::Pressure);
-        let empty = req.plan.locks.is_empty() && req.purposes.is_empty();
         if kind != "other"
             || req.plan.pressure
             || self.mode == Some("--exclusive")
             || builtin.shared_service_match
             || !builtin.locks.names.is_empty()
-            || (empty && req.plan.budget.is_none())
+            || default_budget
         {
             req.budget(1, u32::MAX, 128)?;
         }

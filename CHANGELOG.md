@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.1.0
+
+- **Breaking change.** JSON plugins require `"version": 4`, including disabled
+  files. Put conditions under `when` and effects under `require`. Reuse effects
+  with file-local `templates`. Migrate a copy of the directory and run
+  `devq plugins check ./draft --json` with the new binary before switching.
+  The plugin list reports each file's format version.
+- Discover registered conditions and effects with `devq plugins capabilities`.
+  Rules can match an argument before `--` and request named
+  locks, quotas and budgets together. Compiled plugins can register more fields.
+- Custom distributions can supply a separate policy snapshot through
+  `Plugin::documents()` and pin its revision in the queue profile. Updating
+  rules and templates in that snapshot does not require a new executable.
+
 ## 3.0.0
 
 **Breaking change.** Pause submissions and drain every running and waiting 1.x or 2.x

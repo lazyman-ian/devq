@@ -181,7 +181,7 @@ export function queue(t, { config = { workers: 3 }, stubPath = false, foreground
     touch(join(dir, '.git'))
     if (ownPorts) {
       writeJson(join(dirname(policy), 'plugins.d/ports.json'), {
-        version: 1, name: 'ports', rules: [{ marker: '.devq/isolated-ports', isolated_ports: true }],
+        version: 4, name: 'ports', rules: [{ when: {marker: '.devq/isolated-ports'}, require: {isolated_ports: true} }],
       })
       mkdirSync(join(dir, '.devq'))
       touch(join(dir, '.devq/isolated-ports'))

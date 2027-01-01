@@ -1,8 +1,9 @@
 //! User-installed declarative scheduling rules. A repository can supply a
 //! marker file, but never supplies executable code or a plugin definition.
 use anyhow::{ensure, Result};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::{json, Value};
+use std::rc::Rc;
 use std::{
     cell::LazyCell,
     collections::HashSet,
@@ -12,11 +13,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const VERSION: u32 = 4;
 const MAX_BYTES: u64 = 64 * 1024;
 
 #[cfg(any(test, feature = "fixtures"))]
 pub(crate) mod proposal;
 
+mod capabilities;
+pub(crate) use capabilities::Catalog;
+pub use capabilities::{Capability, Effect, Lock, Matcher, Quota, Request};
 mod loader;
 pub(crate) use loader::compiled;
 pub use loader::{check, load};
@@ -77,16 +82,26 @@ pub struct Effects {
     pub hook: bool,
     pub isolated_ports: bool,
     pub port_markers: Vec<String>,
+    pub(crate) requests: Vec<Request>,
     /// Present only for an explicit rule explanation, never in timing records.
     pub sources: Option<Vec<Value>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Plugin {
+struct Document<'a> {
     version: u32,
     name: String,
     #[serde(default = "enabled")]
+    enabled: bool,
+    #[serde(default, borrow)]
+    templates: capabilities::Fields<'a>,
+    #[serde(borrow)]
+    rules: Vec<capabilities::Row<'a>>,
+}
+
+struct Plugin {
+    name: String,
     enabled: bool,
     rules: Vec<Rule>,
 }
@@ -95,43 +110,33 @@ fn enabled() -> bool {
     true
 }
 
-// Missing fields are optional. An explicit null is a malformed value, not
-// permission to silently drop a selection condition and match more commands.
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(de).map(Some)
+struct Rule {
+    command: Option<String>,
+    args_prefix: Vec<String>,
+    marker: Option<String>,
+    conditions: Vec<Matcher>,
+    require: Rc<Constraints>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Rule {
-    #[serde(default, deserialize_with = "present")]
-    command: Option<String>,
-    #[serde(default)]
-    args_prefix: Vec<String>,
-    #[serde(default, deserialize_with = "present")]
-    marker: Option<String>,
-    #[serde(default, deserialize_with = "present")]
+#[derive(Default)]
+struct Constraints {
+    template: Option<String>,
+    fields: Vec<&'static str>,
     max_workers: Option<usize>,
-    #[serde(default)]
     worker_env: Vec<String>,
-    #[serde(default)]
     hook: bool,
-    #[serde(default)]
     isolated_ports: bool,
+    requests: Vec<Request>,
 }
 
 impl Rule {
     fn validate(&self) -> Result<()> {
         ensure!(
-            self.command.is_some() || self.marker.is_some() || !self.args_prefix.is_empty(),
-            "a command, args_prefix or marker is required"
-        );
-        ensure!(
-            self.max_workers.is_some()
-                || !self.worker_env.is_empty()
-                || self.hook
-                || self.isolated_ports,
-            "rule has no scheduling effect"
+            self.command.is_some()
+                || self.marker.is_some()
+                || !self.args_prefix.is_empty()
+                || !self.conditions.is_empty(),
+            "a rule condition is required"
         );
         if let Some(cmd) = &self.command {
             ensure!(
@@ -151,7 +156,7 @@ impl Rule {
                 "marker must be a relative file below the worktree root"
             );
         }
-        if self.hook {
+        if self.require.hook {
             ensure!(
                 self.command
                     .as_deref()
@@ -160,24 +165,9 @@ impl Rule {
             );
         }
         ensure!(
-            !self.isolated_ports || self.marker.is_some(),
+            !self.require.isolated_ports || self.marker.is_some(),
             "isolated_ports requires a marker"
         );
-        if let Some(max) = self.max_workers {
-            ensure!(
-                (1..=i32::MAX as usize).contains(&max),
-                "invalid max_workers"
-            );
-        }
-        for key in &self.worker_env {
-            ensure!(
-                key.len() <= 128
-                    && valid_worker_key(key)
-                    && !key.starts_with("DEV_LIMIT_")
-                    && !key.starts_with("DEVQ_"),
-                "invalid worker_env variable {key:?}"
-            );
-        }
         Ok(())
     }
 
@@ -189,6 +179,7 @@ impl Rule {
     ) -> bool {
         self.command.as_deref().is_none_or(|s| s == program)
             && rest.starts_with(&self.args_prefix)
+            && self.conditions.iter().all(|matches| matches(program, rest))
             && self
                 .marker
                 .as_ref()
@@ -243,18 +234,17 @@ impl Registry {
             .iter()
             .filter(|p| p.enabled)
             .flat_map(|p| &p.rules)
-            .any(|rule| rule.hook && rule.matches(command, rest, || root.as_deref()))
+            .any(|rule| rule.require.hook && rule.matches(command, rest, || root.as_deref()))
     }
 
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         !self.0.iter().any(|plugin| plugin.enabled)
     }
 
     pub fn describe(&self) -> Value {
         self.0
             .iter()
-            .map(|p| json!({"name": p.name, "enabled": p.enabled, "rules": p.rules.len()}))
+            .map(|p| json!({"version": VERSION, "name": p.name, "enabled": p.enabled, "rules": p.rules.len()}))
             .collect()
     }
 
@@ -285,28 +275,26 @@ impl Registry {
                     continue;
                 }
                 matched = true;
+                let required = &rule.require;
                 if let Some(sources) = &mut effects.sources {
-                    let fields: Vec<_> = [
-                        ("max_workers", rule.max_workers.is_some()),
-                        ("worker_env", !rule.worker_env.is_empty()),
-                        ("hook", rule.hook),
-                        ("isolated_ports", rule.isolated_ports),
-                    ]
-                    .into_iter()
-                    .filter_map(|(key, on)| on.then_some(key))
-                    .collect();
-                    sources.push(json!({"plugin":plugin.name,"rule":index+1,"effects":fields}));
+                    let mut source =
+                        json!({"plugin":plugin.name,"rule":index+1,"effects":required.fields});
+                    if let Some(name) = &required.template {
+                        source["template"] = json!(name);
+                    }
+                    sources.push(source);
                 }
-                if let Some(cap) = rule.max_workers {
+                effects.requests.extend_from_slice(&required.requests);
+                if let Some(cap) = required.max_workers {
                     effects.max_workers = Some(cap.min(effects.max_workers.unwrap_or(cap)));
                 }
-                for key in &rule.worker_env {
+                for key in &required.worker_env {
                     if seen.insert(key) {
                         effects.worker_env.push(key.clone());
                     }
                 }
-                effects.hook |= rule.hook;
-                if rule.isolated_ports {
+                effects.hook |= required.hook;
+                if required.isolated_ports {
                     effects.isolated_ports = true;
                     effects.port_markers.push(rule.marker.clone().unwrap());
                 }
@@ -325,8 +313,22 @@ mod tests {
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
 
+    fn load(dir: &Path) -> Result<Registry> {
+        super::load(dir, &Catalog::new(&[])?)
+    }
+
+    fn row(mut fields: Value) -> Value {
+        let mut when = json!({});
+        for key in ["command", "args_prefix", "marker"] {
+            if let Some(v) = fields.as_object_mut().unwrap().remove(key) {
+                when[key] = v;
+            }
+        }
+        json!({"when":when, "require":fields})
+    }
+
     fn plugin(name: &str, rule: Value) -> Value {
-        json!({"version":1,"name":name,"rules":[rule]})
+        json!({"version":4,"name":name,"rules":[row(rule)]})
     }
 
     #[test]
@@ -339,12 +341,15 @@ mod tests {
         );
         off["enabled"] = json!(false);
         fs::write(dir.path().join("off.json"), off.to_string()).unwrap();
-        let enabled = json!({"version":1,"name":"on","rules":[
+        let mut enabled = json!({"version":4,"name":"on","rules":[
             {"marker":"present","max_workers":1},
             {"command":"jest","args_prefix":["run"],"marker":"absent","hook":true},
             {"command":"jest","args_prefix":["run"],"marker":"present","hook":true},
             {"command":"build","hook":true}
         ]});
+        for r in enabled["rules"].as_array_mut().unwrap() {
+            *r = row(r.take());
+        }
         fs::write(dir.path().join("on.json"), enabled.to_string()).unwrap();
         let registry = load(dir.path()).unwrap();
         for (args, expected, lookups) in [
@@ -385,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn identifiers_preserve_the_v1_ascii_grammar() {
+    fn identifiers_follow_the_ascii_grammar() {
         let names = regex::Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").unwrap();
         for name in [
             "",
@@ -429,13 +434,19 @@ mod tests {
                 "",
             ] {
                 let key = format!("{prefix}{suffix}");
-                let rule: Rule =
-                    serde_json::from_value(json!({"command":"job","worker_env":[key]})).unwrap();
+                let rule = plugin("env", json!({"command":"job","worker_env":[key]})).to_string();
                 let expected = keys.is_match(&key)
                     && key.len() <= 128
                     && !key.starts_with("DEVQ_")
                     && !key.starts_with("DEV_LIMIT_");
-                assert_eq!(rule.validate().is_ok(), expected, "{key:?}");
+                assert_eq!(
+                    Catalog::new(&[])
+                        .unwrap()
+                        .compile(serde_json::from_str(&rule).unwrap())
+                        .is_ok(),
+                    expected,
+                    "{key:?}"
+                );
             }
         }
     }
@@ -458,9 +469,9 @@ mod tests {
                 "max_workers":2,"worker_env":["TEST_WORKERS_OVERRIDE"],"hook":true,"isolated_ports":true
             }),
         );
-        base["rules"].as_array_mut().unwrap().push(json!({
+        base["rules"].as_array_mut().unwrap().push(row(json!({
             "command":"worker","marker":"package.json.marker","args_prefix":["test"],"max_workers":4
-        }));
+        })));
         fs::write(root.join("10-z.json"), base.to_string()).unwrap();
         fs::write(root.join("30-a.json"), plugin("a", json!({
             "args_prefix":["test"],"max_workers":3,"worker_env":["TEST_WORKERS_OVERRIDE","MAX_WORKERS"]
@@ -470,9 +481,9 @@ mod tests {
         assert_eq!(
             reg.describe(),
             json!([
-                {"name":"z","enabled":true,"rules":2},
-                {"name":"off","enabled":false,"rules":1},
-                {"name":"a","enabled":true,"rules":1}
+                {"version":4,"name":"z","enabled":true,"rules":2},
+                {"version":4,"name":"off","enabled":false,"rules":1},
+                {"version":4,"name":"a","enabled":true,"rules":1}
             ])
         );
         let args = ["/bin/worker", "test", "--verbose"].map(String::from);

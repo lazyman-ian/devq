@@ -372,6 +372,15 @@ pub(super) fn acquire(
     estimate: Option<&Estimate>,
     timing: &mut Timing,
 ) -> Result<Permit> {
+    if let Some(b) = plan.budget.as_ref().filter(|b| plan.automatic && b.min > 1) {
+        let estimate = estimate.unwrap();
+        ensure!(
+            estimate
+                .admission
+                .fits_idle(b.min as usize, estimate.reserve),
+            "minimum workers exceed automatic budget on an idle host"
+        );
+    }
     let owner = Owner::read(std::process::id()).context("cannot identify foreground owner")?;
     let mut ticket = None;
     let queued_ms = super::display::now_ms().saturating_sub(wait.elapsed_ms());

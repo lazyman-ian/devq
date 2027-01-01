@@ -1,10 +1,14 @@
 {
-  "version": 1,
+  "version": 4,
   "name": "worktree-ports",
   "rules": [
     {
-      "marker": ".devq/isolated-ports",
-      "isolated_ports": true
+      "when": {
+        "marker": ".devq/isolated-ports"
+      },
+      "require": {
+        "isolated_ports": true
+      }
     }
   ]
 }

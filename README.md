@@ -153,8 +153,8 @@ every 200 ms. Shared pages can count more than once.
 | `devq --exclusive -- ./reset-simulator.sh` | Request exclusive access to the machine-wide shared resource |
 | `devq --single -- ./quick-check` | Request one worker for a short independent helper |
 | `devq --max-wait 30s -- cargo test` | Allow up to 30 seconds for admission. The test can run longer |
-| `devq plugins` | List enabled and disabled local plugins |
-| `devq plugins check DIR [--json]` | Validate a complete set of v1 plugins before installing it |
+| `devq plugins` | List local plugins with their format version and enabled state |
+| `devq plugins check DIR [--json]` | Validate a complete set of v4 plugins before installing it |
 | `devq --show-policy` | Show active settings, sensors and local paths |
 | `devq --hook` | Evaluate a PreToolUse JSON event from stdin |
 | `devq init --dry-run` | Preview the files and commands for Codex and Claude Code |
@@ -253,22 +253,19 @@ See [mobile scheduling](docs/scheduling.md#mobile-development) for details.
 
 ## Teach devq about your project
 
-Save this as `~/.config/devq/plugins.d/app.json`. Create the directory first.
-The next invocation picks up the change.
+devq 3.1.0 requires **v4 JSON plugins**. Version 3.0.0 reads v1.
+[Check the full set](docs/plugins.md#check-a-proposed-set) with the target
+binary before replacing installed files. For a new installation, create
+`~/.config/devq/plugins.d/` and save this example as `app.json`.
 
 ```json
 {
-  "version": 1,
+  "version": 4,
   "name": "app",
-  "rules": [
-    {
-      "command": "check-app",
-      "args_prefix": ["verify"],
-      "max_workers": 2,
-      "worker_env": ["APP_TEST_WORKERS"],
-      "hook": true
-    }
-  ]
+  "rules": [{
+    "when": {"command": "check-app", "args_prefix": ["verify"]},
+    "require": {"max_workers": 2, "worker_env": ["APP_TEST_WORKERS"], "hook": true}
+  }]
 }
 ```
 

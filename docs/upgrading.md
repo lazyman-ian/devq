@@ -44,7 +44,19 @@ Keep custom limits only where you intend them.
   initial estimate. Its default scales with RAM.
 - Learning is now enabled by default. Set `adaptive.history.enabled` to
   `false` to skip learning and usage traces. Basic timing records and live
-  reservation updates continue. Plugin files still use schema version 1.
+  reservation updates continue.
+
+## Upgrade plugin files
+
+devq 3.0.0 reads v1 JSON plugins. Version 3.1.0 requires v4.
+Before switching, copy the entire plugin directory to a draft and keep
+the originals for rollback. Set `version` to `4` and rewrite each flat rule.
+Move conditions such as `command`, `args_prefix` and `marker` into `when`
+and effects such as `max_workers` and `hook` into `require`.
+Use the new executable to run
+`devq plugins check ./draft --json`. Replace the installed set and verify
+`devq plugins --json` before resuming submissions. If reverting to 3.0.0,
+restore its matching plugin files too. See [plugin checks](plugins.md#check-a-proposed-set).
 
 ## Check sandboxes and monitoring
 

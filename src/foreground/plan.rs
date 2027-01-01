@@ -198,10 +198,14 @@ pub struct Task<'a> {
 
 /// Trusted, compiled-in extensions. Change the revision whenever policy data changes.
 pub trait Plugin {
+    /// Extra v4 rule fields. Providers are compiled into the selected executable.
+    fn capabilities(&self) -> &'static [plugins::Capability] {
+        &[]
+    }
     fn nested_suite(&self, _exe: &str, _args: &[String]) -> bool {
         false
     }
-    fn documents(&self) -> &'static [&'static [u8]] {
+    fn documents(&self) -> &[String] {
         &[]
     }
     fn hook_entry(&self) -> Option<std::path::PathBuf> {
@@ -218,7 +222,9 @@ pub trait Plugin {
     }
     fn id(&self) -> &'static str;
     fn revision(&self) -> &str;
-    fn requirements(&self, task: &Task<'_>, out: &mut Requirements) -> Result<()>;
+    fn requirements(&self, _task: &Task<'_>, _out: &mut Requirements) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub(super) fn profile(exe: &Path, extensions: &[&dyn Plugin]) -> Result<String> {

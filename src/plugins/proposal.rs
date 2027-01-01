@@ -1,6 +1,6 @@
 //! Fixture-only policy experiment. A proposal can describe a different set
 //! of scopes, but the caller never receives a replacement LockPlan.
-use super::{valid_marker, valid_name, Effects, MAX_BYTES};
+use super::{valid_marker, valid_name, Effects, MAX_BYTES, VERSION};
 use crate::commands::{
     self,
     package::{locate, Invocation},
@@ -42,7 +42,7 @@ fn parse(bytes: &[u8]) -> Result<Bundle> {
         "candidate exceeds 64 KiB"
     );
     let bundle: Bundle = serde_json::from_slice(bytes)?;
-    ensure!(bundle.version == 2, "unsupported candidate version");
+    ensure!(bundle.version == VERSION, "unsupported candidate version");
     ensure!(valid_name(&bundle.name), "invalid candidate name");
     ensure!(!bundle.rules.is_empty(), "empty candidate rules");
     let mut ids = HashSet::new();
@@ -133,7 +133,7 @@ fn evaluate<'a>(
         return Err("not-covered");
     }
 
-    // V1 has already checked the marker files. The existence of a
+    // The registry has already checked the marker files. The existence of a
     // different isolation rule is not evidence for this declaration.
     // Plain data positions can also be compared in an unrelated directory.
     let ids: Vec<_> = bundle
@@ -226,7 +226,7 @@ mod tests {
     use tempfile::tempdir;
 
     fn sample() -> Value {
-        json!({"version": 2, "name": "example-checks", "rules": [{
+        json!({"version": 4, "name": "example-checks", "rules": [{
             "id": "sample", "match": {"manager": "pnpm", "script": "test:quota", "marker": "tools/ports.mjs"},
             "require": "shared-service"
         }]})
@@ -245,6 +245,7 @@ mod tests {
         assert!(parse(duplicate.to_string().as_bytes()).is_err());
         for (path, invalid) in [
             ("/version", json!(1)),
+            ("/version", json!(2)),
             ("/name", json!("invalid/name")),
             ("/rules", json!([])),
             ("/rules/0/id", json!("?")),
