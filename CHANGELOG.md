@@ -10,9 +10,12 @@
 - Discover registered conditions and effects with `devq plugins capabilities`.
   Rules can match an argument before `--` and request named
   locks, quotas and budgets together. Compiled plugins can register more fields.
-- Custom distributions can supply a separate policy snapshot through
-  `Plugin::documents()` and pin its revision in the queue profile. Updating
-  rules and templates in that snapshot does not require a new executable.
+- **Rust API change for custom distributions.** Update `Plugin::documents()`
+  to return `&[String]` containing the v4 JSON documents. Bind `revision()`
+  to the policy snapshot digest. Remove calls to `foreground::validate_documents`.
+  Both `profile init` and `profile switch` now validate the full snapshot with
+  the registered capabilities. Drain the queue before switching revisions.
+  Later rule and template updates do not require a new executable.
 
 ## 3.0.0
 

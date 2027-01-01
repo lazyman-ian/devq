@@ -4,7 +4,7 @@
 
 - **插件格式不再兼容旧版。** 每个 JSON 插件都要求 `"version": 4`，包括已停用的文件。条件放进 `when`，约束放进 `require`，同一文件可用 `templates` 复用约束。先复制目录，在副本中更新每个文件，再用新程序运行 `devq plugins check ./draft --json`。插件列表会显示各文件的格式版本。
 - 运行 `devq plugins capabilities` 查看已注册的条件和效果。[插件规则](plugins.md)可以匹配 `--` 前的参数，同时申请锁、配额和预算。编译进发行包的扩展可以注册更多字段。
-- 自定义发行包可通过 `Plugin::documents()` 提供独立的策略包，在队列配置中绑定其修订号。更新策略包中的规则和模板无需编译。
+- **自定义发行包的 Rust 接口有变更。** 将 `Plugin::documents()` 的返回类型改为 `&[String]`，每个字符串是一份 v4 JSON 文档。用 `revision()` 绑定策略包摘要，移除对 `foreground::validate_documents` 的调用。`profile init` 和 `profile switch` 都会使用已注册的能力校验整组文档。切换策略版本前先排空队列。后续更新规则和模板无需重新编译。
 
 ## 3.0.0
 
