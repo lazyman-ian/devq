@@ -357,6 +357,24 @@ test('argument conditions respect the tool boundary in the hook and scheduler', 
   }
 })
 
+test('policy objects require named fields in both candidate and installed files', t => {
+  const {plugins, run} = project(t)
+  const when = {command:'build'}
+  const rule = {when, require:{hook:true}}
+  const table = row => ({version:4, name:'suite', rules:[row]})
+  for (const invalid of [
+    [4,'suite',true,{},[rule]],
+    table([when, rule.require]),
+    table({when, require:{locks:[['suite','exclusive']]}}),
+    table({when, require:{quotas:[['browser','test',1]]}}),
+    table({when, require:{budget:[1,2,128]}}),
+  ]) {
+    writeJson(join(plugins,'table.json'), invalid)
+    run(['plugins','check',plugins,'--json'], {code:64})
+    run(['plugins','--json'], {code:64})
+  }
+})
+
 test('decision tables collect matching rows and validate every template before use', t => {
   const {plugins, run} = project(t)
   const file = join(plugins, 'table.json')

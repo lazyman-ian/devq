@@ -1,7 +1,7 @@
 //! User-installed declarative scheduling rules. A repository can supply a
 //! marker file, but never supplies executable code or a plugin definition.
 use anyhow::{ensure, Result};
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use std::{
@@ -87,6 +87,26 @@ pub struct Effects {
     pub sources: Option<Vec<Value>>,
 }
 
+// Serde's derived structs also accept positional arrays. Policy objects
+// require named fields, including inside lists. Keep the borrowed JSON slices.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Visitor<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        de.deserialize_map(Visitor(std::marker::PhantomData))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document<'a> {
@@ -97,7 +117,7 @@ struct Document<'a> {
     #[serde(default, borrow)]
     templates: capabilities::Fields<'a>,
     #[serde(borrow)]
-    rules: Vec<capabilities::Row<'a>>,
+    rules: Vec<Object<capabilities::Row<'a>>>,
 }
 
 struct Plugin {

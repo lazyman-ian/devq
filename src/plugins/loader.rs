@@ -1,6 +1,6 @@
 //! Installed plugins and a proposed directory share one complete-set validator.
 //! Only the installed path can hand a registry to the scheduler.
-use super::{read_document_at, valid_name, Catalog, Document, Plugin, Registry, VERSION};
+use super::{read_document_at, valid_name, Catalog, Document, Object, Plugin, Registry, VERSION};
 use anyhow::{ensure, Context, Result};
 use rustix::fs::{open, Dir, Mode, OFlags};
 use serde_json::Value;
@@ -26,7 +26,7 @@ fn read_plugin(bytes: &[u8], catalog: &Catalog) -> Result<Plugin> {
         bytes.len() as u64 <= super::MAX_BYTES,
         "plugin exceeds 64 KiB"
     );
-    let plugin: Document = serde_json::from_slice(bytes)?;
+    let Object(plugin): Object<Document> = serde_json::from_slice(bytes)?;
     ensure!(
         plugin.version == VERSION,
         "unsupported plugin version {}, expected {VERSION}",

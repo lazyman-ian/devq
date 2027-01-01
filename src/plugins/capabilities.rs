@@ -1,6 +1,6 @@
 //! A trusted plugin owns the syntax of its fields. All providers produce the
 //! same restricted declarations, including the built-in JSON vocabulary.
-use super::{valid_name, Constraints, Document, Rule};
+use super::{valid_name, Constraints, Document, Object, Rule};
 use crate::foreground::{Access, Budget, Plugin, Requirements};
 use anyhow::{ensure, Context, Result};
 use serde::{de, Deserialize, Deserializer};
@@ -128,21 +128,20 @@ const BUILTINS: &[Capability] = &[
             .collect())
     }),
     Capability::effect("locks", |raw| {
-        Ok(serde_json::from_str::<Vec<Lock>>(raw.get())?
+        Ok(serde_json::from_str::<Vec<Object<Lock>>>(raw.get())?
             .into_iter()
-            .map(|l| Effect::Require(Request::Lock(l)))
+            .map(|Object(l)| Effect::Require(Request::Lock(l)))
             .collect())
     }),
     Capability::effect("quotas", |raw| {
-        Ok(serde_json::from_str::<Vec<Quota>>(raw.get())?
+        Ok(serde_json::from_str::<Vec<Object<Quota>>>(raw.get())?
             .into_iter()
-            .map(|q| Effect::Require(Request::Quota(q)))
+            .map(|Object(q)| Effect::Require(Request::Quota(q)))
             .collect())
     }),
     Capability::effect("budget", |raw| {
-        Ok(vec![Effect::Require(Request::Budget(
-            serde_json::from_str(raw.get())?,
-        ))])
+        let Object(budget) = serde_json::from_str(raw.get())?;
+        Ok(vec![Effect::Require(Request::Budget(budget))])
     }),
 ];
 
@@ -199,7 +198,7 @@ impl Catalog {
             .rules
             .into_iter()
             .enumerate()
-            .map(|(index, row)| {
+            .map(|(index, Object(row))| {
                 self.row(row, &templates, &mut inline)
                     .with_context(|| format!("rule {}", index + 1))
             })
