@@ -318,7 +318,7 @@ test('browser sharing requires isolation and preserves machine exclusion', async
   }
   for (const child of [x, y, z, solo]) await child.finish(0, 6000)
   writeJson(join(q.home, '.config/devq/plugins.d/ports.json'), {
-    version: 1, name: 'ports', rules: [{ marker: 'ports.mjs', isolated_ports: true }],
+    version: 4, name: 'ports', rules: [{ when: {marker: 'ports.mjs'}, require: {isolated_ports: true} }],
   })
   touch(join(a, 'ports.mjs'))
   unlinkSync(join(a, '.devq/isolated-browser'))

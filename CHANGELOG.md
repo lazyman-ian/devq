@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.1.0
+
+- **Breaking change.** JSON plugins require `"version": 4`, including disabled
+  files. Put conditions under `when` and effects under `require`. Reuse effects
+  with file-local `templates`. Migrate a copy of the directory and run
+  `devq plugins check ./draft --json` with the new binary before switching.
+  The plugin list reports each file's format version.
+- Discover registered conditions and effects with `devq plugins capabilities`.
+  Rules can match an argument before `--` and request named
+  locks, quotas and budgets together. Compiled plugins can register more fields.
+- **Rust API change for custom distributions.** Update `Plugin::documents()`
+  to return `&[String]` containing the v4 JSON documents. Bind `revision()`
+  to the policy snapshot digest. Remove calls to `foreground::validate_documents`.
+  Both `profile init` and `profile switch` now validate the full snapshot with
+  the registered capabilities. Drain the queue before switching revisions.
+  Later rule and template updates do not require a new executable.
+
 ## 3.0.0
 
 **Breaking change.** Pause submissions and drain every running and waiting 1.x or 2.x

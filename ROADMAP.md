@@ -82,7 +82,7 @@ cannot measure admission or foreground latency.
 | Desktop automation | A driver can handle cancellation, cleanup and human takeover across tool calls while respecting native locks. A shell hook cannot hold the desktop between calls. |
 | Per-device locks | Different selectors for the same device resolve reliably to one identity. Keep [group locks](docs/scheduling.md#mobile-development) when identity is uncertain. |
 | Editor or menu bar apps | A workflow needs more than the terminal dashboard and JSON snapshots or streams provide. |
-| New plugin format | Independent projects need the same capability beyond [v1 rules](docs/plugins.md). Older clients must still respect required locks. |
+| Additional plugin effects | Independent projects need the same capability beyond [v4 rules](docs/plugins.md). New effects must preserve required locks. |
 | Linux | A [platform implementation](docs/architecture.md#where-a-new-integration-belongs) can preserve queue ownership, sampling and cancellation. Running a container on macOS is a separate problem. |
 
 Keep the foreground process responsible for streams, signals, exit status

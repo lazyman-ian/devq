@@ -229,7 +229,11 @@ pub fn plugins(dir: &Path, list: &Value, check: bool) -> Result<i32> {
         let name = entry["name"].as_str().unwrap();
         let rules = &entry["rules"];
         let unit = if rules == 1 { "rule" } else { "rules" };
-        writeln!(out, "  {state}   {name}   {rules} {unit}")?;
+        writeln!(
+            out,
+            "  {state}   {name}   v{}   {rules} {unit}",
+            entry["version"]
+        )?;
     }
     Ok(0)
 }

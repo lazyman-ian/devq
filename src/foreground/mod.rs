@@ -6,9 +6,14 @@ mod display;
 mod estimate;
 mod phase;
 mod timing;
-pub use crate::{commands::MachineRule, history::profile_key, plugins::Effects};
+pub use crate::{
+    commands::MachineRule,
+    history::profile_key,
+    plugins::{Capability, Effect, Effects, Lock, Matcher, Quota, Request},
+};
 pub use adapters::{package_script, shell_words, worktree, Partition};
 mod plan;
+use crate::plugins::Catalog;
 use plan::Plan;
 mod state;
 
@@ -62,33 +67,36 @@ fn git_route(args: &[String], plugins: &[&dyn Plugin]) -> Option<&'static str> {
     let b = dispatcher.metadata().ok()?;
     (a.dev() == b.dev() && a.ino() == b.ino()).then_some("git-hook-managed")
 }
-pub fn validate_documents(documents: &[&[u8]]) -> Result<()> {
-    crate::plugins::compiled(documents.iter().copied()).map(drop)
+fn frozen(extensions: &[&dyn Plugin], catalog: &Catalog) -> Result<crate::plugins::Registry> {
+    crate::plugins::compiled(
+        extensions
+            .iter()
+            .flat_map(|p| p.documents().iter().map(String::as_bytes)),
+        catalog,
+    )
 }
 
-fn registry(extensions: &[&dyn Plugin]) -> Result<crate::plugins::Registry> {
+fn registry(extensions: &[&dyn Plugin], catalog: &Catalog) -> Result<crate::plugins::Registry> {
     if extensions.is_empty() {
-        return crate::plugins::load(&crate::home().join(".config/devq/plugins.d"));
+        return crate::plugins::load(&crate::home().join(".config/devq/plugins.d"), catalog);
     }
     #[cfg(feature = "fixtures")]
     {
         let dir = crate::home().join(".config/devq/plugins.d");
         if dir.try_exists()? {
-            return crate::plugins::load(&dir);
+            return crate::plugins::load(&dir, catalog);
         }
     }
-    crate::plugins::compiled(
-        extensions
-            .iter()
-            .flat_map(|p| p.documents().iter().copied()),
-    )
+    frozen(extensions, catalog)
 }
 
 fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i32> {
     let exe = env::current_exe()?;
     let profile = plan::profile(&exe, extensions)?;
+    let catalog = Catalog::new(extensions)?;
     if let [cmd, tail @ ..] = args {
         if cmd == "profile" {
+            frozen(extensions, &catalog)?;
             return state::configure(root, profile, tail);
         }
     }
@@ -103,7 +111,7 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
         let payload = serde_json::from_slice(&input).unwrap_or(serde_json::Value::Null);
         return emit(&crate::clients::inspect(
             &payload,
-            &registry(extensions)?,
+            &registry(extensions, &catalog)?,
             &extensions
                 .iter()
                 .find_map(|p| p.hook_entry())
@@ -123,14 +131,19 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
     }
     if let [name, tail @ ..] = args {
         match name.as_str() {
-            "init" | "doctor" => return crate::setup::run(args, &crate::home()),
-            "plugins" if tail.first().is_some_and(|s| s == "check") => {
-                return crate::inspect_plugins(tail, None, crate::home, emit)
+            "init" | "doctor" => return crate::setup::run(args, &crate::home(), &catalog),
+            "plugins"
+                if tail
+                    .first()
+                    .is_some_and(|s| matches!(s.as_str(), "check" | "capabilities")) =>
+            {
+                return crate::inspect_plugins(tail, &catalog, None, crate::home, emit)
             }
             "plugins" => {
                 return crate::inspect_plugins(
                     tail,
-                    Some(&registry(extensions)?),
+                    &catalog,
+                    Some(&registry(extensions, &catalog)?),
                     crate::home,
                     emit,
                 )
@@ -148,7 +161,8 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
             &serde_json::json!({"scheduler":"foreground","workers":policy.workers,
             "adaptive":policy.adaptive,"sample":sample,"available_mib":crate::host::vm_snapshot().map(|s|s.0),
             "lock_file":root.join("gate"),"timing_logs":crate::history::log_paths(root),
-            "pools":initial.pools,"generation":initial.generation}),
+            "pools":initial.pools,"generation":initial.generation,
+            "policy_revisions":extensions.iter().map(|p| (p.id(), p.revision())).collect::<std::collections::BTreeMap<_,_>>()}),
         );
     }
     if args == ["--queue-status"] {
@@ -198,7 +212,7 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
         }
     }
     let wait = Wait::new(monotonic(), opts.timeout);
-    let registry = registry(extensions)?;
+    let registry = registry(extensions, &catalog)?;
     let prepared = opts.build(extensions, &initial.pools, &registry)?;
     if prepared.direct_debug {
         if opts.preview {
@@ -226,7 +240,8 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect::<HashMap<_, _>>()
     };
-    if opts.adapter && !opts.explicit {
+    // A Git fast path cannot skip a lock, quota or budget from a rule.
+    if opts.adapter && !opts.explicit && prepared.effects.requests.is_empty() {
         for plugin in extensions {
             if let Some(hint) = plugin.hook_hint(&opts.args[0])? {
                 eprintln!(
@@ -285,7 +300,11 @@ fn invoke(root: &Path, extensions: &[&dyn Plugin], args: &[String]) -> Result<i3
                 target(&opts.args[0]).as_ref() == Some(&binary),
                 "executable changed while waiting"
             );
-            if !opts.dirs.is_empty() || !extensions.is_empty() || plan.budget.is_some() {
+            if !opts.dirs.is_empty()
+                || !extensions.is_empty()
+                || !registry.is_empty()
+                || plan.budget.is_some()
+            {
                 ensure!(
                     opts.build(extensions, &initial.pools, &registry)? == prepared,
                     "plan changed while waiting"
@@ -417,7 +436,7 @@ pub(crate) fn dispatch(extensions: &[&dyn Plugin]) -> Result<i32> {
         return Ok(0);
     }
     if args == ["--help"] || args == ["-h"] || args == ["help"] {
-        println!("devq help | init [--dry-run] | doctor | plugins [check DIR] [--json]\ndevq --show-policy | --queue-review | --queue-status | --version\ndevq profile init|switch [--pool NAME=N]...\ndevq [why [--json [--rules]]] [--single|--exclusive] [--lock KEY] [--share KEY] [--directory PATH] [--quota NAME=N] [--budget MIN:MAX:MiB] [--max-wait DURATION] -- COMMAND [ARGS...]\ndevq status [--once|--watch|--brief] [--json]");
+        println!("devq help | init [--dry-run] | doctor | plugins [capabilities | check DIR] [--json]  (v4 JSON)\ndevq --show-policy | --queue-review | --queue-status | --version\ndevq profile init|switch [--pool NAME=N]...\ndevq [why [--json [--rules]]] [--single|--exclusive] [--lock KEY] [--share KEY] [--directory PATH] [--quota NAME=N] [--budget MIN:MAX:MiB] [--max-wait DURATION] -- COMMAND [ARGS...]\ndevq status [--once|--watch|--brief] [--json]");
         return Ok(0);
     }
     invoke(&root, extensions, &args)

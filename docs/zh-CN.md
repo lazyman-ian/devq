@@ -105,8 +105,8 @@ devq 2.2.0 调试版通过 `--features fixtures` 隔离队列锁，每批使用�
 | `devq --exclusive -- ./reset-simulator.sh` | 申请整机独占锁 |
 | `devq --single -- ./quick-check` | 为短任务申请一个工作进程 |
 | `devq --max-wait 30s -- cargo test` | 最多排队 30 秒，测试本身可以运行更久 |
-| `devq plugins` | 查看本机已启用和已停用的插件 |
-| `devq plugins check DIR [--json]` | 安装前检查目录中的整组 v1 插件 |
+| `devq plugins` | 查看本机插件的格式版本和启用状态 |
+| `devq plugins check DIR [--json]` | 安装前检查目录中的整组 v4 插件 |
 | `devq --show-policy` | 查看生效的配置、传感器读数和本地路径 |
 | `devq --hook` | 从标准输入读取 PreToolUse 事件并判断是否需要排队 |
 | `devq init --dry-run` | 预览 Codex 和 Claude Code 将使用的配置文件和命令 |
@@ -258,6 +258,8 @@ devq why -- adb -s "$SERIAL" shell am start -D -n com.example/.MainActivity
 它会提示助手通过 devq 重试识别到的构建或测试命令。Claude Code 和启用了兼容插件的
 DSH Desktop 可共用配置。修改后重启 DSH Desktop。Codex 需要在 `/hooks`
 中核对并信任新增或变更的命令。
+
+devq 3.1.0 要求使用 v4 JSON 插件。3.0.0 读取 v1。切换前请用目标程序检查整组[插件](plugins.md)。
 
 可选的[移动项目规则](../examples/plugins/mobile.json)将 `swift test` 的并发上限
 设为 2，并让 Hook 识别 `check-app verify`。安装规则后，用 `devq plugins`

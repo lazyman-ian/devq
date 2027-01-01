@@ -12,9 +12,13 @@ fn args(s: &str) -> Vec<String> {
 }
 
 fn inspect(home: &Path, words: &str) -> Report {
-    check(&args(words), home, Policy::parse(json!({})), &|key| {
-        (key == "PATH").then(|| home.into())
-    })
+    check(
+        &args(words),
+        home,
+        &plugins::Catalog::new(&[]).unwrap(),
+        Policy::parse(json!({})),
+        &|key| (key == "PATH").then(|| home.into()),
+    )
     .unwrap()
 }
 
@@ -307,6 +311,7 @@ fn config_errors_and_duplicate_sources_are_reported_before_install() {
     let report = check(
         &args("init"),
         home,
+        &plugins::Catalog::new(&[]).unwrap(),
         Policy::parse(json!({"workers":0})),
         &|_| Some(home.into()),
     )
@@ -315,7 +320,14 @@ fn config_errors_and_duplicate_sources_are_reported_before_install() {
     assert!(render(&report, "init").contains("bad.json"));
     assert!(!dir.join("hooks.json").exists());
     for word in ["doctor --dry-run", "init --json --json", "init --bad"] {
-        assert!(check(&args(word), home, Policy::parse(json!({})), &|_| None).is_err());
+        assert!(check(
+            &args(word),
+            home,
+            &plugins::Catalog::new(&[]).unwrap(),
+            Policy::parse(json!({})),
+            &|_| None
+        )
+        .is_err());
     }
 }
 
@@ -361,6 +373,7 @@ fn path_is_quoted_and_configuration_is_never_executed() {
     let r = check(
         &args("init --claude"),
         root.path(),
+        &plugins::Catalog::new(&[]).unwrap(),
         Policy::parse(json!({})),
         &|key| {
             Some(
@@ -378,6 +391,7 @@ fn path_is_quoted_and_configuration_is_never_executed() {
     let r = check(
         &args("doctor --claude"),
         root.path(),
+        &plugins::Catalog::new(&[]).unwrap(),
         Policy::parse(json!({})),
         &|key| (key == "CLAUDE_CONFIG_DIR").then(|| config.clone().into()),
     )
@@ -386,6 +400,7 @@ fn path_is_quoted_and_configuration_is_never_executed() {
     let r = check(
         &args("init --codex"),
         root.path(),
+        &plugins::Catalog::new(&[]).unwrap(),
         Policy::parse(json!({})),
         &|_| Some("relative".into()),
     )

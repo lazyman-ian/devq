@@ -87,7 +87,7 @@ test('fixture proposals only appear in explicit previews and never replace locks
   const program = q.path('devq')
   symlinkSync(devq, program)
   q.env.DEVQ_FIXTURE_POLICY = policy
-  writeJson(policy, { version: 2, name: 'checks', rules: [{
+  writeJson(policy, { version: 4, name: 'checks', rules: [{
     id: 'quota', match: { manager: 'pnpm', script: 'test:quota', marker: '.devq/isolated-ports' },
     require: 'shared-service',
   }] })

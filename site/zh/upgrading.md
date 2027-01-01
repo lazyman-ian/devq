@@ -14,6 +14,12 @@
 
 移除不再需要的 `workers` 上限。监控脚本改读 `pool`。用 `devq --version` 和 `devq status --json` 核实版本与资源池。回退前同样要等当前队列清空。
 
+## 升级插件文件
+
+devq 3.0.0 读取 v1 JSON 插件。3.1.0 只接受 v4。切换前保留原目录以便回退，把插件一起复制到草稿目录。把顶层 `version` 改成数字 `4`。将每条规则的条件（如 `command`）移入 `when`，约束（如 `max_workers`）移入 `require`。用新程序运行 `devq plugins check ./draft --json`。通过后替换现用插件，执行 `devq plugins --json` 核对版本，再恢复提交。回退到 3.0.0 时一并恢复配套的插件文件。详见[安装前检查](plugins.md#安装前检查)。
+
+## 沙箱和监控
+
 沙箱须允许在 `lock_file` 所在目录创建和原子替换文件、监听通知。保留调度锁和 `state.json`。状态中的 `slot` 表示任务编号。简版 `status --brief --json` 省略命令和传感器读数。
 
 [查看沙箱和监控迁移细节](/upgrading.md#check-sandboxes-and-monitoring)。

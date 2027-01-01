@@ -592,6 +592,7 @@ fn parse_max_wait(value: &str) -> Result<u64> {
 
 fn inspect_plugins(
     args: &[String],
+    catalog: &plugins::Catalog,
     installed: Option<&plugins::Registry>,
     home: impl Fn() -> PathBuf,
     emit: impl FnOnce(&V) -> Result<i32>,
@@ -605,16 +606,31 @@ fn inspect_plugins(
             let dir = home().join(".config/devq/plugins.d");
             let list = match installed {
                 Some(r) => r.describe(),
-                None => plugins::load(&dir)?.describe(),
+                None => plugins::load(&dir, catalog)?.describe(),
             };
             (dir, list)
         }
         [check, path] if check == "check" && !path.starts_with('-') => {
             let path = PathBuf::from(argv::encode(path).into_owned());
-            let list = plugins::check(&path)?;
+            let list = plugins::check(&path, catalog)?;
             (path, list)
         }
-        _ => anyhow::bail!("usage: devq plugins [check DIRECTORY] [--json]"),
+        [action] if action == "capabilities" => {
+            let list = catalog.describe();
+            if json || output::agent() {
+                return emit(&list);
+            }
+            for entry in list.as_array().unwrap() {
+                println!(
+                    "{}\t{}\t{}",
+                    output::text(&entry["kind"]),
+                    output::text(&entry["field"]),
+                    output::text(&entry["provider"])
+                );
+            }
+            return Ok(0);
+        }
+        _ => anyhow::bail!("usage: devq plugins [capabilities | check DIRECTORY] [--json]"),
     };
     if json || output::agent() {
         return emit(&list);
@@ -642,18 +658,19 @@ fn cli(
     if a == ["--help"] || a == ["-h"] || (short && a == ["help"]) {
         return output::help();
     }
+    let catalog = plugins::Catalog::new(&[])?;
     if short && (first(a, "init") || first(a, "doctor")) {
-        return setup::run(a, &home());
+        return setup::run(a, &home(), &catalog);
     }
     if short && first(a, "plugins") {
-        return inspect_plugins(&a[1..], None, home, emit);
+        return inspect_plugins(&a[1..], &catalog, None, home, emit);
     }
     if a == ["--version"] || a == ["-V"] {
         println!("devq {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
     let dir = home().join(".config/devq/plugins.d");
-    let registry = plugins::load(&dir)?;
+    let registry = plugins::load(&dir, &catalog)?;
     if a == ["--hook"] {
         let payload = serde_json::from_reader(io::BufReader::new(input)).unwrap_or(V::Null);
         return emit(&clients::pre_tool_use(
@@ -875,7 +892,7 @@ mod tests {
         fs::create_dir_all(&plugins)?;
         fs::write(
             plugins.join("example.json"),
-            r#"{"version":1,"name":"example","rules":[{"command":"verify-example","hook":true}]}"#,
+            r#"{"version":4,"name":"example","rules":[{"when":{"command":"verify-example"},"require":{"hook":true}}]}"#,
         )?;
         for (input, denied) in [
             (

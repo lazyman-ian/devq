@@ -288,6 +288,27 @@ pub(super) struct Decision {
 }
 
 impl Plan {
+    // Once the burst margin has faded, an idle host with all usable RAM
+    // offers the largest grant this forecast can receive.
+    pub(crate) fn fits_idle(&self, minimum: usize, reserve: u64) -> bool {
+        let idle = Sample {
+            cpu: Some(0.),
+            thermal: Some("nominal"),
+            memory: Some("normal"),
+            swap: false,
+        };
+        let room = Capacity {
+            active: 0,
+            free: Some(1),
+            cpu: self.limits.pool,
+            pool_room: self.limits.pool,
+            mib: Some(self.limits.ram.saturating_sub(reserve)),
+        };
+        self.decide(2. * RECHECK, 0, &idle, &room, &Turn::default())
+            .outcome
+            .is_ok_and(|grant| grant.workers >= minimum)
+    }
+
     // The foreground table has already resolved lock and quota priority.
     // Keep the CPU trial and historical memory exceptions in one allocator.
     pub(crate) fn foreground(

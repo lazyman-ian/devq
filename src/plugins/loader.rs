@@ -1,6 +1,6 @@
 //! Installed plugins and a proposed directory share one complete-set validator.
 //! Only the installed path can hand a registry to the scheduler.
-use super::{read_document_at, valid_name, Plugin, Registry};
+use super::{read_document_at, valid_name, Catalog, Document, Object, Plugin, Registry, VERSION};
 use anyhow::{ensure, Context, Result};
 use rustix::fs::{open, Dir, Mode, OFlags};
 use serde_json::Value;
@@ -21,23 +21,30 @@ fn open_directory(dir: &Path, flags: OFlags) -> io::Result<Dir> {
     Ok(Dir::new(open(dir, flags, Mode::empty())?)?)
 }
 
-fn read_plugin(bytes: &[u8]) -> Result<Plugin> {
-    let plugin: Plugin = serde_json::from_slice(bytes)?;
-    ensure!(plugin.version == 1, "unsupported plugin version");
+fn read_plugin(bytes: &[u8], catalog: &Catalog) -> Result<Plugin> {
+    ensure!(
+        bytes.len() as u64 <= super::MAX_BYTES,
+        "plugin exceeds 64 KiB"
+    );
+    let Object(plugin): Object<Document> = serde_json::from_slice(bytes)?;
+    ensure!(
+        plugin.version == VERSION,
+        "unsupported plugin version {}, expected {VERSION}",
+        plugin.version
+    );
     ensure!(valid_name(&plugin.name), "invalid plugin name");
     ensure!(!plugin.rules.is_empty(), "empty rules");
-    for (index, rule) in plugin.rules.iter().enumerate() {
-        rule.validate()
-            .with_context(|| format!("rule {}", index + 1))?;
-    }
-    Ok(plugin)
+    catalog.compile(plugin)
 }
 
-pub(crate) fn compiled<'a>(docs: impl Iterator<Item = &'a [u8]>) -> Result<Registry> {
+pub(crate) fn compiled<'a>(
+    docs: impl Iterator<Item = &'a [u8]>,
+    catalog: &Catalog,
+) -> Result<Registry> {
     let mut names = HashSet::new();
     let mut plugins = Vec::new();
     for bytes in docs {
-        let plugin = read_plugin(bytes)?;
+        let plugin = read_plugin(bytes, catalog)?;
         ensure!(
             names.insert(plugin.name.clone()),
             "duplicate plugin name {:?}",
@@ -49,14 +56,14 @@ pub(crate) fn compiled<'a>(docs: impl Iterator<Item = &'a [u8]>) -> Result<Regis
 }
 
 /// Missing user configuration is normal on a fresh installation.
-pub fn load(dir: &Path) -> Result<Registry> {
+pub fn load(dir: &Path, catalog: &Catalog) -> Result<Registry> {
     // Existing installations may use a symlink for the plugin directory.
     let mut entries = match open_directory(dir, OFlags::empty()) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Registry::default()),
         Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
     };
-    read_registry(dir, &mut entries, |_, _| {})
+    read_registry(catalog, dir, &mut entries, |_, _| {})
 }
 
 // Only explicit checks rescan. Compare file identity and contents, since the
@@ -68,8 +75,8 @@ struct Candidate {
     list: Value,
 }
 
-pub fn check(dir: &Path) -> Result<Value> {
-    candidate(dir)?.confirm(dir)
+pub fn check(dir: &Path, catalog: &Catalog) -> Result<Value> {
+    candidate(dir, catalog)?.confirm(dir)
 }
 
 impl Candidate {
@@ -102,10 +109,10 @@ fn candidate_entries(dir: &Path) -> Result<Dir> {
     open_directory(&path, OFlags::NOFOLLOW).with_context(|| format!("read {}", dir.display()))
 }
 
-fn candidate(dir: &Path) -> Result<Candidate> {
+fn candidate(dir: &Path, catalog: &Catalog) -> Result<Candidate> {
     let mut files = Vec::new();
     let mut directory = candidate_entries(dir)?;
-    let registry = read_registry(dir, &mut directory, |path, bytes| {
+    let registry = read_registry(catalog, dir, &mut directory, |path, bytes| {
         files.push((path.to_owned(), Sha256::digest(bytes).into()));
     })?;
     Ok(Candidate {
@@ -142,6 +149,7 @@ fn read_documents(
 }
 
 fn read_registry(
+    catalog: &Catalog,
     dir: &Path,
     entries: &mut Dir,
     mut record: impl FnMut(&Path, &[u8]),
@@ -149,7 +157,8 @@ fn read_registry(
     let mut names = HashSet::new();
     let mut plugins = Vec::new();
     read_documents(dir, entries, |path, bytes| {
-        let plugin = read_plugin(bytes).with_context(|| format!("load {}", path.display()))?;
+        let plugin =
+            read_plugin(bytes, catalog).with_context(|| format!("load {}", path.display()))?;
         record(path, bytes);
         ensure!(
             names.insert(plugin.name.clone()),
@@ -164,19 +173,43 @@ fn read_registry(
 }
 
 #[test]
+fn compiled_plugins_require_the_current_version() {
+    let mut plugin = serde_json::json!({
+        "version": 4, "name": "demo", "rules": [{"when":{"command":"check"},"require":{"hook":true}}]
+    });
+    let validate = |doc: &Value| {
+        compiled(
+            std::iter::once(doc.to_string().as_bytes()),
+            &Catalog::new(&[]).unwrap(),
+        )
+        .map(drop)
+    };
+    assert!(validate(&plugin).is_ok());
+    for version in [1, 2, 3, 5] {
+        plugin["version"] = version.into();
+        let error = validate(&plugin).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("unsupported plugin version {version}, expected 4")
+        );
+    }
+}
+
+#[test]
 fn recheck_detects_edits_that_keep_the_same_plugin_summary() -> Result<()> {
     let root = tempfile::tempdir()?;
     let file = root.path().join("a.json");
-    let rule = r#"{"version":1,"name":"a","rules":[{"command":"build","max_workers":1}]}"#;
+    let rule = r#"{"version":4,"name":"a","rules":[{"when":{"command":"build"},"require":{"max_workers":1}}]}"#;
     fs::write(&file, rule)?;
-    let original = candidate(root.path())?;
+    let catalog = Catalog::new(&[])?;
+    let original = candidate(root.path(), &catalog)?;
     fs::write(&file, rule.replace(":1}", ":2}"))?;
-    let edited = candidate(root.path())?;
+    let edited = candidate(root.path(), &catalog)?;
     assert_eq!(original.list, edited.list);
     assert!(original.confirm(root.path()).is_err());
     fs::rename(&file, root.path().join("b.json"))?;
     assert!(edited.confirm(root.path()).is_err());
-    let before_corruption = candidate(root.path())?;
+    let before_corruption = candidate(root.path(), &catalog)?;
     fs::write(root.path().join("b.json"), "{")?;
     let error = before_corruption.confirm(root.path()).unwrap_err();
     assert!(
@@ -185,14 +218,14 @@ fn recheck_detects_edits_that_keep_the_same_plugin_summary() -> Result<()> {
     );
     let renamed = root.path().join("b.json");
     fs::write(&renamed, rule)?;
-    let before_whitespace = candidate(root.path())?;
+    let before_whitespace = candidate(root.path(), &catalog)?;
     fs::write(&renamed, format!("{rule}\n"))?;
     assert!(before_whitespace.confirm(root.path()).is_err());
-    let before_add = candidate(root.path())?;
+    let before_add = candidate(root.path(), &catalog)?;
     let extra = root.path().join("c.json");
     fs::write(&extra, rule.replace("\"a\"", "\"c\""))?;
     assert!(before_add.confirm(root.path()).is_err());
-    let before_remove = candidate(root.path())?;
+    let before_remove = candidate(root.path(), &catalog)?;
     fs::remove_file(extra)?;
     assert!(before_remove.confirm(root.path()).is_err());
     Ok(())
@@ -231,7 +264,7 @@ fn recheck_rejects_a_different_directory_with_identical_files() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("draft");
     fs::create_dir(&path)?;
-    let original = candidate(&path)?;
+    let original = candidate(&path, &Catalog::new(&[])?)?;
     fs::rename(&path, temp.path().join("original"))?;
     fs::create_dir(&path)?;
     assert!(original.confirm(&path).is_err());
@@ -248,10 +281,11 @@ fn installed_directory_alias_and_unicode_names_still_load() -> Result<()> {
     symlink(&real, &alias)?;
     fs::write(
         real.join("测试 插件.json"),
-        r#"{"version":1,"name":"test","rules":[{"command":"build","max_workers":1}]}"#,
+        r#"{"version":4,"name":"test","rules":[{"when":{"command":"build"},"require":{"max_workers":1}}]}"#,
     )?;
-    assert_eq!(load(&alias)?.describe(), check(&real)?);
-    assert_eq!(check(&real)?[0]["name"], "test");
-    assert!(check(&alias.join(".")).is_err());
+    let catalog = Catalog::new(&[])?;
+    assert_eq!(load(&alias, &catalog)?.describe(), check(&real, &catalog)?);
+    assert_eq!(check(&real, &catalog)?[0]["name"], "test");
+    assert!(check(&alias.join("."), &catalog).is_err());
     Ok(())
 }

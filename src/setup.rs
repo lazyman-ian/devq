@@ -376,8 +376,8 @@ fn validate_decision(result: &Value, cmd: &str, deny: bool) -> Result<()> {
     Ok(())
 }
 
-fn check_handler(home: &Path) -> Result<()> {
-    let registry = plugins::load(&home.join(".config/devq/plugins.d"))?;
+fn check_handler(home: &Path, catalog: &plugins::Catalog) -> Result<()> {
+    let registry = plugins::load(&home.join(".config/devq/plugins.d"), catalog)?;
     for (cmd, deny) in [("cargo test", true), ("devq -- cargo test", false)] {
         let payload = json!({"tool_name":"Bash","tool_input":{"command":cmd}});
         let result = clients::pre_tool_use(&payload, &registry, Path::new("devq"));
@@ -470,6 +470,7 @@ impl Report {
 fn check(
     args: &[String],
     home: &Path,
+    catalog: &plugins::Catalog,
     policy: Result<Policy>,
     var: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Report> {
@@ -492,7 +493,7 @@ fn check(
     if let Err(e) = policy {
         errors.push(format!("policy: {e:#}"));
     }
-    if let Err(e) = check_handler(home) {
+    if let Err(e) = check_handler(home, catalog) {
         errors.push(format!("hook: {e:#}"));
     }
     for client in [&CODEX, &CLAUDE] {
@@ -551,8 +552,8 @@ fn check(
     Ok(report)
 }
 
-pub fn run(args: &[String], home: &Path) -> Result<i32> {
-    check(args, home, Policy::load(), &|key| env::var_os(key))?.write(
+pub fn run(args: &[String], home: &Path, catalog: &plugins::Catalog) -> Result<i32> {
+    check(args, home, catalog, Policy::load(), &|key| env::var_os(key))?.write(
         args,
         &mut io::stdout().lock(),
         crate::output::agent(),

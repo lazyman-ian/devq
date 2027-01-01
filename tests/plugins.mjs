@@ -5,6 +5,10 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { grantedWorkers, installed, touch, writeJson } from './support.mjs'
 
+function row({command, args_prefix, marker, arg_before_separator, ...require}) {
+  return { when: {command, args_prefix, marker, arg_before_separator}, require }
+}
+
 function project(t) {
   const { home, config, call } = installed(t)
   writeJson(config, { workers: 4 })
@@ -17,7 +21,7 @@ function project(t) {
   writeJson(marker, {})
   function install(name, rule, { filename = name + '.json', ...settings } = {}) {
     const path = join(plugins, filename)
-    writeJson(path, { version: 1, name, rules: [rule], ...settings })
+    writeJson(path, { version: 4, name, ...settings, rules: (settings.rules ?? [rule]).map(row) })
     return path
   }
   const run = (args, opts) => call(args, { cwd: app, ...opts })
@@ -50,10 +54,13 @@ test('plugins check reads only the candidate set, even if installed rules are br
   const draft = join(app, 'new rules')
   const args = ['plugins', 'check', 'new rules']
   const check = () => JSON.parse(run([...args, '--json']))
-  writeJson(join(draft, '20-a.json'), { version: 1, name: 'a', rules: [rule] })
-  writeJson(join(draft, '10-z.json'), { version: 1, name: 'z', enabled: false, rules: [rule] })
+  writeJson(join(draft, '20-a.json'), { version: 4, name: 'a', rules: [row(rule)] })
+  writeJson(join(draft, '10-z.json'), { version: 4, name: 'z', enabled: false, rules: [row(rule)] })
   writeFileSync(join(draft, 'ignored.json.bak'), '{')
-  const expected = [{ name: 'z', enabled: false, rules: 1 }, { name: 'a', enabled: true, rules: 1 }]
+  const expected = [
+    { version: 4, name: 'z', enabled: false, rules: 1 },
+    { version: 4, name: 'a', enabled: true, rules: 1 },
+  ]
   assert.deepEqual(check(), expected)
   assert.equal(existsSync(plugins), false)
   install('a', { command: 'worker', max_workers: 1 })
@@ -65,6 +72,20 @@ test('plugins check reads only the candidate set, even if installed rules are br
   assert.deepEqual(JSON.parse(run(args, { env: { DEVQ_OUTPUT: 'agent' } })), expected)
   run(['plugins', '--json'], { code: 64 })
   assert.equal(existsSync(join(home, '.local/state')), false)
+})
+
+test('only v4 plugins can be checked, listed or used, even when disabled', t => {
+  const { plugins, install, run } = project(t)
+  const rule = { command: 'worker', hook: true }
+  install('current', rule)
+  assert.match(run(['plugins']), /current.*v4/)
+  for (const version of [1, 2, 3, 5]) {
+    install('other', rule, { version, enabled: false })
+    for (const args of [['plugins', 'check', plugins, '--json'], ['plugins', '--json'],
+      ['why', '--json', '--', 'worker'], ['--hook']]) {
+      assert.equal(run(args, { code: 64, input: '{}' }), '')
+    }
+  }
 })
 
 test('plugins check rejects an invalid set without reporting partial success', t => {
@@ -83,11 +104,11 @@ test('plugins check rejects an invalid set without reporting partial success', t
   reject(link + '/')
   const first = join(dir, 'a.json')
   const other = join(dir, 'b.json')
-  const valid = { version: 1, name: 'demo', rules: [{ command: 'worker', max_workers: 2 }] }
+  const valid = { version: 4, name: 'demo', rules: [row({ command: 'worker', max_workers: 2 })] }
   writeJson(first, valid)
   reject(first)
-  for (const invalid of [valid, { ...valid, name: 'other', version: 2, enabled: false },
-    { ...valid, name: 'other', rules: [{ marker: '../foo', isolated_ports: true }] }]) {
+  for (const invalid of [valid,
+    { ...valid, name: 'other', rules: [row({ marker: '../foo', isolated_ports: true })] }]) {
     writeJson(other, invalid)
     reject(dir, '--json')
   }
@@ -274,4 +295,118 @@ test('reject duplicate names', t => {
   install('demo', rule, { filename: 'copy.json' })
   run(['plugins', '--json'], { code: 64 })
   run(['--explain', '--', 'worker'], { code: 64 })
+})
+
+test('registered capabilities validate drafts and add constraints to the same plan', t => {
+  const { plugins, install, run } = project(t)
+  const fields = JSON.parse(run(['plugins', 'capabilities', '--json']))
+  for (const field of ['worker_env', 'max_workers', 'isolated_ports', 'hook', 'locks', 'quotas', 'budget']) {
+    assert.ok(fields.some(c => c.field === field && c.provider === 'devq'), field)
+  }
+  const rule = { command: 'worker', locks: [{ key: 'tcp:080', access: 'exclusive' }],
+    budget: { min: 1, max: 3, mib: 512 }, max_workers: 2 }
+  const file = install('suite', rule)
+  const preview = (...args) => JSON.parse(run(['why', '--json', '--rules', ...args, '--', 'worker']))
+  const report = preview('--share', 'tcp:80')
+  assert.equal(report.plan.locks['tcp:80'], 'exclusive')
+  assert.deepEqual(report.plan.budget, { min: 1, max: 2, mib: 512 })
+  assert.deepEqual(report.rule_trace.sources, [{ plugin: 'suite', rule: 1, effects: ['max_workers', 'locks', 'budget'] }])
+  run(['why', '--budget', '3:4:256', '--', 'worker'], { code: 64 })
+  install('suite', { command: 'worker', locks: rule.locks })
+  assert.ok(preview().plan.budget, 'a plugin lock must retain automatic budgeting')
+  for (const bad of [
+    { locks: [{ key: 'udp:0', access: 'exclusive' }] },
+    { locks: [{ key: 'a', access: 'read' }] },
+    { quotas: [{ pool: 'a', purpose: 'build', count: 0 }] },
+    { budget: { min: 2, max: 1, mib: 512 } },
+    { budget: { min: 1, max: 1, mib: 0 } },
+    { budget: { min: 1, max: 1, mib: 1, grant: true } },
+    { budget: { min: 2, max: 3, mib: 128 }, max_workers: 1 },
+    { locks: [] }, { quotas: [] }, { unregistered: true },
+    { arg_before_separator: '--', hook: true }, { arg_before_separator: null, hook: true },
+  ]) {
+    install('suite', { command: 'worker', ...bad }, { enabled: false })
+    run(['plugins', 'check', plugins], { code: 64 })
+  }
+  for (const fields of ['"when":{"command":"worker"},"require":{"hook":true,"hook":false}',
+    '"when":{"command":"worker","command":"other"},"require":{"hook":true}',
+    '"when":{"command":"worker"},"require":{"budget":{"min":1,"min":2,"max":3,"mib":256}}']) {
+    writeFileSync(file, '{"version":4,"name":"suite","rules":[{' + fields + '}]}')
+    run(['plugins', 'check', plugins], { code: 64 })
+  }
+  run(['plugins', 'capabilities', '--json'])
+})
+
+test('argument conditions respect the tool boundary in the hook and scheduler', t => {
+  const { install, run } = project(t)
+  install('compile', { command: 'build-tool', args_prefix: ['test'], arg_before_separator: '--no-run',
+    hook: true, max_workers: 1 })
+  for (const [tail, match] of [
+    [['test', '--manifest-path', 'a', '--no-run'], true],
+    [['test', '--manifest-path', 'other', '--no-run', '--', 'x'], true],
+    [['test', '--manifest-path', 'a', '--', '--no-run'], false],
+    [['test', '--no-run-more'], false],
+    [['run', '--no-run'], false],
+  ]) {
+    const args = ['build-tool', ...tail]
+    const view = JSON.parse(run(['why', '--json', '--rules', '--', ...args]))
+    assert.deepEqual(view.plugins, match ? ['compile'] : [])
+    const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: args.join(' ') } })
+    const decision = JSON.parse(run(['--hook'], { input }))
+    assert.equal(decision.hookSpecificOutput?.permissionDecision === 'deny', match)
+  }
+})
+
+test('policy objects require named fields in both candidate and installed files', t => {
+  const {plugins, run} = project(t)
+  const when = {command:'build'}
+  const rule = {when, require:{hook:true}}
+  const table = row => ({version:4, name:'suite', rules:[row]})
+  for (const invalid of [
+    [4,'suite',true,{},[rule]],
+    table([when, rule.require]),
+    table({when, require:{locks:[['suite','exclusive']]}}),
+    table({when, require:{quotas:[['browser','test',1]]}}),
+    table({when, require:{budget:[1,2,128]}}),
+  ]) {
+    writeJson(join(plugins,'table.json'), invalid)
+    run(['plugins','check',plugins,'--json'], {code:64})
+    run(['plugins','--json'], {code:64})
+  }
+})
+
+test('decision tables collect matching rows and validate every template before use', t => {
+  const {plugins, run} = project(t)
+  const file = join(plugins, 'table.json')
+  const base = {version: 4, name: 'suite', templates: {small: {max_workers: 2, worker_env: ['SUITE_WORKERS']}},
+    rules: [
+      {when: {command: 'build'}, require: 'small'},
+      {when: {command: 'check'}, require: 'small'},
+      {when: {args_prefix: ['serial']}, require: {max_workers: 1}},
+    ]}
+  writeJson(file, base)
+  run(['plugins', 'check', plugins])
+  for (const [name, index] of [['build', 1], ['check', 2]]) {
+    const report = JSON.parse(run(['why','--json','--rules','--',name,'serial']))
+    assert.equal(report.plan.budget.max, 1)
+    assert.deepEqual(report.plan.worker_env, ['SUITE_WORKERS'])
+    assert.deepEqual(report.rule_trace.sources, [
+      {plugin:'suite',rule:index,template:'small',effects:['max_workers','worker_env']},
+      {plugin:'suite',rule:3,effects:['max_workers']},
+    ])
+  }
+  for (const invalid of [
+    {rules:[{command:'build',max_workers:1}]},
+    {rules:[{when:{max_workers:1},require:'small'}]},
+    {rules:[{when:{command:'build'},require:{command:'build'}}]},
+    {rules:[{when:{command:'build'},require:'missing'}]},
+    {templates:{small:{max_workers:1},unused:{budget:{min:2,max:1,mib:64}}}},
+    {templates:{small:{isolated_ports:true}}},
+    {templates:{small:'small'}},
+  ]) {
+    writeJson(file, {...base, enabled:false, ...invalid})
+    run(['plugins','check',plugins], {code:64})
+  }
+  writeFileSync(file, JSON.stringify(base).replace('"small":', '"small":{"hook":true},"small":'))
+  run(['plugins','check',plugins], {code:64})
 })

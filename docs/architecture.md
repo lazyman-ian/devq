@@ -20,7 +20,11 @@ The [planner](../src/foreground/plan.rs) combines named locks, quotas and a
 worker and memory budget. [Adapters](../src/foreground/adapters.rs) add
 constraints. A host can compile a trusted Rust extension into a separate
 executable. It runs with the caller's permissions. The stock CLI loads
-[declarative plugins](plugins.md) from the user directory.
+[declarative plugins](plugins.md) from the user directory. Each decision
+table pairs `when` conditions with inline or shared `require` constraints.
+A distribution can supply an independently versioned snapshot. Its provider
+revision participates in the queue profile and appears in
+`devq --show-policy` under `policy_revisions`.
 
 The [admission loop](../src/foreground/admit.rs) rechecks the profile and
 available quantities under the gate. It replaces the table atomically, then
@@ -32,6 +36,7 @@ can revise reservations while the worker ceiling stays fixed.
 
 | Change | Start here | Contract to preserve |
 | --- | --- | --- |
+| A new rule condition or effect | [Capability registry](../src/plugins/capabilities.rs) and [plugin guide](plugins.md) | Register a field on a compiled plugin. Reuse typed resource requests and leave admission to the host. |
 | A new assistant or editor | [Client protocols](../src/clients.rs) | Decode the command and absolute working directory. Ask the [shell classifier](../src/commands/hook.rs) once and encode the result in the client's protocol. |
 | A new wrapper or worker flag | [Launcher resolution](../src/commands/limits/launcher.rs) and [tool limits](../src/commands/limits.rs) | Keep the wrapper and executable intact. Apply the allocated ceiling to the tool's own arguments, honoring smaller limits and argument separators. |
 | A new operating system | [Platform selection](../src/platform.rs) and the [macOS implementation](../src/platform/macos.rs) | Provide the per-user queue directory, shared clock, host readings, child resource usage, and release notifications. Keep the queue format stable. |
